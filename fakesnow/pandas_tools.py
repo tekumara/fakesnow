@@ -96,6 +96,14 @@ def write_pandas(
     use_logical_type: bool | None = None,
     **kwargs: Any,
 ) -> WritePandasResult:
+    if not quote_identifiers:
+        for col in df.columns:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", str(col)):
+                raise ProgrammingError(
+                    f"Invalid unquoted identifier {col!r}. Column names used with "
+                    "quote_identifiers=False must be valid Snowflake unquoted identifiers."
+                )
+
     # qualify the name as the installed connector does: connector 5 quotes each part, doubling any embedded quotes,
     # while connector 4 adds quotes to a part only where it doesn't already start or end with one
     location = build_location_helper(database, schema, table_name, quote_identifiers)
@@ -130,7 +138,8 @@ def write_pandas(
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
     try:
-        count = _insert_df(conn._duck_conn, df, _duckdb_target(conn, target_table))  # noqa: SLF001
+        duckdb_target = _duckdb_target(conn, target_table)
+        count = _insert_df(conn._duck_conn, df, duckdb_target, quote_identifiers=quote_identifiers)  # noqa: SLF001
         if target != name:
             conn.cursor().execute(f"DROP TABLE IF EXISTS {name}")
             conn.cursor().execute(f"ALTER TABLE {target} RENAME TO {name}")
@@ -322,8 +331,16 @@ def _quote(name: object) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str) -> int:
+def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str, *, quote_identifiers: bool) -> int:
     import pandas as pd
+
+    # The connector's COPY has an explicit target column list, not MATCH_BY_COLUMN_NAME.
+    # DuckDB ignores identifier case even with quotes, so check the target's exact names first.
+    target_columns = {row[0] for row in duck_conn.execute(f"DESCRIBE {table_name}").fetchall()}
+    columns = [str(col) if quote_identifiers else str(col).upper() for col in df.columns]
+    for col in columns:
+        if col not in target_columns:
+            raise ProgrammingError(msg=f"invalid identifier '{_quote(col)}'", errno=904, sqlstate="42000")
 
     # Objects in dataframes are written as parquet structs, and snowflake loads parquet structs as json strings.
     # Whereas duckdb analyses a dataframe see https://duckdb.org/docs/api/python/data_ingestion.html#pandas-dataframes--object-columns
@@ -349,7 +366,7 @@ def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str)
         # don't jsonify string
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
-    escaped_cols = ",".join(_quote(col) for col in df.columns.to_list())
+    escaped_cols = ",".join(_quote(col) if quote_identifiers else col for col in columns)
     duck_conn.execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM df")
 
     return duck_conn.fetchall()[0][0]
