@@ -441,6 +441,51 @@ def test_describe_and_information_schema_columns_for_temporary_table(
     ]
 
 
+def test_describe_and_information_schema_columns_for_temporary_semi_structured_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TEMP TABLE semi_t (xarray ARRAY, xobject OBJECT, xvariant VARIANT)")
+
+    cur.execute("DESCRIBE TABLE semi_t")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("XARRAY", "ARRAY"),
+        ("XOBJECT", "OBJECT"),
+        ("XVARIANT", "VARIANT"),
+    ]
+
+    cur.execute(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_name = 'SEMI_T' ORDER BY ordinal_position"
+    )
+    assert cur.fetchall() == [("XARRAY", "ARRAY"), ("XOBJECT", "OBJECT"), ("XVARIANT", "VARIANT")]
+
+
+def test_temporary_table_keeps_shadowed_permanent_semi_structured_type(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TABLE shadowed_t (v ARRAY)")
+    cur.execute("CREATE TEMP TABLE shadowed_t (v OBJECT)")
+    cur.execute("DROP TABLE shadowed_t")
+
+    cur.execute("SELECT data_type FROM information_schema.columns WHERE table_name = 'SHADOWED_T'")
+    assert cur.fetchall() == [("ARRAY",)]
+
+
+def test_temporary_table_semi_structured_type_isolated_between_sessions(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        conn1.cursor() as cur1,
+        conn2.cursor() as cur2,
+    ):
+        cur1.execute("CREATE TEMP TABLE sess_t (v ARRAY)")
+        cur2.execute("CREATE TEMP TABLE sess_t (v OBJECT)")
+
+        for cur, data_type in [(cur1, "ARRAY"), (cur2, "OBJECT")]:
+            cur.execute("SELECT data_type FROM information_schema.columns WHERE table_name = 'SESS_T'")
+            assert cur.fetchall() == [(data_type,)]
+
+
 def test_internal_temp_catalog_tables_hidden_from_show(dcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur.execute("CREATE TEMP TABLE visible_only_in_info_schema (id INT)")
 

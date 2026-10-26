@@ -19,6 +19,7 @@ from fakesnow.catalog_store import (
     TEMP_INFO_TABLES_VIEW,
     TEMP_SCHEMA,
     TEMP_TABLE_PREFIX,
+    ColumnMetadata,
     LoadHistoryRecord,
     LogicalName,
     PermanentTable,
@@ -27,7 +28,7 @@ from fakesnow.catalog_store import (
     TableMetadataStore,
     TempTable,
 )
-from fakesnow.transforms.transforms import SUCCESS_NOP, describe_table, describe_table_sql
+from fakesnow.transforms.transforms import SNOWFLAKE_TYPE, SUCCESS_NOP, describe_table, describe_table_sql
 
 __all__ = [
     "BoundStatement",
@@ -73,9 +74,9 @@ class _PendingTableComment:
 
 
 @dataclass(frozen=True)
-class _PendingTextLengths:
+class _PendingColumnMetadata:
     target: ResolvedTable
-    lengths: list[tuple[str, int]]
+    columns: list[ColumnMetadata]
 
 
 @dataclass
@@ -86,7 +87,7 @@ class _PendingEffects:
     rename_perm: _PendingRenamePerm | None = None
     altered_temp: TempTable | None = None
     table_comment: _PendingTableComment | None = None
-    text_lengths: _PendingTextLengths | None = None
+    column_metadata: _PendingColumnMetadata | None = None
 
 
 class SessionCatalog:
@@ -98,8 +99,8 @@ class SessionCatalog:
     DROP, TRUNCATE, COMMENT ON TABLE) targets only $current.
 
     DuckDB stores session temporary tables in a single flat temp.main namespace and does
-    not persist Snowflake-only metadata (VARCHAR(N) lengths or load history). SessionCatalog
-    owns statement binding and delegates post-execution metadata writes to TableMetadataStore:
+    not persist Snowflake-only metadata (VARCHAR(N) lengths, ARRAY/OBJECT types or load history).
+    SessionCatalog owns statement binding and delegates post-execution metadata writes to TableMetadataStore:
       - Table comments: DuckDB native COMMENT ON TABLE for both permanent and temporary tables.
       - Temporary tables: temp.main overlay tables/views keyed by temp_id, cleaned up
         automatically when the connection closes.
@@ -298,7 +299,7 @@ class SessionCatalog:
 
         # Always strip Snowflake's COMMENT = ... property before DuckDB sees the statement.
         comment = _pop_create_comment(expression)
-        text_lengths = _extract_text_lengths(expression)
+        column_metadata = _extract_column_metadata(expression)
 
         logical_name = _extract_logical_name(target, current_database, current_schema)
         if logical_name is None:
@@ -364,7 +365,7 @@ class SessionCatalog:
                 # DuckDB treats CREATE TABLE IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
                 return resolved
 
-        # Capture LIKE source before rewriting references so we can propagate VARCHAR(N) lengths.
+        # Capture LIKE source before rewriting references so we can propagate its column metadata.
         like_source = (
             self._resolve_table(like_prop.this, current_database, current_schema, live)
             if (like_prop := expression.find(exp.LikeProperty)) and isinstance(like_prop.this, exp.Table)
@@ -378,8 +379,8 @@ class SessionCatalog:
         )
         if comment is not None:
             effects.table_comment = _PendingTableComment(target=resolved, comment=comment)
-        if text_lengths:
-            effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
+        if column_metadata:
+            effects.column_metadata = _PendingColumnMetadata(target=resolved, columns=column_metadata)
         return resolved
 
     def _prepare_create_view(self, expression: exp.Create, skip_ids: set[int]) -> None:
@@ -537,8 +538,8 @@ class SessionCatalog:
                     effects.rename_perm = _PendingRenamePerm(old=resolved, new=new_target)
                 return None, new_target
 
-            if text_lengths := _extract_text_lengths(expression):
-                effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
+            if column_metadata := _extract_column_metadata(expression):
+                effects.column_metadata = _PendingColumnMetadata(target=resolved, columns=column_metadata)
             return None, resolved
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
@@ -576,8 +577,8 @@ class SessionCatalog:
 
         _rewrite_to_temp(target, resolved.physical_name, alias=None)
         effects.altered_temp = resolved
-        if text_lengths := _extract_text_lengths(expression):
-            effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
+        if column_metadata := _extract_column_metadata(expression):
+            effects.column_metadata = _PendingColumnMetadata(target=resolved, columns=column_metadata)
         return None, resolved
 
     def _prepare_truncate(
@@ -765,13 +766,13 @@ class SessionCatalog:
         """Apply catalog and metadata updates after DuckDB execution succeeds."""
         if effects.create_table is not None:
             pending = effects.create_table
-            like_lengths = self._store.read_text_lengths(pending.like_source) if pending.like_source is not None else []
+            like_columns = self._store.read_column_metadata(pending.like_source) if pending.like_source else []
             if isinstance(pending.target, TempTable):
                 self._store.register_temp_table(pending.target, replaced=pending.replaced_temp)
             else:
                 self._store.reset_permanent_table(pending.target)
-            if like_lengths:
-                self._store.write_text_lengths(pending.target, like_lengths)
+            if like_columns:
+                self._store.write_column_metadata(pending.target, like_columns)
 
         for dropped in effects.drops:
             if isinstance(dropped, TempTable):
@@ -795,8 +796,8 @@ class SessionCatalog:
                 touch_last_altered=effects.table_comment.touch_last_altered,
             )
 
-        if effects.text_lengths is not None:
-            self._store.write_text_lengths(effects.text_lengths.target, effects.text_lengths.lengths)
+        if effects.column_metadata is not None:
+            self._store.write_column_metadata(effects.column_metadata.target, effects.column_metadata.columns)
 
         if self._store.initialized and not in_transaction:
             self._store.prune_orphaned_temps()
@@ -845,8 +846,8 @@ def _pop_create_comment(expression: exp.Create) -> str | None:
     return comment
 
 
-def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str, int]]:
-    """Extract (column_name, character_maximum_length) pairs for VARCHAR/TEXT columns."""
+def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnMetadata]:
+    """Extract the VARCHAR/TEXT lengths and declared semi-structured types of the columns a statement defines."""
     if isinstance(expression, exp.Create):
         if isinstance(expression.this, exp.Schema):
             expressions = expression.this.expressions
@@ -858,21 +859,26 @@ def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str,
         expressions = expression.args.get("actions") or []
 
     text_types = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT)
-    text_lengths: list[tuple[str, int]] = []
+    columns: list[ColumnMetadata] = []
     for e in expressions:
-        if isinstance(e, exp.ColumnDef):
-            dts = [e.kind] if isinstance(e.kind, exp.DataType) and e.kind.this in text_types else []
-        elif isinstance(e, exp.AlterColumn):
-            dtype = e.args.get("dtype")
-            dts = [dtype] if isinstance(dtype, exp.DataType) and dtype.this in text_types else []
+        if isinstance(e, (exp.ColumnDef, exp.AlterColumn)):
+            declared = e.args.get("kind" if isinstance(e, exp.ColumnDef) else "dtype")
+            dts = [declared] if isinstance(declared, exp.DataType) and declared.this in text_types else []
         else:
+            # a CTAS column has the type it's cast to
+            declared = col.to if isinstance(col := e.unalias(), exp.Cast) else None
             dts = [dt for dt in e.find_all(exp.DataType) if dt.this in text_types]
 
-        if not dts:
+        data_type = declared.meta.get(SNOWFLAKE_TYPE) if isinstance(declared, exp.DataType) else None
+        if not (dts or data_type):
             continue
 
         col_name = e.alias if isinstance(e, exp.Alias) else e.name
         if not col_name:
+            continue
+
+        if data_type:
+            columns.append(ColumnMetadata(col_name, data_type=data_type))
             continue
 
         if (
@@ -884,9 +890,9 @@ def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str,
             size = int(dt_size.this.this)
         else:
             size = 16777216
-        text_lengths.append((col_name, size))
+        columns.append(ColumnMetadata(col_name, character_maximum_length=size))
 
-    return text_lengths
+    return columns
 
 
 def _is_info_schema_overlay_target(table: exp.Table) -> bool:

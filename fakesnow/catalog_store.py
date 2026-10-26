@@ -61,6 +61,7 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
     column_name VARCHAR NOT NULL,
     character_maximum_length INTEGER,
     character_octet_length INTEGER,
+    data_type VARCHAR,
     PRIMARY KEY (temp_id, column_name)
 );
 
@@ -109,6 +110,7 @@ SELECT
         table_name="r.table_name",
         char_max_length="ext.character_maximum_length",
         char_octet_length="ext.character_octet_length",
+        data_type="ext.data_type",
     )
 }
 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
@@ -171,6 +173,14 @@ class LoadHistoryRecord(NamedTuple):
     error_limit: int | None
 
 
+class ColumnMetadata(NamedTuple):
+    """Snowflake column metadata DuckDB doesn't keep: a VARCHAR length, or a declared type DuckDB stores as another."""
+
+    column_name: str
+    character_maximum_length: int | None = None
+    data_type: str | None = None
+
+
 @dataclass(frozen=True)
 class PermanentTable:
     """Resolved permanent table identity."""
@@ -224,7 +234,7 @@ ResolvedTable = PermanentTable | TempTable
 
 
 class TableMetadataStore:
-    """Owns DuckDB metadata tables, overlay views, comments, text lengths, and load history."""
+    """Owns DuckDB metadata tables, overlay views, comments, column metadata, and load history."""
 
     def __init__(self, duck_conn: DuckDBPyConnection) -> None:
         self._duck_conn = duck_conn
@@ -429,21 +439,22 @@ class TableMetadataStore:
         if touch_last_altered and isinstance(target, TempTable):
             self.touch_temp_last_altered(target.temp_id)
 
-    def write_text_lengths(self, target: ResolvedTable, lengths: Sequence[tuple[str, int]]) -> None:
+    def write_column_metadata(self, target: ResolvedTable, columns: Sequence[ColumnMetadata]) -> None:
         if isinstance(target, TempTable):
             self._duck_conn.executemany(
                 f"""
                 INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
-                    (temp_id, column_name, character_maximum_length, character_octet_length)
-                VALUES (?, ?, ?, ?)
+                    (temp_id, column_name, character_maximum_length, character_octet_length, data_type)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (temp_id, column_name)
                 DO UPDATE SET
                     character_maximum_length = excluded.character_maximum_length,
-                    character_octet_length = excluded.character_octet_length
+                    character_octet_length = excluded.character_octet_length,
+                    data_type = excluded.data_type
                 """,
                 [
-                    (target.temp_id, col_name, size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
-                    for col_name, size in lengths
+                    (target.temp_id, c.column_name, c.character_maximum_length, _octet_length(c), c.data_type)
+                    for c in columns
                 ],
             )
             return
@@ -452,43 +463,51 @@ class TableMetadataStore:
             """
             INSERT INTO _fs_global._fs_information_schema._fs_columns_ext
                 (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name,
-                 ext_character_maximum_length, ext_character_octet_length)
-            VALUES (?, ?, ?, ?, ?, ?)
+                 ext_character_maximum_length, ext_character_octet_length, ext_data_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
             DO UPDATE SET
                 ext_character_maximum_length = excluded.ext_character_maximum_length,
-                ext_character_octet_length = excluded.ext_character_octet_length
+                ext_character_octet_length = excluded.ext_character_octet_length,
+                ext_data_type = excluded.ext_data_type
             """,
             [
-                (target.database, target.schema, target.table, col_name, size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
-                for col_name, size in lengths
+                (
+                    target.database,
+                    target.schema,
+                    target.table,
+                    c.column_name,
+                    c.character_maximum_length,
+                    _octet_length(c),
+                    c.data_type,
+                )
+                for c in columns
             ],
         )
 
-    def read_text_lengths(self, src: ResolvedTable) -> list[tuple[str, int]]:
+    def read_column_metadata(self, src: ResolvedTable) -> list[ColumnMetadata]:
         if isinstance(src, TempTable):
             if not self._initialized:
                 return []
             rows = self._duck_conn.execute(
                 f"""
-                SELECT column_name, character_maximum_length
+                SELECT column_name, character_maximum_length, data_type
                 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
-                WHERE temp_id = ? AND character_maximum_length IS NOT NULL
+                WHERE temp_id = ?
                 """,
                 [src.temp_id],
             ).fetchall()
         else:
             rows = self._duck_conn.execute(
                 """
-                SELECT ext_column_name, ext_character_maximum_length
+                SELECT ext_column_name, ext_character_maximum_length, ext_data_type
                 FROM _fs_global._fs_information_schema._fs_columns_ext
                 WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
-                  AND ext_character_maximum_length IS NOT NULL
                 """,
                 [src.database, src.schema, src.table],
             ).fetchall()
 
-        return [(str(col), int(size)) for col, size in rows]
+        return [ColumnMetadata(*row) for row in rows]
 
     def prune_orphaned_temps(self) -> None:
         """Drop physical temp tables whose owning schema was dropped or replaced."""
@@ -514,3 +533,9 @@ class TableMetadataStore:
             # Never interfere with an active or aborted transaction; stale rows are already
             # hidden from reads and views by the duckdb_schemas() OID join.
             pass
+
+
+def _octet_length(column: ColumnMetadata) -> int | None:
+    if column.character_maximum_length is None:
+        return None
+    return min(column.character_maximum_length * 4, MAX_VARCHAR_OCTET_LENGTH)
