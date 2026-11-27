@@ -140,17 +140,15 @@ def test_execute_string(conn: snowflake.connector.SnowflakeConnection):
 
 
 @pytest.mark.parametrize(
-    "metadata_statement,metadata_arg",
+    ("metadata_statement", "metadata_arg"),
     [
         # these statements add metadata to SUCCESS_NOP
         ("ALTER TABLE table1 ALTER id COMMENT 'column comment'", "col_comments"),
-        ("COMMENT ON TABLE table1 IS 'table comment'", "table_comment"),
-        ("ALTER TABLE table1 SET COMMENT = 'table comment'", "table_comment"),
         ("ALTER SESSION SET AUTOCOMMIT = FALSE", "set_autocommit"),
     ],
 )
 def test_success_nop_metadata_is_not_inherited(metadata_statement: str, metadata_arg: str):
-    custom_args = {"col_comments", "table_comment", "set_autocommit"}
+    custom_args = {"col_comments", "set_autocommit"}
 
     with fakesnow.patch(nop_regexes=["^CALL.*"]):
         with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
@@ -164,8 +162,7 @@ def test_success_nop_metadata_is_not_inherited(metadata_statement: str, metadata
 
         with snowflake.connector.connect() as conn, conn.cursor() as cur:
             # The skipped CALL produces a SUCCESS_NOP which must not inherit metadata from the prior
-            # statement. Leaked table_comment metadata would cause and insert into the
-            # information-schema and produce an AssertionError
+            # statement.
             cur.execute("call this_procedure_does_not_exist('foo', 'bar);")
             assert cur.fetchall() == [("Statement executed successfully.",)]
 

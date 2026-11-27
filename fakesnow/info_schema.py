@@ -323,27 +323,3 @@ def fs_global_creation_sql() -> str:
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_STAGES_TABLE};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_FILE_FORMATS_TABLE}
     """
-
-
-def insert_table_comment_sql(catalog: str, schema: str, table: str, comment: str) -> str:
-    return f"""
-        INSERT INTO _fs_global._fs_information_schema._fs_tables_ext
-        values ('{catalog}', '{schema}', '{table}', '{comment}')
-        ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name)
-        DO UPDATE SET comment = excluded.comment
-    """
-
-
-def insert_text_lengths_sql(catalog: str, schema: str, table: str, text_lengths: list[tuple[str, int]]) -> str:
-    values = ", ".join(
-        f"('{catalog}', '{schema}', '{table}', '{col_name}', {size}, {min(size * 4, 16777216)})"
-        for (col_name, size) in text_lengths
-    )
-
-    return f"""
-        INSERT INTO _fs_global._fs_information_schema._fs_columns_ext
-        values {values}
-        ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
-        DO UPDATE SET ext_character_maximum_length = excluded.ext_character_maximum_length,
-            ext_character_octet_length = excluded.ext_character_octet_length
-    """

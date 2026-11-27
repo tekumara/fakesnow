@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import duckdb
 import snowflake.connector.errors
@@ -18,8 +19,10 @@ TEMP_SCHEMA = "main"
 TEMP_TABLE_PREFIX = "_fs_temp_tbl_"
 TEMP_CATALOG_TABLE = "_fs_temp_tables"
 TEMP_COLUMNS_EXT_TABLE = "_fs_temp_columns_ext"
+TEMP_LOAD_HISTORY_TABLE = "_fs_temp_load_history"
 TEMP_INFO_TABLES_VIEW = "_fs_temp_info_tables"
 TEMP_INFO_COLUMNS_VIEW = "_fs_temp_info_columns"
+TEMP_INFO_LOAD_HISTORY_VIEW = "_fs_temp_info_load_history"
 
 LogicalName = tuple[str, str, str]
 
@@ -41,6 +44,21 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
     character_maximum_length INTEGER,
     character_octet_length INTEGER,
     PRIMARY KEY (physical_name, column_name)
+);
+
+CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} (
+    temp_id VARCHAR NOT NULL,
+    file_name VARCHAR NOT NULL,
+    last_load_time TIMESTAMPTZ NOT NULL,
+    status VARCHAR NOT NULL,
+    row_count INTEGER,
+    row_parsed INTEGER,
+    first_error_message VARCHAR,
+    first_error_line_number INTEGER,
+    first_error_character_position INTEGER,
+    first_error_col_name VARCHAR,
+    error_count INTEGER,
+    error_limit INTEGER
 );
 
 CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_TABLES_VIEW} AS
@@ -139,7 +157,49 @@ LEFT JOIN duckdb_columns() ddb_columns
  AND ddb_columns.schema_name = '{TEMP_SCHEMA}'
  AND ddb_columns.table_name = r.physical_name
  AND ddb_columns.column_name = columns.column_name;
+
+CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_LOAD_HISTORY_VIEW} AS
+SELECT
+    r.database_name AS DATABASE_NAME,
+    r.schema_name AS SCHEMA_NAME,
+    lh.file_name AS FILE_NAME,
+    r.table_name AS TABLE_NAME,
+    lh.last_load_time AS LAST_LOAD_TIME,
+    lh.status AS STATUS,
+    lh.row_count AS ROW_COUNT,
+    lh.row_parsed AS ROW_PARSED,
+    lh.first_error_message AS FIRST_ERROR_MESSAGE,
+    lh.first_error_line_number AS FIRST_ERROR_LINE_NUMBER,
+    lh.first_error_character_position AS FIRST_ERROR_CHARACTER_POSITION,
+    lh.first_error_col_name AS FIRST_ERROR_COL_NAME,
+    lh.error_count AS ERROR_COUNT,
+    lh.error_limit AS ERROR_LIMIT
+FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} lh
+JOIN {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
+  ON r.temp_id = lh.temp_id
+JOIN duckdb_tables() t
+  ON t.temporary AND t.table_name = r.physical_name
+JOIN duckdb_schemas() s
+  ON s.oid = r.owner_schema_oid;
 """
+
+
+class LoadHistoryRecord(NamedTuple):
+    """Represents a record in the INFORMATION_SCHEMA.LOAD_HISTORY table."""
+
+    schema_name: str
+    file_name: str
+    table_name: str
+    last_load_time: str  # ISO8601 datetime with timezone
+    status: str
+    row_count: int
+    row_parsed: int
+    first_error_message: str | None
+    first_error_line_number: int | None
+    first_error_character_position: int | None
+    first_error_col_name: str | None
+    error_count: int
+    error_limit: int | None
 
 
 @dataclass(frozen=True)
@@ -155,6 +215,15 @@ class TempTable:
     def logical_name(self) -> LogicalName:
         return (self.database, self.schema, self.table)
 
+    def as_resolved(self) -> ResolvedTable:
+        return ResolvedTable(
+            database=self.database,
+            schema=self.schema,
+            table=self.table,
+            is_temporary=True,
+            temp_id=self.temp_id,
+        )
+
 
 @dataclass(frozen=True)
 class ResolvedTable:
@@ -164,6 +233,7 @@ class ResolvedTable:
     schema: str
     table: str
     is_temporary: bool
+    temp_id: str | None = None
 
     @property
     def logical_name(self) -> LogicalName:
@@ -183,12 +253,18 @@ class BoundStatement:
 
 
 @dataclass(frozen=True)
-class _PendingCreate:
+class _PendingCreateTemp:
     table: TempTable
     replaced: TempTable | None = None
-    comment: str | None = None
-    text_lengths: list[tuple[str, int]] = field(default_factory=list)
-    like_source: TempTable | None = None
+    like_source: ResolvedTable | None = None
+    like_source_temp: TempTable | None = None
+
+
+@dataclass(frozen=True)
+class _PendingCreatePerm:
+    target: ResolvedTable
+    like_source: ResolvedTable | None = None
+    like_source_temp: TempTable | None = None
 
 
 @dataclass(frozen=True)
@@ -200,27 +276,49 @@ class _PendingRename:
     new_schema_oid: int
 
 
+@dataclass(frozen=True)
+class _PendingTableComment:
+    target: ResolvedTable
+    comment: str
+    temp: TempTable | None = None
+    touch_last_altered: bool = False
+
+
+@dataclass(frozen=True)
+class _PendingTextLengths:
+    target: ResolvedTable
+    lengths: list[tuple[str, int]]
+    temp: TempTable | None = None
+
+
 @dataclass
 class _PendingEffects:
-    create_temp: _PendingCreate | None = None
+    create_temp: _PendingCreateTemp | None = None
+    create_perm: _PendingCreatePerm | None = None
     drop_temps: list[TempTable] = field(default_factory=list)
+    drop_perms: list[ResolvedTable] = field(default_factory=list)
     rename_temp: _PendingRename | None = None
     altered_temp: TempTable | None = None
-    altered_text_lengths: list[tuple[str, int]] = field(default_factory=list)
-    comment_temp: tuple[TempTable, str] | None = None
+    table_comment: _PendingTableComment | None = None
+    text_lengths: _PendingTextLengths | None = None
 
 
-class TemporaryTableCatalog:
-    """Per-connection DuckDB-resident overlay catalog for Snowflake temporary tables.
+class SessionCatalog:
+    """Unified per-connection binder and table metadata owner for permanent and temporary tables.
 
     Snowflake scopes temporary tables to (session, database, schema, table) and resolves
-    unqualified names along SEARCH_PATH ($current, $public), checking temporary before
-    permanent within each schema. DuckDB stores session temporary tables in a single flat
-    temp.main namespace.
+    unqualified query/DML/DESCRIBE names along SEARCH_PATH ($current, $public), checking
+    temporary before permanent within each schema, while unqualified DDL (CREATE, ALTER,
+    DROP, TRUNCATE, COMMENT ON TABLE) targets only $current.
 
-    This catalog maps logical Snowflake names to unique physical tables in temp.main and
-    stores all catalog and column-length metadata in connection-local DuckDB temp tables,
-    so closing the connection cleans up everything automatically.
+    DuckDB stores session temporary tables in a single flat temp.main namespace and does
+    not persist Snowflake-only metadata (VARCHAR(N) lengths, permanent table comments in
+    information_schema._fs_tables_ext, or load history). SessionCatalog owns statement
+    binding and all post-execution metadata writes for both permanent and temporary tables:
+      - Temporary tables: temp.main overlay tables/views + DuckDB native COMMENT ON TABLE,
+        cleaned up automatically when the connection closes.
+      - Permanent tables: _fs_global._fs_information_schema._fs_tables_ext / _fs_columns_ext
+        and per-database _fs_information_schema._fs_load_history.
     """
 
     def __init__(self, duck_conn: DuckDBPyConnection) -> None:
@@ -266,6 +364,61 @@ class TemporaryTableCatalog:
             [database, schema, table],
         ).fetchall()
         return TempTable(*rows[0]) if rows else None
+
+    def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
+        """Return whether file_name was previously loaded into this table instance."""
+        if target.is_temporary:
+            if not self._initialized or target.temp_id is None:
+                return False
+            rows = self._duck_conn.execute(
+                f"SELECT 1 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} "
+                "WHERE temp_id = ? AND file_name = ? LIMIT 1",
+                [target.temp_id, file_name],
+            ).fetchall()
+            return bool(rows)
+
+        rows = self._duck_conn.execute(
+            f"SELECT 1 FROM {target.database}._fs_information_schema._fs_load_history "
+            "WHERE FILE_NAME = ? AND TABLE_NAME = ? AND SCHEMA_NAME = ? LIMIT 1",
+            [file_name, target.table, target.schema],
+        ).fetchall()
+        return bool(rows)
+
+    def record_load_history(self, target: ResolvedTable, records: Sequence[LoadHistoryRecord]) -> None:
+        """Persist COPY INTO load-history rows for either a temporary or permanent table."""
+        if not records:
+            return
+        if target.is_temporary:
+            assert target.temp_id is not None
+            self._ensure_initialized()
+            self._duck_conn.executemany(
+                f"INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        target.temp_id,
+                        h.file_name,
+                        h.last_load_time,
+                        h.status,
+                        h.row_count,
+                        h.row_parsed,
+                        h.first_error_message,
+                        h.first_error_line_number,
+                        h.first_error_character_position,
+                        h.first_error_col_name,
+                        h.error_count,
+                        h.error_limit,
+                    )
+                    for h in records
+                ],
+            )
+            return
+
+        self._duck_conn.executemany(
+            f"INSERT INTO {target.database}._fs_information_schema._fs_load_history "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [tuple(h) for h in records],
+        )
 
     def _schema_oid(self, database: str, schema: str) -> int | None:
         rows = self._duck_conn.execute(
@@ -353,13 +506,27 @@ class TemporaryTableCatalog:
 
         return None, None
 
+    def _resolve_like_source(
+        self,
+        table: exp.Table,
+        current_database: str | None,
+        current_schema: str | None,
+        live: dict[LogicalName, TempTable],
+    ) -> tuple[ResolvedTable | None, TempTable | None]:
+        temp, public_perm = self._resolve_table(table, current_database, current_schema, live)
+        if temp is not None:
+            return temp.as_resolved(), temp
+        if public_perm is not None:
+            return ResolvedTable(*public_perm, is_temporary=False), None
+        return _permanent_resolved_table(table, current_database, current_schema), None
+
     def prepare(
         self,
         expression: Expr,
         current_database: str | None,
         current_schema: str | None,
     ) -> BoundStatement:
-        """Bind a normalized Snowflake AST against the session's temporary-table overlay."""
+        """Bind a normalized Snowflake AST and capture pending metadata effects."""
         effects = _PendingEffects()
         resolved_target: ResolvedTable | None = None
         bound_expr = expression
@@ -370,27 +537,6 @@ class TemporaryTableCatalog:
                 target=target,
                 _commit=lambda in_tx: self._apply_effects(effects, in_transaction=in_tx),
             )
-
-        # Handle table_comment already extracted by extract_comment_on_table for
-        # COMMENT ON TABLE / ALTER TABLE SET COMMENT (transformed into SUCCESS_NOP).
-        if (
-            self._initialized
-            and not isinstance(expression, exp.Create)
-            and (table_comment := expression.args.get("table_comment"))
-            and isinstance(table_comment, tuple)
-            and len(table_comment) == 2
-        ):
-            target_table, comment = table_comment
-            if isinstance(target_table, exp.Table) and isinstance(comment, str):
-                live = {t.logical_name: t for t in self._live_catalog_rows()}
-                temp, _ = self._resolve_table(target_table, current_database, current_schema, live)
-                if temp is not None:
-                    effects.comment_temp = (temp, comment)
-                    expression.args.pop("table_comment", None)
-                    return make_bound(
-                        expression,
-                        ResolvedTable(temp.database, temp.schema, temp.table, is_temporary=True),
-                    )
 
         live = {t.logical_name: t for t in self._live_catalog_rows()}
         skip_ids: set[int] = set()
@@ -403,10 +549,18 @@ class TemporaryTableCatalog:
             )
         elif _is_create_perm_table(expression):
             assert isinstance(expression, exp.Create)
-            target = _extract_target_table(expression.this)
-            if target is not None:
-                skip_ids.add(id(target))
-                resolved_target = _permanent_resolved_table(target, current_database, current_schema)
+            resolved_target = self._prepare_create_perm(
+                expression, current_database, current_schema, live, effects, skip_ids
+            )
+        elif _is_create_view(expression):
+            assert isinstance(expression, exp.Create)
+            self._prepare_create_view(expression, skip_ids)
+        elif isinstance(expression, exp.Comment) and str(expression.args.get("kind") or "").upper() == "TABLE":
+            replaced_expr, resolved_target = self._prepare_comment_on_table(
+                expression, current_database, current_schema, live, effects
+            )
+            if replaced_expr is not None:
+                return make_bound(replaced_expr, resolved_target)
         elif isinstance(expression, exp.Drop) and str(expression.args.get("kind") or "").upper() == "TABLE":
             resolved_target = self._prepare_drop(expression, current_database, current_schema, live, effects, skip_ids)
         elif isinstance(expression, exp.Alter) and str(expression.args.get("kind") or "").upper() == "TABLE":
@@ -467,6 +621,10 @@ class TemporaryTableCatalog:
             return None
         skip_ids.add(id(target))
 
+        # Always strip Snowflake's COMMENT = ... property before DuckDB sees the statement.
+        comment = _pop_create_comment(expression)
+        text_lengths = _extract_text_lengths(expression)
+
         table_name = _ident_name(target.this)
         db = _ident_name(target.args.get("catalog")) or current_database
         schema = _ident_name(target.args.get("db")) or current_schema
@@ -486,23 +644,22 @@ class TemporaryTableCatalog:
         _strip_foreign_key_constraints(expression)
 
         # Capture LIKE source before rewriting references so we can propagate VARCHAR(N) lengths.
-        like_source: TempTable | None = None
+        like_source: ResolvedTable | None = None
+        like_source_temp: TempTable | None = None
         if (like_prop := expression.find(exp.LikeProperty)) and isinstance(like_prop.this, exp.Table):
-            like_source, _ = self._resolve_table(like_prop.this, current_database, current_schema, live)
+            like_source, like_source_temp = self._resolve_like_source(
+                like_prop.this, current_database, current_schema, live
+            )
 
         existing = live.get((db, schema, table_name))
         replace = bool(expression.args.get("replace"))
         if_not_exists = bool(expression.args.get("exists"))
 
-        resolved = ResolvedTable(db, schema, table_name, is_temporary=True)
-
         if existing is not None:
             if if_not_exists:
                 # Let DuckDB treat CREATE TEMPORARY TABLE IF NOT EXISTS <existing> as a no-op.
                 _set_temp_target(target, existing.physical_name)
-                expression.args.pop("table_comment", None)
-                expression.args.pop("text_lengths", None)
-                return resolved
+                return existing.as_resolved()
             if not replace:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"SQL compilation error:\nObject '{table_name}' already exists.",
@@ -517,14 +674,6 @@ class TemporaryTableCatalog:
         # CREATE OR REPLACE TEMP TABLE t AS SELECT * FROM t atomic.
         expression.set("replace", False)
 
-        comment: str | None = None
-        if table_comment := expression.args.pop("table_comment", None):
-            _, comment_val = table_comment
-            if isinstance(comment_val, str):
-                comment = comment_val
-
-        text_lengths: list[tuple[str, int]] = list(expression.args.pop("text_lengths", None) or [])
-
         new_table = TempTable(
             temp_id=temp_id,
             physical_name=physical_name,
@@ -533,14 +682,130 @@ class TemporaryTableCatalog:
             table=table_name,
             owner_schema_oid=schema_oid,
         )
-        effects.create_temp = _PendingCreate(
+        resolved = new_table.as_resolved()
+        effects.create_temp = _PendingCreateTemp(
             table=new_table,
             replaced=existing,
-            comment=comment,
-            text_lengths=text_lengths,
             like_source=like_source,
+            like_source_temp=like_source_temp,
         )
+        if comment is not None:
+            effects.table_comment = _PendingTableComment(target=resolved, comment=comment, temp=new_table)
+        if text_lengths:
+            effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths, temp=new_table)
         return resolved
+
+    def _prepare_create_perm(
+        self,
+        expression: exp.Create,
+        current_database: str | None,
+        current_schema: str | None,
+        live: dict[LogicalName, TempTable],
+        effects: _PendingEffects,
+        skip_ids: set[int],
+    ) -> ResolvedTable | None:
+        target = _extract_target_table(expression.this)
+        if target is None:
+            return None
+        skip_ids.add(id(target))
+
+        # Always strip Snowflake's COMMENT = ... property before DuckDB sees the statement.
+        comment = _pop_create_comment(expression)
+        text_lengths = _extract_text_lengths(expression)
+
+        like_source: ResolvedTable | None = None
+        like_source_temp: TempTable | None = None
+        if (like_prop := expression.find(exp.LikeProperty)) and isinstance(like_prop.this, exp.Table):
+            like_source, like_source_temp = self._resolve_like_source(
+                like_prop.this, current_database, current_schema, live
+            )
+
+        resolved = _permanent_resolved_table(target, current_database, current_schema)
+        if resolved is None:
+            return None
+
+        if_not_exists = bool(expression.args.get("exists"))
+        if if_not_exists and self._permanent_relation_exists(resolved.database, resolved.schema, resolved.table):
+            # DuckDB treats CREATE TABLE IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
+            return resolved
+
+        effects.create_perm = _PendingCreatePerm(
+            target=resolved,
+            like_source=like_source,
+            like_source_temp=like_source_temp,
+        )
+        if comment is not None:
+            effects.table_comment = _PendingTableComment(target=resolved, comment=comment)
+        if text_lengths:
+            effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
+        return resolved
+
+    def _prepare_create_view(self, expression: exp.Create, skip_ids: set[int]) -> None:
+        _pop_create_comment(expression)
+        if target := _extract_target_table(expression.this):
+            skip_ids.add(id(target))
+
+    def _prepare_comment_on_table(
+        self,
+        expression: exp.Comment,
+        current_database: str | None,
+        current_schema: str | None,
+        live: dict[LogicalName, TempTable],
+        effects: _PendingEffects,
+    ) -> tuple[Expr | None, ResolvedTable | None]:
+        target = expression.this
+        comment_expr = expression.args.get("expression")
+        if not isinstance(target, exp.Table) or not isinstance(comment_expr, (exp.Literal, exp.RawString, exp.Var)):
+            return None, None
+
+        return self._prepare_table_comment(
+            target,
+            comment_expr.this,
+            if_exists=bool(expression.args.get("exists")),
+            current_database=current_database,
+            current_schema=current_schema,
+            live=live,
+            effects=effects,
+        )
+
+    def _prepare_table_comment(
+        self,
+        target: exp.Table,
+        comment: str,
+        *,
+        if_exists: bool,
+        current_database: str | None,
+        current_schema: str | None,
+        live: dict[LogicalName, TempTable],
+        effects: _PendingEffects,
+    ) -> tuple[Expr | None, ResolvedTable | None]:
+        # DDL operates only in $current when unqualified (never falls back to $public).
+        temp, _ = self._resolve_table(target, current_database, current_schema, live, allow_public_fallback=False)
+        if temp is not None:
+            resolved = temp.as_resolved()
+            effects.table_comment = _PendingTableComment(
+                target=resolved, comment=comment, temp=temp, touch_last_altered=True
+            )
+            return SUCCESS_NOP.copy(), resolved
+
+        resolved = _permanent_resolved_table(target, current_database, current_schema)
+        if resolved is None:
+            return None, None
+
+        if not self._permanent_relation_exists(resolved.database, resolved.schema, resolved.table):
+            if if_exists:
+                return SUCCESS_NOP.copy(), None
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=(
+                    "SQL compilation error:\n"
+                    f"Table '{resolved.database}.{resolved.schema}.{resolved.table}' does not exist or not authorized."
+                ),
+                errno=2003,
+                sqlstate="42S02",
+            )
+
+        effects.table_comment = _PendingTableComment(target=resolved, comment=comment)
+        return SUCCESS_NOP.copy(), resolved
 
     def _prepare_drop(
         self,
@@ -561,18 +826,18 @@ class TemporaryTableCatalog:
         first_target: ResolvedTable | None = None
         for table in tables:
             skip_ids.add(id(table))
-            temp, public_perm = self._resolve_table(table, current_database, current_schema, live)
+            temp, _ = self._resolve_table(table, current_database, current_schema, live, allow_public_fallback=False)
             if temp is not None:
                 _rewrite_to_temp(table, temp.physical_name, alias=None)
                 effects.drop_temps.append(temp)
                 if first_target is None:
-                    first_target = ResolvedTable(temp.database, temp.schema, temp.table, is_temporary=True)
-            elif public_perm is not None:
-                _qualify_table(table, *public_perm)
-                if first_target is None:
-                    first_target = ResolvedTable(*public_perm, is_temporary=False)
-            elif first_target is None:
-                first_target = _permanent_resolved_table(table, current_database, current_schema)
+                    first_target = temp.as_resolved()
+            else:
+                perm = _permanent_resolved_table(table, current_database, current_schema)
+                if perm is not None:
+                    effects.drop_perms.append(perm)
+                    if first_target is None:
+                        first_target = perm
         return first_target
 
     def _prepare_alter(
@@ -584,25 +849,40 @@ class TemporaryTableCatalog:
         effects: _PendingEffects,
         skip_ids: set[int],
     ) -> tuple[Expr | None, ResolvedTable | None]:
-        """Prepare ALTER TABLE. Returns (replacement_expr, target) when handled as a catalog-only rename."""
+        """Prepare ALTER TABLE, returning (replacement_expr, target) for catalog-only operations."""
         target = expression.this
         if not isinstance(target, exp.Table):
             return None, None
         skip_ids.add(id(target))
 
-        temp, public_perm = self._resolve_table(target, current_database, current_schema, live)
+        if (
+            (sexp := expression.find(exp.AlterSet))
+            and (scp := sexp.find(exp.SchemaCommentProperty))
+            and isinstance(scp.this, (exp.Literal, exp.RawString, exp.Var))
+        ):
+            return self._prepare_table_comment(
+                target,
+                scp.this.this,
+                if_exists=bool(expression.args.get("exists")),
+                current_database=current_database,
+                current_schema=current_schema,
+                live=live,
+                effects=effects,
+            )
+
+        temp, _ = self._resolve_table(target, current_database, current_schema, live, allow_public_fallback=False)
         if temp is None:
-            if public_perm is not None:
-                _qualify_table(target, *public_perm)
-                return None, ResolvedTable(*public_perm, is_temporary=False)
-            return None, _permanent_resolved_table(target, current_database, current_schema)
+            resolved = _permanent_resolved_table(target, current_database, current_schema)
+            if resolved is not None and (text_lengths := _extract_text_lengths(expression)):
+                effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
+            return None, resolved
 
         actions = expression.args.get("actions") or []
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
             new_tbl = actions[0].this
             new_name = _ident_name(new_tbl.this)
             if not new_name:
-                return None, ResolvedTable(temp.database, temp.schema, temp.table, is_temporary=True)
+                return None, temp.as_resolved()
             new_db = _ident_name(new_tbl.args.get("catalog")) or temp.database
             new_schema = _ident_name(new_tbl.args.get("db")) or temp.schema
             new_schema_oid = self._schema_oid(new_db, new_schema)
@@ -626,13 +906,16 @@ class TemporaryTableCatalog:
                 new_table=new_name,
                 new_schema_oid=new_schema_oid,
             )
-            return SUCCESS_NOP.copy(), ResolvedTable(new_db, new_schema, new_name, is_temporary=True)
+            return SUCCESS_NOP.copy(), ResolvedTable(
+                new_db, new_schema, new_name, is_temporary=True, temp_id=temp.temp_id
+            )
 
         _rewrite_to_temp(target, temp.physical_name, alias=None)
         effects.altered_temp = temp
-        if text_lengths := expression.args.pop("text_lengths", None):
-            effects.altered_text_lengths = list(text_lengths)
-        return None, ResolvedTable(temp.database, temp.schema, temp.table, is_temporary=True)
+        resolved = temp.as_resolved()
+        if text_lengths := _extract_text_lengths(expression):
+            effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths, temp=temp)
+        return None, resolved
 
     def _prepare_truncate(
         self,
@@ -650,11 +933,9 @@ class TemporaryTableCatalog:
                 targets.append(tbl)
         for table in targets:
             skip_ids.add(id(table))
-            temp, public_perm = self._resolve_table(table, current_database, current_schema, live)
+            temp, _ = self._resolve_table(table, current_database, current_schema, live, allow_public_fallback=False)
             if temp is not None:
                 _rewrite_to_temp(table, temp.physical_name, alias=None)
-            elif public_perm is not None:
-                _qualify_table(table, *public_perm)
 
     def _prepare_describe(
         self,
@@ -674,7 +955,7 @@ class TemporaryTableCatalog:
         temp, public_perm = self._resolve_table(table, current_database, current_schema, live)
         if temp is not None:
             _rewrite_to_temp(table, temp.physical_name, alias=None)
-            return ResolvedTable(temp.database, temp.schema, temp.table, is_temporary=True)
+            return temp.as_resolved()
         if public_perm is not None:
             _qualify_table(table, *public_perm)
             return ResolvedTable(*public_perm, is_temporary=False)
@@ -696,7 +977,7 @@ class TemporaryTableCatalog:
         temp, public_perm = self._resolve_table(target, current_database, current_schema, live)
         if temp is not None:
             _rewrite_to_temp(target, temp.physical_name, alias=None)
-            return ResolvedTable(temp.database, temp.schema, temp.table, is_temporary=True)
+            return temp.as_resolved()
         if public_perm is not None:
             _qualify_table(target, *public_perm)
             return ResolvedTable(*public_perm, is_temporary=False)
@@ -822,22 +1103,33 @@ class TemporaryTableCatalog:
 
     def _overlay_info_schema_table(self, table: exp.Table, current_database: str | None) -> None:
         name = _ident_name(table.this)
-        assert name in {"_FS_TABLES", "_FS_COLUMNS"}
+        assert name in {"_FS_TABLES", "_FS_COLUMNS", "_FS_LOAD_HISTORY"}
         catalog = _ident_name(table.args.get("catalog")) or current_database
         if not catalog:
             return
 
-        temp_view = TEMP_INFO_TABLES_VIEW if name == "_FS_TABLES" else TEMP_INFO_COLUMNS_VIEW
         alias = table.args.get("alias")
         perm_ref = table.copy()
         perm_ref.set("alias", None)
         catalog_lit = exp.Literal.string(catalog).sql(dialect="duckdb")
-        union_sql = (
-            f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
-            f"UNION ALL "
-            f"SELECT * FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{temp_view} "
-            f"WHERE TABLE_CATALOG = {catalog_lit}"
-        )
+        if name == "_FS_LOAD_HISTORY":
+            union_sql = (
+                f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
+                f"UNION ALL "
+                f"SELECT SCHEMA_NAME, FILE_NAME, TABLE_NAME, LAST_LOAD_TIME, STATUS, "
+                f"ROW_COUNT, ROW_PARSED, FIRST_ERROR_MESSAGE, FIRST_ERROR_LINE_NUMBER, "
+                f"FIRST_ERROR_CHARACTER_POSITION, FIRST_ERROR_COL_NAME, ERROR_COUNT, ERROR_LIMIT "
+                f"FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_LOAD_HISTORY_VIEW} "
+                f"WHERE DATABASE_NAME = {catalog_lit}"
+            )
+        else:
+            temp_view = TEMP_INFO_TABLES_VIEW if name == "_FS_TABLES" else TEMP_INFO_COLUMNS_VIEW
+            union_sql = (
+                f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
+                f"UNION ALL "
+                f"SELECT * FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{temp_view} "
+                f"WHERE TABLE_CATALOG = {catalog_lit}"
+            )
         subquery = exp.Subquery(
             this=sqlglot.parse_one(union_sql, read="duckdb"),
             alias=alias or exp.TableAlias(this=exp.Identifier(this=name, quoted=False)),
@@ -845,7 +1137,7 @@ class TemporaryTableCatalog:
         table.replace(subquery)
 
     def _apply_effects(self, effects: _PendingEffects, *, in_transaction: bool) -> None:
-        """Apply catalog and session-local metadata updates after DuckDB execution succeeds."""
+        """Apply catalog and metadata updates after DuckDB execution succeeds."""
         if effects.create_temp is not None:
             self._ensure_initialized()
             pending = effects.create_temp
@@ -861,25 +1153,32 @@ class TemporaryTableCatalog:
                 """,
                 [tbl.temp_id, tbl.physical_name, tbl.database, tbl.schema, tbl.table, tbl.owner_schema_oid],
             )
-            if pending.comment is not None:
-                self._set_table_comment(tbl.physical_name, pending.comment)
             if pending.like_source is not None:
-                self._duck_conn.execute(
-                    f"""
-                    INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
-                        (physical_name, column_name, character_maximum_length, character_octet_length)
-                    SELECT ?, column_name, character_maximum_length, character_octet_length
-                    FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
-                    WHERE physical_name = ?
-                    """,
-                    [tbl.physical_name, pending.like_source.physical_name],
+                self._copy_like_text_lengths(
+                    dest_target=tbl.as_resolved(),
+                    dest_temp=tbl,
+                    src_target=pending.like_source,
+                    src_temp=pending.like_source_temp,
                 )
-            if pending.text_lengths:
-                self._upsert_text_lengths(tbl.physical_name, pending.text_lengths)
+
+        if effects.create_perm is not None:
+            pending_perm = effects.create_perm
+            self._reset_permanent_table_metadata(pending_perm.target)
+            if pending_perm.like_source is not None:
+                self._copy_like_text_lengths(
+                    dest_target=pending_perm.target,
+                    dest_temp=None,
+                    src_target=pending_perm.like_source,
+                    src_temp=pending_perm.like_source_temp,
+                )
 
         if effects.drop_temps:
             for dropped in effects.drop_temps:
                 self._remove_temp_record(dropped, drop_physical=False)
+
+        if effects.drop_perms:
+            for dropped_perm in effects.drop_perms:
+                self._delete_permanent_table_ext(dropped_perm)
 
         if effects.rename_temp is not None:
             ren = effects.rename_temp
@@ -902,40 +1201,146 @@ class TemporaryTableCatalog:
                 """,
                 [effects.altered_temp.temp_id],
             )
-            if effects.altered_text_lengths:
-                self._upsert_text_lengths(effects.altered_temp.physical_name, effects.altered_text_lengths)
 
-        if effects.comment_temp is not None:
-            tbl, comment = effects.comment_temp
-            self._set_table_comment(tbl.physical_name, comment)
-            self._duck_conn.execute(
-                f"""
-                UPDATE {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE}
-                SET last_altered = CURRENT_TIMESTAMP
-                WHERE temp_id = ?
-                """,
-                [tbl.temp_id],
-            )
+        if effects.table_comment is not None:
+            self._write_table_comment(effects.table_comment)
+
+        if effects.text_lengths is not None:
+            self._write_text_lengths(effects.text_lengths)
 
         if self._initialized and not in_transaction:
             self._prune_orphaned()
 
-    def _set_table_comment(self, physical_name: str, comment: str) -> None:
-        comment_lit = exp.Literal.string(comment).sql(dialect="duckdb")
-        self._duck_conn.execute(f"COMMENT ON TABLE {TEMP_CATALOG}.{TEMP_SCHEMA}.{physical_name} IS {comment_lit}")
+    def _write_table_comment(self, pending: _PendingTableComment) -> None:
+        if pending.target.is_temporary:
+            assert pending.temp is not None
+            comment_lit = exp.Literal.string(pending.comment).sql(dialect="duckdb")
+            self._duck_conn.execute(
+                f"COMMENT ON TABLE {TEMP_CATALOG}.{TEMP_SCHEMA}.{pending.temp.physical_name} IS {comment_lit}"
+            )
+            if pending.touch_last_altered:
+                self._duck_conn.execute(
+                    f"""
+                    UPDATE {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE}
+                    SET last_altered = CURRENT_TIMESTAMP
+                    WHERE temp_id = ?
+                    """,
+                    [pending.temp.temp_id],
+                )
+            return
 
-    def _upsert_text_lengths(self, physical_name: str, text_lengths: list[tuple[str, int]]) -> None:
-        self._duck_conn.executemany(
-            f"""
-            INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
-                (physical_name, column_name, character_maximum_length, character_octet_length)
+        t = pending.target
+        self._duck_conn.execute(
+            """
+            INSERT INTO _fs_global._fs_information_schema._fs_tables_ext
+                (ext_table_catalog, ext_table_schema, ext_table_name, comment)
             VALUES (?, ?, ?, ?)
-            ON CONFLICT (physical_name, column_name)
-            DO UPDATE SET
-                character_maximum_length = excluded.character_maximum_length,
-                character_octet_length = excluded.character_octet_length
+            ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name)
+            DO UPDATE SET comment = excluded.comment
             """,
-            [(physical_name, col_name, size, min(size * 4, 16777216)) for col_name, size in text_lengths],
+            [t.database, t.schema, t.table, pending.comment],
+        )
+
+    def _write_text_lengths(self, pending: _PendingTextLengths) -> None:
+        if pending.target.is_temporary:
+            assert pending.temp is not None
+            self._duck_conn.executemany(
+                f"""
+                INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
+                    (physical_name, column_name, character_maximum_length, character_octet_length)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (physical_name, column_name)
+                DO UPDATE SET
+                    character_maximum_length = excluded.character_maximum_length,
+                    character_octet_length = excluded.character_octet_length
+                """,
+                [
+                    (pending.temp.physical_name, col_name, size, min(size * 4, 16777216))
+                    for col_name, size in pending.lengths
+                ],
+            )
+            return
+
+        t = pending.target
+        self._duck_conn.executemany(
+            """
+            INSERT INTO _fs_global._fs_information_schema._fs_columns_ext
+                (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name,
+                 ext_character_maximum_length, ext_character_octet_length)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
+            DO UPDATE SET
+                ext_character_maximum_length = excluded.ext_character_maximum_length,
+                ext_character_octet_length = excluded.ext_character_octet_length
+            """,
+            [
+                (t.database, t.schema, t.table, col_name, size, min(size * 4, 16777216))
+                for col_name, size in pending.lengths
+            ],
+        )
+
+    def _copy_like_text_lengths(
+        self,
+        *,
+        dest_target: ResolvedTable,
+        dest_temp: TempTable | None,
+        src_target: ResolvedTable,
+        src_temp: TempTable | None,
+    ) -> None:
+        if src_target.is_temporary:
+            if not self._initialized or src_temp is None:
+                return
+            rows = self._duck_conn.execute(
+                f"""
+                SELECT column_name, character_maximum_length
+                FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
+                WHERE physical_name = ? AND character_maximum_length IS NOT NULL
+                """,
+                [src_temp.physical_name],
+            ).fetchall()
+        else:
+            rows = self._duck_conn.execute(
+                """
+                SELECT ext_column_name, ext_character_maximum_length
+                FROM _fs_global._fs_information_schema._fs_columns_ext
+                WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+                  AND ext_character_maximum_length IS NOT NULL
+                """,
+                [src_target.database, src_target.schema, src_target.table],
+            ).fetchall()
+
+        if rows:
+            self._write_text_lengths(
+                _PendingTextLengths(
+                    target=dest_target,
+                    lengths=[(str(col), int(size)) for col, size in rows],
+                    temp=dest_temp,
+                )
+            )
+
+    def _delete_permanent_table_ext(self, target: ResolvedTable) -> None:
+        self._duck_conn.execute(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_tables_ext
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+            """,
+            [target.database, target.schema, target.table],
+        )
+        self._duck_conn.execute(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_columns_ext
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+            """,
+            [target.database, target.schema, target.table],
+        )
+
+    def _reset_permanent_table_metadata(self, target: ResolvedTable) -> None:
+        self._delete_permanent_table_ext(target)
+        # A newly created table object has no load history.
+        self._duck_conn.execute(
+            f"DELETE FROM {target.database}._fs_information_schema._fs_load_history "
+            "WHERE SCHEMA_NAME = ? AND TABLE_NAME = ?",
+            [target.schema, target.table],
         )
 
     def _remove_temp_record(self, table: TempTable, *, drop_physical: bool) -> None:
@@ -946,6 +1351,10 @@ class TemporaryTableCatalog:
         self._duck_conn.execute(
             f"DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} WHERE physical_name = ?",
             [table.physical_name],
+        )
+        self._duck_conn.execute(
+            f"DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} WHERE temp_id = ?",
+            [table.temp_id],
         )
         if drop_physical:
             self._duck_conn.execute(f"DROP TABLE IF EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{table.physical_name}")
@@ -995,6 +1404,68 @@ def _permanent_resolved_table(
     return ResolvedTable(db, schema, name, is_temporary=False)
 
 
+def _pop_create_comment(expression: exp.Create) -> str | None:
+    """Remove SchemaCommentProperty from CREATE TABLE/VIEW properties and return its string value."""
+    props = expression.args.get("properties")
+    if not isinstance(props, exp.Properties):
+        return None
+
+    comment: str | None = None
+    other_props: list[Expr] = []
+    for prop in props.expressions:
+        if isinstance(prop, exp.SchemaCommentProperty) and isinstance(prop.this, (exp.Literal, exp.RawString, exp.Var)):
+            comment = prop.this.this
+        else:
+            other_props.append(prop)
+    if comment is not None:
+        props.set("expressions", other_props)
+    return comment
+
+
+def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str, int]]:
+    """Extract (column_name, character_maximum_length) pairs for VARCHAR/TEXT columns."""
+    if isinstance(expression, exp.Create):
+        if isinstance(expression.this, exp.Schema):
+            expressions = expression.this.expressions
+        elif isinstance(expression.expression, Expr) and (select := expression.expression.find(exp.Select)):
+            expressions = select.expressions
+        else:
+            expressions = []
+    else:
+        expressions = expression.args.get("actions") or []
+
+    text_types = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT)
+    text_lengths: list[tuple[str, int]] = []
+    for e in expressions:
+        if isinstance(e, exp.ColumnDef):
+            dts = [e.kind] if isinstance(e.kind, exp.DataType) and e.kind.this in text_types else []
+        elif isinstance(e, exp.AlterColumn):
+            dtype = e.args.get("dtype")
+            dts = [dtype] if isinstance(dtype, exp.DataType) and dtype.this in text_types else []
+        else:
+            dts = [dt for dt in e.find_all(exp.DataType) if dt.this in text_types]
+
+        if not dts:
+            continue
+
+        col_name = e.alias if isinstance(e, exp.Alias) else e.name
+        if not col_name:
+            continue
+
+        if (
+            len(dts) == 1
+            and (dt_size := dts[0].find(exp.DataTypeParam))
+            and isinstance(dt_size.this, exp.Literal)
+            and isinstance(dt_size.this.this, str)
+        ):
+            size = int(dt_size.this.this)
+        else:
+            size = 16777216
+        text_lengths.append((col_name, size))
+
+    return text_lengths
+
+
 def _is_create_temp_table(expression: Expr) -> bool:
     return (
         isinstance(expression, exp.Create)
@@ -1012,10 +1483,15 @@ def _is_create_perm_table(expression: Expr) -> bool:
     )
 
 
+def _is_create_view(expression: Expr) -> bool:
+    return isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "VIEW"
+
+
 def _is_info_schema_overlay_target(table: exp.Table) -> bool:
     return _ident_name(table.args.get("db")) == "_FS_INFORMATION_SCHEMA" and _ident_name(table.this) in {
         "_FS_TABLES",
         "_FS_COLUMNS",
+        "_FS_LOAD_HISTORY",
     }
 
 

@@ -1334,6 +1334,86 @@ def test_load_history_is_per_table(dcur: snowflake.connector.cursor.DictCursor, 
     assert dcur.fetchall()[0]["status"] == "LOADED"
 
 
+def test_copy_temp_table_load_history_is_session_isolated(_fakesnow: None, tmp_path: Path) -> None:
+    path = tmp_path / "shared.csv"
+    path.write_text("1,2\n")
+
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        cast(snowflake.connector.cursor.DictCursor, conn1.cursor(snowflake.connector.cursor.DictCursor)) as cur1,
+        cast(snowflake.connector.cursor.DictCursor, conn2.cursor(snowflake.connector.cursor.DictCursor)) as cur2,
+    ):
+        cur1.execute("CREATE STAGE shared_temp_load_stage")
+        cur1.execute(f"PUT 'file://{path}' @shared_temp_load_stage AUTO_COMPRESS=FALSE")
+        cur1.execute("CREATE TEMP TABLE session_load_t (a INT, b INT)")
+        cur2.execute("CREATE TEMP TABLE session_load_t (a INT, b INT)")
+
+        cur1.execute("COPY INTO session_load_t FROM @shared_temp_load_stage/shared.csv")
+        assert cur1.fetchall()[0]["status"] == "LOADED"
+
+        # Another session loading the same staged file into its own same-named temp table must not be skipped.
+        cur2.execute("COPY INTO session_load_t FROM @shared_temp_load_stage/shared.csv")
+        assert cur2.fetchall()[0]["status"] == "LOADED"
+
+        cur1.execute(
+            "SELECT schema_name, table_name, status FROM information_schema.load_history WHERE table_name = 'SESSION_LOAD_T'"
+        )
+        assert cur1.fetchall() == [{"SCHEMA_NAME": "SCHEMA1", "TABLE_NAME": "SESSION_LOAD_T", "STATUS": "LOADED"}]
+
+        cur2.execute(
+            "SELECT schema_name, table_name, status FROM information_schema.load_history WHERE table_name = 'SESSION_LOAD_T'"
+        )
+        assert cur2.fetchall() == [{"SCHEMA_NAME": "SCHEMA1", "TABLE_NAME": "SESSION_LOAD_T", "STATUS": "LOADED"}]
+
+
+def test_copy_temp_table_load_history_follows_rename_and_resets_on_replace(
+    dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path
+) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text("1,2\n")
+    dcur.execute("CREATE STAGE temp_rename_load_stage")
+    dcur.execute(f"PUT 'file://{path}' @temp_rename_load_stage AUTO_COMPRESS=FALSE")
+    dcur.execute("CREATE TEMP TABLE temp_load_t (a INT, b INT)")
+
+    dcur.execute("COPY INTO temp_load_t FROM @temp_rename_load_stage/data.csv")
+    assert dcur.fetchall()[0]["status"] == "LOADED"
+
+    # Renaming preserves load history for the same temporary-table instance.
+    dcur.execute("ALTER TABLE temp_load_t RENAME TO temp_load_renamed")
+    dcur.execute("COPY INTO temp_load_renamed FROM @temp_rename_load_stage/data.csv")
+    assert dcur.fetchall()[0]["status"] == "LOAD_SKIPPED"
+
+    dcur.execute("SELECT table_name FROM information_schema.load_history WHERE table_name = 'TEMP_LOAD_RENAMED'")
+    assert dcur.fetchall() == [{"TABLE_NAME": "TEMP_LOAD_RENAMED"}]
+
+    # Replacing creates a fresh temporary-table instance with empty load history.
+    dcur.execute("CREATE OR REPLACE TEMP TABLE temp_load_renamed (a INT, b INT)")
+    dcur.execute("COPY INTO temp_load_renamed FROM @temp_rename_load_stage/data.csv")
+    assert dcur.fetchall()[0]["status"] == "LOADED"
+
+
+def test_copy_temp_table_load_history_does_not_leak_after_disconnect(_fakesnow: None, tmp_path: Path) -> None:
+    path = tmp_path / "ephemeral.csv"
+    path.write_text("1,2\n")
+
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        conn1.cursor() as cur1,
+    ):
+        cur1.execute("CREATE STAGE ephemeral_load_stage")
+        cur1.execute(f"PUT 'file://{path}' @ephemeral_load_stage AUTO_COMPRESS=FALSE")
+        cur1.execute("CREATE TEMP TABLE ephemeral_load_t (a INT, b INT)")
+        cur1.execute("COPY INTO ephemeral_load_t FROM @ephemeral_load_stage/ephemeral.csv")
+
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        conn2.cursor() as cur2,
+    ):
+        cur2.execute("SELECT * FROM information_schema.load_history")
+        assert cur2.fetchall() == []
+
+
 def test_params_csv_default():
     # Snowflake defaults are
     # TYPE='CSV' SKIP_HEADER = 0 FIELD_OPTIONALLY_ENCLOSED_BY = NONE FIELD_DELIMITER = ',' NULL_IF = '\N' COMPRESSION = 'AUTO'

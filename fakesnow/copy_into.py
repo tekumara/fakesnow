@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from glob import escape as glob_escape
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import urlparse, urlunparse
 
 import duckdb
@@ -17,31 +17,14 @@ from sqlglot import Expr, exp
 import fakesnow.transforms.stage as stage
 from fakesnow import logger
 from fakesnow.params import MutableParams, pop_qmark_param
+from fakesnow.session_catalog import LoadHistoryRecord
 from fakesnow.transforms.file_format import lookup_file_format
 from fakesnow.transforms.options import parse_options
 
 if TYPE_CHECKING:
-    from fakesnow.temporary_tables import ResolvedTable
+    from fakesnow.session_catalog import ResolvedTable, SessionCatalog
 
 Params = Sequence[Any] | dict[Any, Any]
-
-
-class LoadHistoryRecord(NamedTuple):
-    """Represents a record in the INFORMATION_SCHEMA.LOAD_HISTORY table."""
-
-    schema_name: str
-    file_name: str
-    table_name: str
-    last_load_time: str  # ISO8601 datetime with timezone
-    status: str
-    row_count: int
-    row_parsed: int
-    first_error_message: str | None
-    first_error_line_number: int | None
-    first_error_character_position: int | None
-    first_error_col_name: str | None
-    error_count: int
-    error_limit: int | None
 
 
 def copy_into(
@@ -50,6 +33,7 @@ def copy_into(
     current_schema: str | None,
     expr: exp.Copy,
     table_stages: stage.TableStages,
+    catalog: SessionCatalog,
     target: ResolvedTable,
     params: MutableParams | None = None,
 ) -> str:
@@ -100,15 +84,10 @@ def copy_into(
 
     histories: list[LoadHistoryRecord] = []
     load_time = datetime.datetime.now(datetime.UTC).isoformat()
-    load_history_table = f"{target.database}._fs_information_schema._fs_load_history"
     try:
-        check_sql = (
-            f"SELECT 1 FROM {load_history_table} WHERE FILE_NAME = ? AND TABLE_NAME = ? AND SCHEMA_NAME = ? LIMIT 1"
-        )
-
         for i, url in zip(inserts, urls, strict=False):
             # Check if file has been loaded into this table before
-            if duck_conn.execute(check_sql, [url, target.table, target.schema]).fetchall() and not cparams.force:
+            if catalog.has_loaded_file(target, url) and not cparams.force:
                 affected_count = 0
                 status = "LOAD_SKIPPED"
                 error_limit = None
@@ -146,10 +125,7 @@ def copy_into(
             histories.append(history)
 
         if insert_histories := [h for h in histories if h.status != "LOAD_SKIPPED"]:
-            duck_conn.executemany(
-                f"INSERT INTO {load_history_table} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [tuple(history) for history in insert_histories],
-            )
+            catalog.record_load_history(target, insert_histories)
 
         columns = (
             "file",

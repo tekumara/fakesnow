@@ -15,7 +15,7 @@ import fakesnow.info_schema as info_schema
 import fakesnow.macros as macros
 from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor
 from fakesnow.dialect import parse
-from fakesnow.temporary_tables import TemporaryTableCatalog
+from fakesnow.session_catalog import SessionCatalog
 from fakesnow.transforms.stage import TableStages
 from fakesnow.variables import Variables
 
@@ -53,8 +53,8 @@ class FakeSnowflakeConnection:
         self.nop_regexes = nop_regexes
         self._paramstyle = kwargs.get("paramstyle", snowflake.connector.paramstyle)
         self.variables = Variables()
-        self.temp_tables = TemporaryTableCatalog(duck_conn)
-        self.table_stages = TableStages(duck_conn, self.temp_tables)
+        self.catalog = SessionCatalog(duck_conn)
+        self.table_stages = TableStages(duck_conn, self.catalog)
         self.results_cache = results_cache
         self._autocommit = kwargs.get("autocommit", True)
         self._in_transaction = False

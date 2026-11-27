@@ -348,7 +348,6 @@ class FakeSnowflakeCursor:
             .transform(transforms.current_version, copy=False)
             .transform(transforms.set_schema, current_database=self._conn.database, copy=False)
             .transform(transforms.create_database, db_path=self._conn.db_path, copy=False)
-            .transform(transforms.extract_comment_on_table, copy=False)
             .transform(transforms.extract_comment_on_columns, copy=False)
             .transform(transforms.information_schema_fs, copy=False)
             .transform(transforms.information_schema_databases, current_schema=self._conn.schema, copy=False)
@@ -380,7 +379,6 @@ class FakeSnowflakeCursor:
             .transform(transforms.timestamp_ntz, copy=False)
             .transform(transforms.float_to_double, copy=False)
             .transform(transforms.integer_precision, copy=False)
-            .transform(transforms.extract_text_length, copy=False)
             .transform(transforms.sample, copy=False)
             .transform(transforms.array_size, copy=False)
             .transform(transforms.random, copy=False)
@@ -501,14 +499,13 @@ class FakeSnowflakeCursor:
                 and not transformed.args.get("merge_internal")
             )
             or bool(transformed.args.get("create_stage_name"))
-            or bool(transformed.args.get("table_comment"))
             or bool(transformed.args.get("col_comments"))
         )
         if is_ddl and (self._conn._in_transaction or not self._conn._autocommit):
             self._duck_conn.commit()
             self._conn._in_transaction = False
 
-        bound = self._conn.temp_tables.prepare(transformed, self._conn.database, self._conn.schema)
+        bound = self._conn.catalog.prepare(transformed, self._conn.database, self._conn.schema)
         transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
         cmd = expr.key_command(transformed)
 
@@ -547,6 +544,7 @@ class FakeSnowflakeCursor:
                     self._conn.schema,
                     transformed,
                     self._conn.table_stages,
+                    self._conn.catalog,
                     bound.target,
                     params,
                 )
@@ -673,7 +671,7 @@ class FakeSnowflakeCursor:
         elif cmd in {"DESCRIBE TABLE", "DESCRIBE VIEW"}:
             # DESCRIBE TABLE/VIEW has already been run above to detect and error if the table exists
             # We now rerun DESCRIBE TABLE/VIEW but transformed with columns to match Snowflake
-            result_sql = self._conn.temp_tables.describe_sql(bound, self._conn.database, self._conn.schema)
+            result_sql = self._conn.catalog.describe_sql(bound, self._conn.database, self._conn.schema)
 
         elif eid := transformed.find(exp.Identifier, bfs=False):
             ident = bound.target.table if bound.target is not None else eid.name
@@ -695,14 +693,6 @@ class FakeSnowflakeCursor:
 
             elif cmd == "CREATE TABLE" and ident:
                 result_sql = SQL_CREATED_TABLE.substitute(name=ident)
-
-                # a newly created table object has no load history
-                if bound.target is not None and not transformed.args.get("exists"):
-                    self._duck_conn.execute(
-                        f"DELETE FROM {bound.target.database}._fs_information_schema._fs_load_history "
-                        "WHERE SCHEMA_NAME = ? AND TABLE_NAME = ?",
-                        [bound.target.schema, bound.target.table],
-                    )
 
             elif cmd.startswith("ALTER") and ident:
                 result_sql = SQL_SUCCESS
@@ -729,23 +719,6 @@ class FakeSnowflakeCursor:
             match = re.search(r"SECRET\s+(\w+)\s*\(", transformed.expression, re.IGNORECASE)
             secret_name = match[1].upper() if match else "UNKNOWN"
             result_sql = SQL_CREATED_SECRET.substitute(name=secret_name)
-
-        if table_comment := cast(tuple[exp.Table, str], transformed.args.get("table_comment")):
-            # record table comment
-            table, comment = table_comment
-            catalog = table.catalog or self._conn.database
-            schema = table.db or self._conn.schema
-            assert catalog and schema
-            self._duck_conn.execute(info_schema.insert_table_comment_sql(catalog, schema, table.name, comment))
-
-        if (text_lengths := cast(list[tuple[str, int]], transformed.args.get("text_lengths"))) and (
-            table := transformed.find(exp.Table)
-        ):
-            # record text lengths
-            catalog = table.catalog or self._conn.database
-            schema = table.db or self._conn.schema
-            assert catalog and schema
-            self._duck_conn.execute(info_schema.insert_text_lengths_sql(catalog, schema, table.name, text_lengths))
 
         if result_sql:
             logger.log_sql(result_sql)

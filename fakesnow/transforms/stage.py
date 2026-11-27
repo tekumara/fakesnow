@@ -23,7 +23,7 @@ from fakesnow.params import MutableParams
 from fakesnow.transforms.options import parse_options
 
 if TYPE_CHECKING:
-    from fakesnow.temporary_tables import TemporaryTableCatalog
+    from fakesnow.session_catalog import SessionCatalog
 
 # TODO: clean up temp files on exit
 LOCAL_BUCKET_PATH = tempfile.mkdtemp(prefix="fakesnow_bucket_")
@@ -40,14 +40,14 @@ class PutStage(TypedDict):
 class TableStages:
     """Resolve implicit table stages, including session-local temporary tables.
 
-    Temporary-table ownership is delegated to TemporaryTableCatalog. Storage for a temporary
+    Temporary-table ownership is delegated to SessionCatalog. Storage for a temporary
     table stage is keyed by session and generated temp_id, so it stays isolated between
     sessions, follows logical renames, and vanishes when the table or its schema is dropped.
     """
 
-    def __init__(self, duck_conn: DuckDBPyConnection, temp_tables: TemporaryTableCatalog):
+    def __init__(self, duck_conn: DuckDBPyConnection, catalog: SessionCatalog):
         self._duck_conn = duck_conn
-        self._temp_tables = temp_tables
+        self._catalog = catalog
         self._session = uuid.uuid4().hex
 
     def resolve_for_copy(
@@ -75,7 +75,7 @@ class TableStages:
         A temporary table shadows a permanent table of the same name, but only in the schema it was created in.
         """
         table_name = stage_name[1:]
-        if temp := self._temp_tables.resolve_qualified(catalog, schema, table_name):
+        if temp := self._catalog.resolve_qualified(catalog, schema, table_name):
             storage = exp.Literal.string(f"{self._session}.{temp.temp_id}.%").sql(dialect="duckdb")
             return f"SELECT {storage}"
 

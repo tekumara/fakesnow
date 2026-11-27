@@ -20,8 +20,6 @@ from fakesnow.transforms import (
     describe_table,
     drop_schema_cascade,
     extract_comment_on_columns,
-    extract_comment_on_table,
-    extract_text_length,
     float_to_double,
     identifier,
     indices_to_json_extract,
@@ -438,60 +436,6 @@ def test_extract_comment_on_columns() -> None:
     # ).transform(extract_comment_on_columns)
     # assert e.sql() == "ALTER TABLE ingredients ALTER name DROP DEFAULT"
     # assert e.args["col_comments"] == [("amount", "tablespoons")]
-
-
-def test_extract_comment_on_table() -> None:
-    table1 = exp.Table(this=exp.Identifier(this="table1", quoted=False))
-
-    e = sqlglot.parse_one("create table table1(id int) comment = 'foo bar'").transform(extract_comment_on_table)
-    assert e.sql() == "CREATE TABLE table1 (id INT)"
-    assert e.args["table_comment"] == (table1, "foo bar")
-
-    e = sqlglot.parse_one("create table table1(id int) comment = foobar").transform(extract_comment_on_table)
-    assert e.sql() == "CREATE TABLE table1 (id INT)"
-    assert e.args["table_comment"] == (table1, "foobar")
-
-    e = sqlglot.parse_one("COMMENT ON TABLE table1 IS 'comment1'").transform(extract_comment_on_table)
-    assert e.sql() == "SELECT 'Statement executed successfully.' AS status"
-    assert e.args["table_comment"] == (table1, "comment1")
-
-    e = sqlglot.parse_one("COMMENT ON TABLE table1 IS $$comment2$$", read="snowflake").transform(
-        extract_comment_on_table
-    )
-    assert e.sql() == "SELECT 'Statement executed successfully.' AS status"
-    assert e.args["table_comment"] == (table1, "comment2")
-
-    e = sqlglot.parse_one("ALTER TABLE table1 SET COMMENT = 'comment1'", read="snowflake").transform(
-        extract_comment_on_table
-    )
-    assert e.sql() == "SELECT 'Statement executed successfully.' AS status"
-    assert e.args["table_comment"] == (table1, "comment1")
-
-
-def test_extract_text_length() -> None:
-    sql = "CREATE TABLE table1 (t1 VARCHAR, t2 VARCHAR(10), t3 TEXT(20), i1 BIGINT)"
-    e = sqlglot.parse_one(sql).transform(extract_text_length)
-    assert e.sql() == sql
-    assert e.args["text_lengths"] == [("t1", 16777216), ("t2", 10), ("t3", 20)]
-
-    sql = "ALTER TABLE t1 ALTER COLUMN c4 SET DATA TYPE VARCHAR(50)"
-    e = sqlglot.parse_one(sql).transform(extract_text_length)
-    assert e.sql() == sql
-    assert e.args["text_lengths"] == [("c4", 50)]
-
-    # test column name is correct with alias
-    sql = """CREATE TABLE table1 AS (
-                SELECT CAST(C1 AS TEXT) AS K, CAST(C2 AS TEXT(10)) AS V
-                FROM (VALUES (1, 2)) AS T(C1, C2))"""
-    e = sqlglot.parse_one(sql).transform(extract_text_length)
-    assert e.args["text_lengths"] == [("K", 16777216), ("V", 10)]
-
-    # test ctas column name is correct for combined field
-    sql = """CREATE TABLE SOME_TABLE AS (
-                SELECT CAST(C1 AS TEXT) || '-' || CAST(C1 AS TEXT) AS K
-                FROM VALUES (1), (2) AS T (C1))"""
-    e = sqlglot.parse_one(sql).transform(extract_text_length)
-    assert e.args["text_lengths"] == [("K", 16777216)]
 
 
 def test_float_to_double() -> None:

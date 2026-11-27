@@ -51,8 +51,6 @@ from fakesnow.transforms.transforms import (
     describe_table_sql as describe_table_sql,
     drop_schema_cascade as drop_schema_cascade,
     extract_comment_on_columns as extract_comment_on_columns,
-    extract_comment_on_table as extract_comment_on_table,
-    extract_text_length as extract_text_length,
     flatten as flatten,
     flatten_value_cast_as_varchar as flatten_value_cast_as_varchar,
     float_to_double as float_to_double,

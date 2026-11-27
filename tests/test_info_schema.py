@@ -2,8 +2,10 @@
 
 from datetime import datetime
 
+import pytest
 import pytz
 import snowflake.connector.cursor
+import snowflake.connector.errors
 from dirty_equals import IsDatetime
 from snowflake.connector.cursor import ResultMetadata
 
@@ -26,6 +28,89 @@ def test_info_schema_table_comments(cur: snowflake.connector.cursor.SnowflakeCur
     assert read_comment() == "mushrooms"
     cur.execute("ALTER TABLE ingredients SET comment = 'pineapple'")
     assert read_comment() == "pineapple"
+
+
+def test_info_schema_table_comment_dollar_quoted_and_apostrophe(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TABLE quoted_comments (id INT) COMMENT = 'it''s initial'")
+    cur.execute("SELECT comment FROM information_schema.tables WHERE table_name = 'QUOTED_COMMENTS'")
+    assert cur.fetchall() == [("it's initial",)]
+
+    cur.execute("COMMENT ON TABLE quoted_comments IS $$dollar's comment$$")
+    cur.execute("SELECT comment FROM information_schema.tables WHERE table_name = 'QUOTED_COMMENTS'")
+    assert cur.fetchall() == [("dollar's comment",)]
+
+
+def test_comment_on_nonexistent_table_errors(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("COMMENT ON TABLE does_not_exist IS 'nope'")
+    assert excinfo.value.errno == 2003
+    assert excinfo.value.sqlstate == "42S02"
+
+
+def test_comment_if_exists_on_nonexistent_table_succeeds(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("COMMENT IF EXISTS ON TABLE does_not_exist IS 'ignored'")
+    assert cur.fetchall() == [("Statement executed successfully.",)]
+
+
+def test_create_table_if_not_exists_preserves_comment(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TABLE keep_comment (id INT) COMMENT = 'original'")
+    cur.execute("CREATE TABLE IF NOT EXISTS keep_comment (id INT) COMMENT = 'ignored'")
+    cur.execute("SELECT comment FROM information_schema.tables WHERE table_name = 'KEEP_COMMENT'")
+    assert cur.fetchall() == [("original",)]
+
+
+def test_create_or_replace_table_clears_previous_comment(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TABLE replace_comment (id INT) COMMENT = 'old'")
+    cur.execute("CREATE OR REPLACE TABLE replace_comment (id INT)")
+    cur.execute("SELECT comment FROM information_schema.tables WHERE table_name = 'REPLACE_COMMENT'")
+    assert cur.fetchall() == [(None,)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "COMMENT ON TABLE pub_only IS 'c1'",
+        "ALTER TABLE pub_only SET COMMENT = 'c2'",
+        "ALTER TABLE pub_only ADD COLUMN note VARCHAR(12)",
+    ],
+    ids=["comment-on-table", "alter-set-comment", "alter-add-column"],
+)
+def test_unqualified_table_ddl_does_not_fall_back_to_public(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+) -> None:
+    cur.execute("CREATE SCHEMA db1.public")
+    cur.execute("CREATE TABLE db1.public.pub_only (id INT)")
+    cur.execute("USE SCHEMA db1.schema1")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(sql)
+    assert excinfo.value.errno == 2003
+    assert excinfo.value.sqlstate == "42S02"
+
+
+def test_qualified_public_table_ddl_records_metadata_in_public(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE SCHEMA db1.public")
+    cur.execute("CREATE TABLE db1.public.pub_target (id INT)")
+    cur.execute("USE SCHEMA db1.schema1")
+
+    cur.execute("COMMENT ON TABLE public.pub_target IS 'in public'")
+    cur.execute("ALTER TABLE public.pub_target ADD COLUMN note VARCHAR(12)")
+
+    cur.execute(
+        "SELECT comment FROM information_schema.tables WHERE table_schema = 'PUBLIC' AND table_name = 'PUB_TARGET'"
+    )
+    assert cur.fetchall() == [("in public",)]
+
+    cur.execute(
+        """
+        SELECT character_maximum_length, character_octet_length
+        FROM information_schema.columns
+        WHERE table_schema = 'PUBLIC' AND table_name = 'PUB_TARGET' AND column_name = 'NOTE'
+        """
+    )
+    assert cur.fetchall() == [(12, 48)]
 
 
 def test_info_schema_columns_describe(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -198,6 +283,75 @@ def test_info_schema_columns_text(cur: snowflake.connector.cursor.SnowflakeCurso
         ("XVARCHAR", "TEXT", 16777216, 16777216),
         ("XTEXT", "TEXT", 16777216, 16777216),
     ]
+
+
+def test_info_schema_columns_text_after_alter(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TABLE alter_text (id INT, note VARCHAR(10))")
+    cur.execute("ALTER TABLE alter_text ADD COLUMN tag VARCHAR(12)")
+    cur.execute("ALTER TABLE alter_text ALTER COLUMN note SET DATA TYPE VARCHAR(50)")
+
+    cur.execute(
+        """
+        SELECT column_name, character_maximum_length, character_octet_length
+        FROM information_schema.columns
+        WHERE table_name = 'ALTER_TEXT' AND data_type = 'TEXT'
+        ORDER BY ordinal_position
+        """
+    )
+    assert cur.fetchall() == [("NOTE", 50, 200), ("TAG", 12, 48)]
+
+
+def test_info_schema_columns_text_ctas(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute(
+        """
+        CREATE TABLE ctas_text AS (
+            SELECT
+                CAST(c1 AS TEXT) AS k,
+                CAST(c2 AS TEXT(10)) AS v,
+                CAST(c1 AS TEXT) || '-' || CAST(c1 AS TEXT) AS combined
+            FROM (VALUES (1, 2)) AS t(c1, c2)
+        )
+        """
+    )
+    cur.execute(
+        """
+        SELECT column_name, character_maximum_length, character_octet_length
+        FROM information_schema.columns
+        WHERE table_name = 'CTAS_TEXT'
+        ORDER BY ordinal_position
+        """
+    )
+    assert cur.fetchall() == [
+        ("K", 16777216, 16777216),
+        ("V", 10, 40),
+        ("COMBINED", 16777216, 16777216),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("src_kind", "dst_kind"),
+    [
+        ("", ""),
+        ("", "TEMP"),
+        ("TEMP", ""),
+        ("TEMP", "TEMP"),
+    ],
+    ids=["perm-to-perm", "perm-to-temp", "temp-to-perm", "temp-to-temp"],
+)
+def test_info_schema_columns_text_like(
+    cur: snowflake.connector.cursor.SnowflakeCursor, src_kind: str, dst_kind: str
+) -> None:
+    cur.execute(f"CREATE {src_kind} TABLE like_src (id INT, code VARCHAR(17))")
+    cur.execute(f"CREATE {dst_kind} TABLE like_dst LIKE like_src")
+
+    cur.execute(
+        """
+        SELECT character_maximum_length, character_octet_length
+        FROM information_schema.columns
+        WHERE table_name = 'LIKE_DST' AND column_name = 'CODE'
+        """
+    )
+    assert cur.fetchall() == [(17, 68)]
 
 
 def test_info_schema_databases(dcur: snowflake.connector.cursor.DictCursor):
