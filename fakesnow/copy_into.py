@@ -56,6 +56,10 @@ def copy_into(
         else from_source
     )
     urls = _source_urls(source, cparams.files) if cparams.files else _source_glob(source, duck_conn)
+    if not cparams.files and not cparams.force:
+        # Without an explicit FILES=(...) list, Snowflake silently omits already-loaded files
+        # and reports 0 files processed if none remain.
+        urls = [url for url in urls if not catalog.has_loaded_file(target, url)]
     if not urls:
         return "SELECT 'Copy executed with 0 files processed.' AS status"
 

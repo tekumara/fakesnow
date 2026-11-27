@@ -1382,7 +1382,7 @@ def test_copy_temp_table_load_history_follows_rename_and_resets_on_replace(
     # Renaming preserves load history for the same temporary-table instance.
     dcur.execute("ALTER TABLE temp_load_t RENAME TO temp_load_renamed")
     dcur.execute("COPY INTO temp_load_renamed FROM @temp_rename_load_stage/data.csv")
-    assert dcur.fetchall()[0]["status"] == "LOAD_SKIPPED"
+    assert dcur.fetchall() == [{"status": "Copy executed with 0 files processed."}]
 
     dcur.execute("SELECT table_name FROM information_schema.load_history WHERE table_name = 'TEMP_LOAD_RENAMED'")
     assert dcur.fetchall() == [{"TABLE_NAME": "TEMP_LOAD_RENAMED"}]
@@ -1391,6 +1391,31 @@ def test_copy_temp_table_load_history_follows_rename_and_resets_on_replace(
     dcur.execute("CREATE OR REPLACE TEMP TABLE temp_load_renamed (a INT, b INT)")
     dcur.execute("COPY INTO temp_load_renamed FROM @temp_rename_load_stage/data.csv")
     assert dcur.fetchall()[0]["status"] == "LOADED"
+
+
+def test_copy_stage_prefix_omits_previously_loaded_files(
+    dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path
+) -> None:
+    f1 = tmp_path / "f1.csv"
+    f2 = tmp_path / "f2.csv"
+    f1.write_text("1,2\n")
+    f2.write_text("3,4\n")
+    dcur.execute("CREATE STAGE prefix_skip_stage")
+    dcur.execute(f"PUT 'file://{f1}' @prefix_skip_stage AUTO_COMPRESS=FALSE")
+    dcur.execute(f"PUT 'file://{f2}' @prefix_skip_stage AUTO_COMPRESS=FALSE")
+    dcur.execute("CREATE TABLE prefix_skip_t (a INT, b INT)")
+
+    dcur.execute("COPY INTO prefix_skip_t FROM @prefix_skip_stage/f1.csv")
+    assert dcur.fetchall()[0]["status"] == "LOADED"
+
+    # Loading the stage prefix omits already-loaded f1.csv and only reports newly loaded f2.csv.
+    dcur.execute("COPY INTO prefix_skip_t FROM @prefix_skip_stage")
+    rows = dcur.fetchall()
+    assert [(r["file"], r["status"]) for r in rows] == [("prefix_skip_stage/f2.csv", "LOADED")]
+
+    # Re-running the prefix once all files are loaded reports 0 files processed.
+    dcur.execute("COPY INTO prefix_skip_t FROM @prefix_skip_stage")
+    assert dcur.fetchall() == [{"status": "Copy executed with 0 files processed."}]
 
 
 def test_copy_temp_table_load_history_does_not_leak_after_disconnect(_fakesnow: None, tmp_path: Path) -> None:

@@ -21,6 +21,8 @@ TEMP_LOAD_HISTORY_TABLE = "_fs_temp_load_history"
 TEMP_INFO_TABLES_VIEW = "_fs_temp_info_tables"
 TEMP_INFO_COLUMNS_VIEW = "_fs_temp_info_columns"
 TEMP_INFO_LOAD_HISTORY_VIEW = "_fs_temp_info_load_history"
+# Snowflake's maximum VARCHAR byte size is 128 MiB; UTF-8 characters use up to 4 bytes.
+MAX_VARCHAR_OCTET_LENGTH = 134217728
 
 LogicalName = tuple[str, str, str]
 
@@ -434,7 +436,10 @@ class TableMetadataStore:
                     character_maximum_length = excluded.character_maximum_length,
                     character_octet_length = excluded.character_octet_length
                 """,
-                [(target.temp_id, col_name, size, min(size * 4, 16777216)) for col_name, size in lengths],
+                [
+                    (target.temp_id, col_name, size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
+                    for col_name, size in lengths
+                ],
             )
             return
 
@@ -450,7 +455,7 @@ class TableMetadataStore:
                 ext_character_octet_length = excluded.ext_character_octet_length
             """,
             [
-                (target.database, target.schema, target.table, col_name, size, min(size * 4, 16777216))
+                (target.database, target.schema, target.table, col_name, size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
                 for col_name, size in lengths
             ],
         )

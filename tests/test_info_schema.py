@@ -312,8 +312,8 @@ def test_info_schema_columns_text(cur: snowflake.connector.cursor.SnowflakeCurso
 
     assert cur.fetchall() == [
         ("XVARCHAR20", "TEXT", 20, 80),
-        ("XVARCHAR", "TEXT", 16777216, 16777216),
-        ("XTEXT", "TEXT", 16777216, 16777216),
+        ("XVARCHAR", "TEXT", 16777216, 67108864),
+        ("XTEXT", "TEXT", 16777216, 67108864),
     ]
 
 
@@ -354,9 +354,9 @@ def test_info_schema_columns_text_ctas(cur: snowflake.connector.cursor.Snowflake
         """
     )
     assert cur.fetchall() == [
-        ("K", 16777216, 16777216),
+        ("K", 16777216, 67108864),
         ("V", 10, 40),
-        ("COMBINED", 16777216, 16777216),
+        ("COMBINED", 16777216, 67108864),
     ]
 
 
