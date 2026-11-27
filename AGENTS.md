@@ -17,6 +17,8 @@ Tests should assert the live Snowflake behavior rather than the fake implementat
 
 Before adding or modifying a test, list the distinct behaviors it exercises. If more than one could fail independently, split the test unless the interaction between them is the explicit behavior under test.
 
+When modifying a test after a change, verify that every case still triggers the condition under test. If a case only passes by skipping or loosening an assertion, delete or replace it rather than keeping it green.
+
 ## Keep behavior with its owner
 
 Find where related rules already live and how similar cases are handled.
