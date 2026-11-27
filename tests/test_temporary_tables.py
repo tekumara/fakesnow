@@ -455,7 +455,7 @@ def test_temporary_metadata_does_not_persist_in_shared_tables_after_aborted_clos
         # Close while transaction is aborted; no temp metadata should exist in shared tables.
 
     with snowflake.connector.connect(database="db1", schema="schema1") as conn2, conn2.cursor() as cur2:
-        cur2.execute("SELECT * FROM _fs_global._fs_information_schema._fs_tables_ext")
+        cur2.execute("SELECT * FROM information_schema.tables WHERE table_name = 'TEMP_META'")
         assert cur2.fetchall() == []
         cur2.execute("SELECT * FROM _fs_global._fs_information_schema._fs_columns_ext")
         assert cur2.fetchall() == []

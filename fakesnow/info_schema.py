@@ -9,18 +9,7 @@ create schema if not exists _fs_global._fs_information_schema
 """
 
 
-# use ext prefix in columns to disambiguate when joining with information_schema.tables
-SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_TABLES_EXT = """
-create table if not exists _fs_global._fs_information_schema._fs_tables_ext (
-    ext_table_catalog varchar,
-    ext_table_schema varchar,
-    ext_table_name varchar,
-    comment varchar,
-    PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name)
-)
-"""
-
-
+# use ext prefix in columns to disambiguate when joining with information_schema.columns
 SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_EXT = """
 create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
     ext_table_catalog varchar,
@@ -79,40 +68,118 @@ select * from _fs_global._fs_information_schema._fs_columns where table_catalog 
     """
 )
 
-# only include fields applicable to snowflake (as mentioned by describe table information_schema.columns)
-# snowflake integers are 38 digits, base 10, See https://docs.snowflake.com/en/sql-reference/data-types-numeric
-SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_VIEW = """
-create view if not exists _fs_global._fs_information_schema._fs_columns AS
-select
-    columns.table_catalog AS TABLE_CATALOG,
-    columns.table_schema AS TABLE_SCHEMA,
-    columns.table_name AS TABLE_NAME,
+
+def columns_projection_sql(
+    *,
+    table_catalog: str,
+    table_schema: str,
+    table_name: str,
+    char_max_length: str,
+    char_octet_length: str,
+) -> str:
+    """Shared Snowflake INFORMATION_SCHEMA.COLUMNS SELECT projection for permanent and temp views."""
+    return f"""    {table_catalog} AS TABLE_CATALOG,
+    {table_schema} AS TABLE_SCHEMA,
+    {table_name} AS TABLE_NAME,
     columns.column_name AS COLUMN_NAME,
     columns.ordinal_position AS ORDINAL_POSITION,
     columns.column_default AS COLUMN_DEFAULT,
     columns.is_nullable AS IS_NULLABLE,
-case when starts_with(columns.data_type, 'DECIMAL') or columns.data_type='BIGINT' then 'NUMBER'
-     when columns.data_type='VARCHAR' then 'TEXT'
-     when columns.data_type='DOUBLE' then 'FLOAT'
-     when columns.data_type='BLOB' then 'BINARY'
-     when columns.data_type='TIMESTAMP' then 'TIMESTAMP_NTZ'
-     when columns.data_type='TIMESTAMP WITH TIME ZONE' then 'TIMESTAMP_TZ'
-     when columns.data_type='JSON' then 'VARIANT'
-     else columns.data_type end as DATA_TYPE,
-ext_character_maximum_length as CHARACTER_MAXIMUM_LENGTH, ext_character_octet_length as CHARACTER_OCTET_LENGTH,
-case when columns.data_type='BIGINT' then 38
-     when columns.data_type='DOUBLE' then NULL
-    else columns.numeric_precision end as NUMERIC_PRECISION,
-case when columns.data_type='BIGINT' then 10
-    when columns.data_type='DOUBLE' then NULL
-    else columns.numeric_precision_radix end as NUMERIC_PRECISION_RADIX,
-case when columns.data_type='DOUBLE' then NULL else columns.numeric_scale end as NUMERIC_SCALE,
-COLLATION_NAME, IS_IDENTITY, IDENTITY_GENERATION, IDENTITY_CYCLE,
-    ddb_columns.comment as COMMENT,
-    null::VARCHAR as IDENTITY_START,
-    null::VARCHAR as IDENTITY_INCREMENT,
-    null::VARCHAR as IDENTITY_ORDERED,
-    null::VARCHAR as DATA_TYPE_ALIAS
+    CASE
+        WHEN starts_with(columns.data_type, 'DECIMAL') OR columns.data_type = 'BIGINT' THEN 'NUMBER'
+        WHEN columns.data_type = 'VARCHAR' THEN 'TEXT'
+        WHEN columns.data_type = 'DOUBLE' THEN 'FLOAT'
+        WHEN columns.data_type = 'BLOB' THEN 'BINARY'
+        WHEN columns.data_type = 'TIMESTAMP' THEN 'TIMESTAMP_NTZ'
+        WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN 'TIMESTAMP_TZ'
+        WHEN columns.data_type = 'JSON' THEN 'VARIANT'
+        ELSE columns.data_type
+    END AS DATA_TYPE,
+    {char_max_length} AS CHARACTER_MAXIMUM_LENGTH,
+    {char_octet_length} AS CHARACTER_OCTET_LENGTH,
+    CASE
+        WHEN columns.data_type = 'BIGINT' THEN 38
+        WHEN columns.data_type = 'DOUBLE' THEN NULL
+        ELSE columns.numeric_precision
+    END AS NUMERIC_PRECISION,
+    CASE
+        WHEN columns.data_type = 'BIGINT' THEN 10
+        WHEN columns.data_type = 'DOUBLE' THEN NULL
+        ELSE columns.numeric_precision_radix
+    END AS NUMERIC_PRECISION_RADIX,
+    CASE
+        WHEN columns.data_type = 'DOUBLE' THEN NULL
+        ELSE columns.numeric_scale
+    END AS NUMERIC_SCALE,
+    columns.collation_name AS COLLATION_NAME,
+    columns.is_identity AS IS_IDENTITY,
+    columns.identity_generation AS IDENTITY_GENERATION,
+    columns.identity_cycle AS IDENTITY_CYCLE,
+    ddb_columns.comment AS COMMENT,
+    NULL::VARCHAR AS IDENTITY_START,
+    NULL::VARCHAR AS IDENTITY_INCREMENT,
+    NULL::VARCHAR AS IDENTITY_ORDERED,
+    NULL::VARCHAR AS DATA_TYPE_ALIAS"""
+
+
+def tables_projection_sql(
+    *,
+    table_catalog: str,
+    table_schema: str,
+    table_name: str,
+    table_type: str,
+    row_count: str,
+    created: str,
+    last_altered: str,
+    comment: str,
+    is_temporary: str,
+) -> str:
+    """Shared Snowflake INFORMATION_SCHEMA.TABLES SELECT projection for permanent and temp views."""
+    return f"""    {table_catalog} AS "TABLE_CATALOG",
+    {table_schema} AS "TABLE_SCHEMA",
+    {table_name} AS "TABLE_NAME",
+    'SYSADMIN' AS "TABLE_OWNER",
+    {table_type} AS "TABLE_TYPE",
+    'NO' AS "IS_TRANSIENT",
+    NULL::VARCHAR AS "CLUSTERING_KEY",
+    {row_count} AS "ROW_COUNT",
+    0 AS "BYTES",
+    1 AS "RETENTION_TIME",
+    NULL::VARCHAR AS "SELF_REFERENCING_COLUMN_NAME",
+    NULL::VARCHAR AS "REFERENCE_GENERATION",
+    NULL::VARCHAR AS "USER_DEFINED_TYPE_CATALOG",
+    NULL::VARCHAR AS "USER_DEFINED_TYPE_SCHEMA",
+    NULL::VARCHAR AS "USER_DEFINED_TYPE_NAME",
+    'YES' AS "IS_INSERTABLE_INTO",
+    'YES' AS "IS_TYPED",
+    NULL::VARCHAR AS "COMMIT_ACTION",
+    {created} AS "CREATED",
+    {last_altered} AS "LAST_ALTERED",
+    {last_altered} AS "LAST_DDL",
+    'SYSADMIN' AS "LAST_DDL_BY",
+    'NO' AS "AUTO_CLUSTERING_ON",
+    {comment} AS "COMMENT",
+    {is_temporary} AS "IS_TEMPORARY",
+    'NO' AS "IS_ICEBERG",
+    'NO' AS "IS_DYNAMIC",
+    'NO' AS "IS_IMMUTABLE",
+    'NO' AS "IS_HYBRID\""""
+
+
+# only include fields applicable to snowflake (as mentioned by describe table information_schema.columns)
+# snowflake integers are 38 digits, base 10, See https://docs.snowflake.com/en/sql-reference/data-types-numeric
+SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_VIEW = f"""
+create view if not exists _fs_global._fs_information_schema._fs_columns AS
+select
+{
+    columns_projection_sql(
+        table_catalog="columns.table_catalog",
+        table_schema="columns.table_schema",
+        table_name="columns.table_name",
+        char_max_length="ext.ext_character_maximum_length",
+        char_octet_length="ext.ext_character_octet_length",
+    )
+}
 from system.information_schema.columns columns
 left join _fs_global._fs_information_schema._fs_columns_ext ext
   on ext_table_catalog = columns.table_catalog
@@ -150,44 +217,24 @@ where catalog_name not in ('memory', 'system', 'temp', '_fs_global')
 
 # replicates https://docs.snowflake.com/sql-reference/info-schema/tables
 SQL_CREATE_INFORMATION_SCHEMA_TABLES_VIEW = Template(
-    """
-create view if not exists ${catalog}._fs_information_schema._fs_tables AS
+    f"""
+create view if not exists ${{catalog}}._fs_information_schema._fs_tables AS
 select
-    tables.database_name AS "TABLE_CATALOG",
-    tables.schema_name AS "TABLE_SCHEMA",
-    tables.table_name AS "TABLE_NAME",
-    'SYSADMIN' AS "TABLE_OWNER",
-    'BASE TABLE' AS "TABLE_TYPE",
-    'NO' AS "IS_TRANSIENT",
-    NULL::VARCHAR AS "CLUSTERING_KEY",
-    tables.estimated_size AS "ROW_COUNT",
-    0 AS "BYTES",
-    1 AS "RETENTION_TIME",
-    NULL::VARCHAR AS "SELF_REFERENCING_COLUMN_NAME",
-    NULL::VARCHAR AS "REFERENCE_GENERATION",
-    NULL::VARCHAR AS "USER_DEFINED_TYPE_CATALOG",
-    NULL::VARCHAR AS "USER_DEFINED_TYPE_SCHEMA",
-    NULL::VARCHAR AS "USER_DEFINED_TYPE_NAME",
-    'YES' AS "IS_INSERTABLE_INTO",
-    'YES' AS "IS_TYPED",
-    NULL::VARCHAR AS "COMMIT_ACTION",
-    to_timestamp(0)::timestamptz AS "CREATED",
-    to_timestamp(0)::timestamptz AS "LAST_ALTERED",
-    to_timestamp(0)::timestamptz AS "LAST_DDL",
-    'SYSADMIN' AS "LAST_DDL_BY",
-    'NO' AS "AUTO_CLUSTERING_ON",
-    _fs_tables_ext.comment AS "COMMENT",
-    'NO' AS "IS_TEMPORARY",
-    'NO' AS "IS_ICEBERG",
-    'NO' AS "IS_DYNAMIC",
-    'NO' AS "IS_IMMUTABLE",
-    'NO' AS "IS_HYBRID"
+{
+        tables_projection_sql(
+            table_catalog="tables.database_name",
+            table_schema="tables.schema_name",
+            table_name="tables.table_name",
+            table_type="'BASE TABLE'",
+            row_count="tables.estimated_size",
+            created="to_timestamp(0)::timestamptz",
+            last_altered="to_timestamp(0)::timestamptz",
+            comment="tables.comment",
+            is_temporary="'NO'",
+        )
+    }
 from duckdb_tables tables
-left join _fs_global._fs_information_schema._fs_tables_ext on
-    tables.database_name = _fs_tables_ext.ext_table_catalog AND
-    tables.schema_name = _fs_tables_ext.ext_table_schema AND
-    tables.table_name = _fs_tables_ext.ext_table_name
-where tables.database_name = '${catalog}'
+where tables.database_name = '${{catalog}}'
   and tables.schema_name != '_fs_information_schema'
 """
 )
@@ -316,7 +363,6 @@ def per_db_creation_sql(catalog: str) -> str:
 def fs_global_creation_sql() -> str:
     return f"""
         {SQL_CREATE_GLOBAL_FS_INFORMATION_SCHEMA};
-        {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_TABLES_EXT};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_EXT};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_VIEW};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_USERS_TABLE};

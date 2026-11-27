@@ -68,6 +68,38 @@ def test_create_or_replace_table_clears_previous_comment(cur: snowflake.connecto
     assert cur.fetchall() == [(None,)]
 
 
+@pytest.mark.parametrize("kind", ["", "TEMP"], ids=["permanent", "temporary"])
+def test_info_schema_table_comment_empty_string(cur: snowflake.connector.cursor.SnowflakeCursor, kind: str) -> None:
+    cur.execute(f"CREATE {kind} TABLE empty_comment (id INT) COMMENT = ''")
+    cur.execute("SELECT comment FROM information_schema.tables WHERE table_name = 'EMPTY_COMMENT'")
+    assert cur.fetchall() == [("",)]
+
+    cur.execute("COMMENT ON TABLE empty_comment IS 'non-empty'")
+    cur.execute("COMMENT ON TABLE empty_comment IS ''")
+    cur.execute("SELECT comment FROM information_schema.tables WHERE table_name = 'EMPTY_COMMENT'")
+    assert cur.fetchall() == [("",)]
+
+
+def test_alter_permanent_table_rename_preserves_comment(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TABLE before_comment (id INT) COMMENT = 'kept'")
+    cur.execute("ALTER TABLE before_comment RENAME TO after_comment")
+    cur.execute("SELECT table_name, comment FROM information_schema.tables WHERE table_name = 'AFTER_COMMENT'")
+    assert cur.fetchall() == [("AFTER_COMMENT", "kept")]
+
+
+def test_alter_permanent_table_rename_preserves_text_lengths(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TABLE before_len (name VARCHAR(17))")
+    cur.execute("ALTER TABLE before_len RENAME TO after_len")
+    cur.execute(
+        """
+        SELECT character_maximum_length, character_octet_length
+        FROM information_schema.columns
+        WHERE table_name = 'AFTER_LEN' AND column_name = 'NAME'
+        """
+    )
+    assert cur.fetchall() == [(17, 68)]
+
+
 @pytest.mark.parametrize(
     "sql",
     [
