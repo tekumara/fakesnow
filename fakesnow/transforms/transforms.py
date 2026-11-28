@@ -90,11 +90,10 @@ def array_size(expression: Expr) -> Expr:
 
 
 def array_flatten(expression: Expr) -> Expr:
-    """Convert ARRAY_FLATTEN(<array of arrays>) to DuckDB, returning JSON like other array functions.
+    """Translate ARRAY_FLATTEN to DuckDB and return the flattened array as JSON.
 
-    DuckDB's FLATTEN only accepts a LIST of LISTs, but arrays are JSON in fakesnow, eg: from ARRAY_AGG or
-    a top-level array literal. So cast the input to a nested list of JSON, flatten it, and cast the result
-    back to JSON.
+    DuckDB's FLATTEN requires a LIST of LISTs. In fakesnow, a nested array may be a DuckDB list literal or JSON from
+    ARRAY_AGG. Cast either form to a nested list of JSON, flatten it, and cast the result back to JSON.
 
     See https://docs.snowflake.com/en/sql-reference/functions/array_flatten
     """
