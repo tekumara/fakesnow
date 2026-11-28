@@ -154,10 +154,8 @@ def test_array_flatten() -> None:
 
     transformed = expression.transform(array_flatten, copy=False)
 
-    assert (
-        transformed.sql(dialect="duckdb")
-        == "SELECT CAST(FLATTEN(LIST_TRANSFORM(CAST(CAST(ARRAY_AGG(x) FILTER(WHERE x IS NOT NULL) AS JSON) AS JSON[]), "
-        "e -> CAST(e AS JSON[]))) AS JSON) FROM t"
+    assert transformed.sql(dialect="duckdb") == (
+        "SELECT CAST(FLATTEN(CAST(CAST(ARRAY_AGG(x) FILTER(WHERE x IS NOT NULL) AS JSON) AS JSON[][])) AS JSON) FROM t"
     )
     assert_unique_nodes_with_correct_parents(transformed)
 
