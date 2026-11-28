@@ -89,6 +89,26 @@ def array_size(expression: Expr) -> Expr:
     return expression
 
 
+def array_flatten(expression: Expr) -> Expr:
+    """Translate ARRAY_FLATTEN to DuckDB and return the flattened array as JSON.
+
+    DuckDB's FLATTEN requires a LIST of LISTs. In fakesnow, a nested array may be a DuckDB list literal or JSON from
+    ARRAY_AGG. Cast either form to a nested list of JSON, flatten it, and cast the result back to JSON.
+
+    See https://docs.snowflake.com/en/sql-reference/functions/array_flatten
+    """
+    if isinstance(expression, exp.Flatten):
+        json_type = exp.DataType.build("JSON", dialect="duckdb")
+        nested_json_list_type = exp.DataType.build("JSON[][]", dialect="duckdb")
+
+        # cast JSON array values into a LIST of LISTs for DuckDB's FLATTEN
+        nested = exp.Cast(this=exp.Cast(this=expression.this, to=json_type), to=nested_json_list_type)
+
+        return exp.Cast(this=exp.Anonymous(this="FLATTEN", expressions=[nested]), to=json_type.copy())
+
+    return expression
+
+
 def array_agg(expression: Expr) -> Expr:
     if isinstance(expression, exp.ArrayAgg) and not isinstance(expression.parent, exp.Window):
         return exp.Anonymous(this="TO_JSON", expressions=[expression])
