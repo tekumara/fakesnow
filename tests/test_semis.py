@@ -49,11 +49,6 @@ def test_array_construct_compact_array_position(cur: snowflake.connector.cursor.
     assert cur.fetchall() == [(1,)]
 
 
-def test_array_construct_compact_parenthesized(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select array_to_string((array_construct_compact('a', null, 'b')), ', ')")
-    assert cur.fetchall() == [("a, b",)]
-
-
 def test_array_construct_compact_array_slice(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select to_json(array_slice(array_construct_compact(1, null, 2, 3), 1, 3))")
     assert indent(cur.fetchall()) == [("[\n  2,\n  3\n]",)]

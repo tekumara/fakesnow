@@ -66,11 +66,8 @@ def array_construct_etc(expression: Expr) -> Expr:
     Cast ARRAY_CONSTRUCT_COMPACT result to JSON, except in supported LIST argument positions.
     """
     if isinstance(expression, exp.ArrayConstructCompact):
-        argument: Expr = expression
-        while isinstance(argument.parent, exp.Paren):
-            argument = argument.parent
-        if argument.arg_key == "this" and isinstance(
-            argument.parent,
+        if expression.arg_key == "this" and isinstance(
+            expression.parent,
             (exp.ArrayContains, exp.ArrayPosition, exp.ArrayDistinct, exp.ArraySlice, exp.ArrayToString),
         ):
             # These functions consume a LIST. Other positions, including values inside
