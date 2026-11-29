@@ -6,7 +6,7 @@
     { "type": "fix", "section": "Bug Fixes" },
     { "type": "perf", "section": "Performance Improvements" },
     { "type": "chore", "section": "Chores" },
-    { "type": "refactor", "section": "Code Refactoring", "hidden": true }
+    { "type": "refactor", "section": "Code Refactoring" }
   ],
   "packages": {
     ".": {
