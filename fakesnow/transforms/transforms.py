@@ -58,29 +58,88 @@ def alias_in_where(expression: Expr) -> Expr:
     return expression
 
 
+# Array expressions that return a DuckDB LIST, mapped to the arg keys that expect a DuckDB LIST.
+_LIST_RETURNING_ARGS: dict[type[Expr], tuple[str, ...]] = {
+    exp.ArrayAppend: ("this",),
+    exp.ArrayCompact: ("this",),
+    exp.ArrayConcat: ("this", "expressions"),
+    exp.ArrayConstructCompact: (),
+    exp.ArrayDistinct: ("this",),
+    exp.ArrayExcept: ("this", "expression"),
+    exp.ArrayFilter: ("this",),
+    exp.ArrayInsert: ("this",),
+    exp.ArrayIntersect: ("expressions",),
+    exp.ArrayPrepend: ("this",),
+    exp.ArrayRemove: ("this",),
+    exp.ArrayRemoveAt: ("this",),
+    exp.ArrayReverse: ("this",),
+    exp.ArraySlice: ("this",),
+    exp.ArraySort: ("this",),
+    exp.ArraysZip: ("expressions",),
+    exp.StrtokToArray: (),
+    exp.ToArray: ("this",),
+}
+
+# All expressions that consume a DuckDB LIST, mapped to the arg keys that expect a DuckDB LIST.
+_LIST_ARG_KEYS: dict[type[Expr], tuple[str, ...]] = {
+    **_LIST_RETURNING_ARGS,
+    exp.ArrayAll: ("this",),
+    exp.ArrayAny: ("this",),
+    exp.ArrayContainedBy: ("this", "expression"),
+    exp.ArrayContains: ("this",),
+    exp.ArrayContainsAll: ("this", "expression"),
+    exp.ArrayFirst: ("this",),
+    exp.ArrayLast: ("this",),
+    exp.ArrayMax: ("this",),
+    exp.ArrayMin: ("this",),
+    exp.ArrayOverlaps: ("this", "expression"),
+    exp.ArrayPosition: ("this",),
+    exp.ArraySum: ("this",),
+    exp.ArrayToString: ("this",),
+}
+
+
+def _is_list_arg(expression: Expr) -> bool:
+    """Return True when expression is in a DuckDB LIST argument position."""
+    node = expression
+    while isinstance(node.parent, exp.Paren):
+        node = node.parent
+
+    parent = node.parent
+    if parent is None:
+        return False
+
+    if isinstance(parent, exp.Anonymous) and parent.name.upper() == "_FS_OBJECT_CONSTRUCT":
+        return True
+
+    return node.arg_key in _LIST_ARG_KEYS.get(type(parent), ())
+
+
 def array_construct_etc(expression: Expr) -> Expr:
-    """Handle ARRAY_CONSTRUCT_* and ARRAY_CAT
+    """Convert DuckDB LIST-producing array expressions to JSON outside LIST argument positions.
 
-    Convert ARRAY_CONSTRUCT args to json_array.
-
-    Cast ARRAY_CONSTRUCT_COMPACT result to JSON, except in supported LIST argument positions.
+    ARRAY_CONSTRUCT / [...] becomes json_array(...) so heterogeneous elements are supported.
+    Other list-returning array functions (eg: ARRAY_CONSTRUCT_COMPACT, ARRAY_CAT, ARRAY_SLICE)
+    are cast to JSON. Expressions passed directly to a LIST-consuming array function stay as
+    DuckDB LISTs so those functions can compose.
     """
-    if isinstance(expression, exp.ArrayConstructCompact):
-        if expression.arg_key == "this" and isinstance(
-            expression.parent,
-            (exp.ArrayContains, exp.ArrayPosition, exp.ArrayDistinct, exp.ArraySlice, exp.ArrayToString),
-        ):
-            # These functions consume a LIST. Other positions, including values inside
-            # ARRAY_CONSTRUCT, still need JSON to allow arrays mixed with scalar values.
-            return expression
-        # sqlglot natively transpiles ArrayConstructCompact to LIST_FILTER in duckdb dialect,
-        # but we need to cast to JSON to match Snowflake's return type.
-        return exp.Cast(this=expression, to=exp.DataType(this=exp.DataType.Type.JSON))
-    elif isinstance(expression, exp.Array) and isinstance(expression.parent, exp.Select):
+    if not (
+        isinstance(expression, exp.Array)
+        or type(expression) in _LIST_RETURNING_ARGS
+        or (
+            isinstance(expression, exp.GenerateSeries)
+            and not isinstance(expression.parent, (exp.From, exp.Join, exp.Table, exp.TableFromRows, exp.Unnest))
+        )
+    ) or _is_list_arg(expression):
+        return expression
+
+    for child in list(expression.iter_expressions()):
+        if (transformed := child.transform(array_construct_etc, copy=False)) is not child:
+            child.replace(transformed)
+
+    if isinstance(expression, exp.Array):
         return exp.Anonymous(this="json_array", expressions=expression.expressions)
-    elif isinstance(expression, exp.ArrayConcat) and isinstance(expression.parent, exp.Select):
-        return exp.Cast(this=expression, to=exp.DataType(this=exp.DataType.Type.JSON, nested=False))
-    return expression
+    return exp.Cast(this=expression, to=exp.DataType(this=exp.DataType.Type.JSON, nested=False))
 
 
 def array_size(expression: Expr) -> Expr:

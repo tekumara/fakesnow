@@ -44,6 +44,40 @@ def test_array_construct(cur: snowflake.connector.cursor.SnowflakeCursor):
     assert indent(cur.fetchall()) == [('[\n  null,\n  "hello",\n  3.01,\n  4,\n  5\n]',)]
 
 
+def test_array_construct_alias(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_construct(1, 2) as a")
+    assert [c.name for c in (cur.description or ())] == ["A"]
+    assert indent(cur.fetchall()) == [("[\n  1,\n  2\n]",)]
+
+
+def test_array_construct_nested_alias(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_construct(array_construct(1, 'a'), 2) as a")
+    assert indent(cur.fetchall()) == [('[\n  [\n    1,\n    "a"\n  ],\n  2\n]',)]
+
+
+def test_array_cat_alias(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_cat(['a', 'b'], ['c', 'd']) as a")
+    assert [c.name for c in (cur.description or ())] == ["A"]
+    assert indent(cur.fetchall()) == [('[\n  "a",\n  "b",\n  "c",\n  "d"\n]',)]
+
+
+def test_array_slice(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_slice(array_construct(1, 2, 3), 0, 2) as a")
+    assert [c.name for c in (cur.description or ())] == ["A"]
+    assert indent(cur.fetchall()) == [("[\n  1,\n  2\n]",)]
+
+
+def test_array_distinct(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_distinct(array_construct(1, 1)) as a")
+    assert [c.name for c in (cur.description or ())] == ["A"]
+    assert indent(cur.fetchall()) == [("[\n  1\n]",)]
+
+
+def test_array_cat_of_array_slice(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_cat(array_slice(array_construct(1, 2, 3), 0, 2), array_construct(4, 5)) as a")
+    assert indent(cur.fetchall()) == [("[\n  1,\n  2,\n  4,\n  5\n]",)]
+
+
 def test_array_construct_compact(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select array_construct_compact(1, 2, NULL, 3, NULL, 4)")
     assert indent(cur.fetchall()) == [("[\n  1,\n  2,\n  3,\n  4\n]",)]
