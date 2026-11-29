@@ -26,6 +26,14 @@ MAX_VARCHAR_OCTET_LENGTH = 134217728
 
 LogicalName = tuple[str, str, str]
 
+# The session's temporary relations in DuckDB: its temporary tables, and its temporary views, which are kept
+# in the same temp catalog (a temporary view can't be named in another catalog either).
+_TEMP_RELATIONS = """(
+    SELECT table_name, temporary FROM duckdb_tables()
+    UNION ALL
+    SELECT view_name AS table_name, temporary FROM duckdb_views()
+)"""
+
 _SQL_INIT_TEMP_CATALOG = f"""
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} (
     temp_id VARCHAR PRIMARY KEY,
@@ -228,7 +236,7 @@ class TableMetadataStore:
             f"""
             SELECT r.database_name, r.schema_name, r.table_name, r.temp_id, r.physical_name, r.owner_schema_oid
             FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
-            JOIN duckdb_tables() t
+            JOIN {_TEMP_RELATIONS} t
               ON t.temporary AND t.table_name = r.physical_name
             JOIN duckdb_schemas() s
               ON s.oid = r.owner_schema_oid
@@ -243,7 +251,7 @@ class TableMetadataStore:
             f"""
             SELECT r.database_name, r.schema_name, r.table_name, r.temp_id, r.physical_name, r.owner_schema_oid
             FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
-            JOIN duckdb_tables() t
+            JOIN {_TEMP_RELATIONS} t
               ON t.temporary AND t.table_name = r.physical_name
             JOIN duckdb_schemas() s
               ON s.oid = r.owner_schema_oid

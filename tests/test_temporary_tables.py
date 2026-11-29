@@ -484,3 +484,64 @@ def test_failed_replace_preserves_existing_temporary_table(cur: snowflake.connec
 
     cur.execute("SELECT id FROM atomic_t")
     assert cur.fetchall() == [(1,)]
+
+
+def test_qualified_temporary_view_create_select_and_drop(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    # the statements dbt-snowflake runs for the temporary relation of an incremental model
+    cur.execute("CREATE SCHEMA other_schema")
+    cur.execute("USE SCHEMA schema1")
+    cur.execute("CREATE OR REPLACE TEMPORARY VIEW db1.other_schema.model__dbt_tmp AS (SELECT 1 AS id, 'a' AS label)")
+    assert cur.fetchall() == [("View MODEL__DBT_TMP successfully created.",)]
+
+    cur.execute("SELECT id, label FROM db1.other_schema.model__dbt_tmp")
+    assert cur.fetchall() == [(1, "a")]
+
+    cur.execute("DROP VIEW IF EXISTS db1.other_schema.model__dbt_tmp CASCADE")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("SELECT id FROM db1.other_schema.model__dbt_tmp")
+    assert excinfo.value.errno == 2003
+
+
+def test_qualified_temporary_view_in_missing_schema_errors(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("CREATE TEMPORARY VIEW db1.missing_schema.v1 AS SELECT 1 AS id")
+    assert excinfo.value.errno == 2003
+
+
+def test_unqualified_temporary_view_is_found_by_its_qualified_name(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TEMPORARY VIEW v1 AS SELECT 1 AS id")
+
+    cur.execute("SELECT id FROM db1.schema1.v1")
+    assert cur.fetchall() == [(1,)]
+
+
+def test_temporary_view_reads_its_table_as_it_is_now(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TABLE src_t (id INT)")
+    cur.execute("INSERT INTO src_t VALUES (1)")
+    cur.execute("CREATE OR REPLACE TEMPORARY VIEW db1.schema1.v1 AS SELECT id FROM src_t")
+    cur.execute("INSERT INTO src_t VALUES (2)")
+
+    cur.execute("SELECT id FROM db1.schema1.v1 ORDER BY id")
+    assert cur.fetchall() == [(1,), (2,)]
+
+
+def test_temporary_view_isolated_between_sessions(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        conn1.cursor() as cur1,
+        conn2.cursor() as cur2,
+    ):
+        cur1.execute("CREATE TEMPORARY VIEW db1.schema1.sess_v AS SELECT 1 AS v")
+
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            cur2.execute("SELECT * FROM db1.schema1.sess_v")
+        assert excinfo.value.errno == 2003
+
+        cur2.execute("CREATE TEMPORARY VIEW db1.schema1.sess_v AS SELECT 2 AS v")
+        cur1.execute("SELECT v FROM sess_v")
+        cur2.execute("SELECT v FROM sess_v")
+        assert cur1.fetchall() == [(1,)]
+        assert cur2.fetchall() == [(2,)]
