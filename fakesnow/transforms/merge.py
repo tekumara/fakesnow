@@ -81,7 +81,7 @@ def _create_merge_candidates(merge_expr: exp.Merge, source_id: exp.Identifier) -
             # notMatchedClause see https://docs.snowflake.com/en/sql-reference/sql/merge#notmatchedclause-for-inserts
             assert isinstance(then, exp.Insert), f"Expected 'Insert', got {then}"
             insert_values = then.expression.expressions
-            values.update([str(c) for c in insert_values if isinstance(c, exp.Column)])
+            values.update([str(_qualify_with_source(c, source_id)) for c in insert_values if isinstance(c, exp.Column)])
             predicate = f"AND {condition}" if condition else ""
             case_when_clauses.append(
                 f"WHEN {target_tbl.alias or target_tbl.name}.rowid is NULL {predicate} THEN {w_idx}"
@@ -103,6 +103,18 @@ def _create_merge_candidates(merge_expr: exp.Merge, source_id: exp.Identifier) -
     stmt = sqlglot.parse_one(sql)
     stmt.args["merge_internal"] = True
     return stmt
+
+
+def _qualify_with_source(column: exp.Column, source_id: exp.Identifier) -> exp.Column:
+    """
+    A column without a table in the VALUES of an insert is the source's (an insert can only refer to the source
+    relations, see https://docs.snowflake.com/en/sql-reference/sql/merge). Qualify it with the source, because
+    merge_candidates joins the target and the source, and a bare name that is in both is ambiguous in duckdb. This is
+    the form dbt generates, eg: INSERT ("ID") VALUES ("ID").
+    """
+    if column.args.get("table"):
+        return column
+    return exp.Column(this=column.this.copy(), table=source_id.copy())
 
 
 def _mutations(merge_expr: exp.Merge, source_id: exp.Identifier) -> list[Expr]:
