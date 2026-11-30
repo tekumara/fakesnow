@@ -159,32 +159,49 @@ def referenced_tables(expression: Expr) -> list[exp.Table]:
 
     if target := statement_target(expression):
         tables.append(target)
-    if isinstance(expression, (exp.Delete, exp.Merge)) and (
-        isinstance(using := expression.args.get("using"), exp.Table)
-        and using.name.upper() not in _cte_names(expression)
-    ):
-        tables.append(using)
+    if isinstance(expression, (exp.Delete, exp.Merge)):
+        # every USING entry, including those joined to a subquery, which aren't all in a scope
+        using = expression.args.get("using")
+        ctes = (
+            {cte.alias for cte in with_.expressions}
+            if isinstance(with_ := expression.args.get("with_"), exp.With)
+            else set()
+        )
+        seen = {id(t) for t in tables}
+        for entry in using if isinstance(using, list) else [using] if isinstance(using, Expr) else []:
+            tables += [t for t in entry.find_all(exp.Table) if id(t) not in seen and t.name not in ctes]
 
-    return [
-        t
-        for t in tables
-        if isinstance(t.this, exp.Identifier)
-        and not (isinstance(db := t.args.get("db"), exp.Identifier) and db.name.upper() == "INFORMATION_SCHEMA")
-    ]
+    return [t for t in tables if isinstance(t.this, exp.Identifier) and not _is_information_schema_view(t)]
 
 
-def miscased_cte_reference(expression: Expr) -> exp.Table | None:
-    """A table reference named like a CTE in scope only in another case, which isn't a reference to the CTE."""
+def _is_information_schema_view(table: exp.Table) -> bool:
+    """Whether a table is one of INFORMATION_SCHEMA's views, named in their case, which fakesnow provides."""
+    db = table.args.get("db")
+    return isinstance(db, exp.Identifier) and db.name == "INFORMATION_SCHEMA" and table.name == table.name.upper()
+
+
+def miscased_cte_reference(expression: Expr) -> tuple[exp.Table, bool] | None:
+    """A table reference that DuckDB, matching CTE names regardless of case, would bind to a different CTE.
+
+    Snowflake binds a name to the CTE named exactly like it in the innermost WITH that has one, or else
+    to a table; DuckDB to the innermost CTE named like it in any case. Returns the reference, and
+    whether Snowflake binds it to a CTE (rather than a table).
+    """
     for table in expression.find_all(exp.Table):
         if not isinstance(table.this, exp.Identifier) or table.args.get("db") or table.args.get("catalog"):
             continue
-        ctes: set[str] = set()
+        snowflake_cte = duckdb_cte = None
         node: Expr | None = table
-        while node := node.parent:
-            if isinstance(with_ := node.args.get("with_"), exp.With):
-                ctes |= {cte.alias for cte in with_.expressions}
-        if table.name not in ctes and table.name.upper() in {cte.upper() for cte in ctes}:
-            return table
+        while (node := node.parent) and snowflake_cte is None:
+            if not isinstance(with_ := node.args.get("with_"), exp.With):
+                continue
+            for cte in with_.expressions:
+                if duckdb_cte is None and cte.alias.upper() == table.name.upper():
+                    duckdb_cte = cte
+                if snowflake_cte is None and cte.alias == table.name:
+                    snowflake_cte = cte
+        if duckdb_cte is not snowflake_cte:
+            return table, snowflake_cte is not None
     return None
 
 

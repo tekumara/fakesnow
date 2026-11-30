@@ -388,7 +388,9 @@ class FakeSnowflakeCursor:
         # A view's definition is resolved in the view's own schema, without SEARCH_PATH, as DuckDB does too,
         # see https://docs.snowflake.com/en/sql-reference/name-resolution
         in_view = isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "VIEW"
-        if in_view and isinstance(view := expression.this, exp.Table):
+        # a view with a column list, eg: CREATE VIEW v(x), is wrapped in a Schema
+        view = expression.this.this if in_view and isinstance(expression.this, exp.Schema) else expression.this
+        if in_view and isinstance(view, exp.Table):
             database, schema = view.catalog or database, view.db or schema
 
         for table in checks.referenced_tables(expression):
@@ -402,10 +404,11 @@ class FakeSnowflakeCursor:
                 allow_public_fallback=not (table is target or in_view),
             )
 
-        if table := checks.miscased_cte_reference(expression):
-            # Snowflake reads a table named like a CTE only in another case, where DuckDB reads the CTE
+        if found := checks.miscased_cte_reference(expression):
+            # DuckDB would read a different CTE from Snowflake, which reads another CTE, or a table
+            table, reads_cte = found
             name = table.sql(dialect="snowflake")
-            if self._conn.catalog.relation_exists(table, database, schema):
+            if reads_cte or self._conn.catalog.relation_exists(table, database, schema):
                 raise NotImplementedError(f"reading table {name} that a CTE is named like")
             raise snowflake.connector.errors.ProgrammingError(
                 msg=f"SQL compilation error:\nObject '{name}' does not exist or not authorized.",
@@ -417,6 +420,14 @@ class FakeSnowflakeCursor:
         expression = expression.transform(lambda e: transforms.identifier(e, params), copy=False).transform(
             transforms.upper_case_unquoted_identifiers, copy=False
         )
+        if (
+            isinstance(expression, exp.Use)
+            and not expression.args.get("kind")
+            and isinstance(expression.this, exp.Table)
+        ):
+            # USE without an object type names a database, or a schema when qualified,
+            # see https://docs.snowflake.com/en/sql-reference/sql/use
+            expression.set("kind", exp.Var(this="SCHEMA" if expression.this.db else "DATABASE"))
         self._unchecked_case = None
         try:
             self.check_identifier_case(expression)

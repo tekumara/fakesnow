@@ -968,6 +968,81 @@ def test_table_named_like_a_quoted_cte_is_not_supported(cur: snowflake.connector
     assert "not implemented" in str(excinfo.value)
 
 
+def test_delete_using_a_table_after_a_subquery_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1)")
+    cur.execute('create table "updates" (id int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("delete from customers using (select 1 as x) x, updates where customers.id = updates.id")
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'UPDATES' does not exist or not authorized." in str(
+        excinfo.value
+    )
+    assert cur.execute("select * from customers").fetchall() == [(1,)]
+
+
+def test_nested_cte_named_in_other_case_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # fakesnow-specific: Snowflake reads the outer C, but DuckDB would read the inner "c"
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('with c as (select 1 as id) select * from (with "c" as (select 2 as id) select * from c)')
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_view_with_column_list_resolves_in_the_view_schema(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create schema db1.other")
+    cur.execute('create table db1.other."customers" (id int)')
+    cur.execute("create table db1.schema1.customers (id int)")
+    cur.execute("use schema db1.schema1")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("create view other.customer_view(x) as select * from customers")
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
+
+
+def test_use_without_object_type_uses_a_schema_when_qualified(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create schema db1.other")
+    cur.execute("use db1.schema1")
+
+    assert cur.execute("select current_schema()").fetchall() == [("SCHEMA1",)]
+
+
+@pytest.mark.parametrize("sql", ['use db1."schema1"', 'use "db1"'])
+def test_use_without_object_type_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "002043 (02000): SQL compilation error:\nObject does not exist, or operation cannot be performed." in str(
+        excinfo.value
+    )
+
+
+@pytest.mark.parametrize(
+    "sql,message",
+    [
+        (
+            'select * from "information_schema".tables',
+            "002003 (02000): SQL compilation error:\nSchema 'DB1.\"information_schema\"' does not exist",
+        ),
+        (
+            'select * from information_schema."tables"',
+            "002003 (42S02): SQL compilation error:\nObject 'DB1.INFORMATION_SCHEMA.\"tables\"' does not exist",
+        ),
+    ],
+)
+def test_information_schema_names_are_case_sensitive(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, message: str
+):
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert message in str(excinfo.value)
+
+
 def test_use_schema_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create schema db1."jaffles"')
 

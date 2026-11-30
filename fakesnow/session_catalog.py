@@ -6,6 +6,7 @@ import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import NoReturn
 
 import snowflake.connector.errors
 import sqlglot
@@ -143,6 +144,11 @@ class SessionCatalog:
         if schema.upper() == "_FS_INFORMATION_SCHEMA":
             # fakesnow's own views, named in lower case, stand in for Snowflake's upper case ones
             return
+        if schema.upper() == "INFORMATION_SCHEMA":
+            # Snowflake's INFORMATION_SCHEMA and its views are named in upper case: fakesnow stands in for
+            # them, so only one named in another case reaches here
+            schema_exists = schema == "INFORMATION_SCHEMA"
+            self._raise_not_found(table, database, schema, kind, schema_exists=schema_exists)
 
         # where the name was looked up: an unqualified one along SEARCH_PATH, falling back to PUBLIC
         locations = [(database, schema)]
@@ -156,6 +162,11 @@ class SessionCatalog:
         if not found or resolved.logical_name in found:
             return
 
+        self._raise_not_found(table, database, schema, kind, schema_exists=self._store.schema_exists(database, schema))
+
+    def _raise_not_found(
+        self, table: exp.Table, database: str, schema: str, kind: str, *, schema_exists: bool
+    ) -> NoReturn:
         def name_sql(part: Expr | None, name: str) -> str:
             # a name written in the statement keeps its quoting, a current one is quoted unless upper case
             if not isinstance(part, exp.Identifier):
@@ -166,7 +177,7 @@ class SessionCatalog:
         database_sql = name_sql(table.args.get("catalog"), database)
         if not self._store.database_exists(database):
             kind, missing, sqlstate = "Database", database_sql, "02000"
-        elif not self._store.schema_exists(database, schema):
+        elif not schema_exists:
             kind, missing, sqlstate = "Schema", f"{database_sql}.{name_sql(table.args.get('db'), schema)}", "02000"
         else:
             missing, sqlstate = ".".join(part.sql(dialect="snowflake") for part in table.parts), "42S02"
