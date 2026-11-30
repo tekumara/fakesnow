@@ -332,6 +332,33 @@ def test_alter_temporary_table_add_column(cur: snowflake.connector.cursor.Snowfl
     ]
 
 
+def test_alter_temporary_table_add_multiple_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TEMP TABLE alter_t (id INT)")
+    cur.execute("ALTER TABLE alter_t ADD COLUMN a ARRAY, b OBJECT, s VARCHAR(3)")
+
+    cur.execute(
+        """
+        SELECT column_name, data_type, character_maximum_length
+        FROM information_schema.columns
+        WHERE table_name = 'ALTER_T'
+        ORDER BY ordinal_position
+        """
+    )
+    assert cur.fetchall() == [("ID", "NUMBER", None), ("A", "ARRAY", None), ("B", "OBJECT", None), ("S", "TEXT", 3)]
+
+    cur.execute("DESCRIBE TABLE alter_t")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("ID", "NUMBER(38,0)"),
+        ("A", "ARRAY"),
+        ("B", "OBJECT"),
+        ("S", "VARCHAR(3)"),
+    ]
+
+    # local-only: the temporary table's metadata isn't recorded in fakesnow's shared permanent metadata
+    cur.execute("SELECT * FROM _fs_global._fs_information_schema._fs_columns_ext")
+    assert cur.fetchall() == []
+
+
 def test_create_temporary_table_like_and_clone(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("CREATE TEMP TABLE base_t (id INT, code VARCHAR(17))")
     cur.execute("INSERT INTO base_t VALUES (1, 'x')")
