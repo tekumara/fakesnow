@@ -928,7 +928,8 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
     if isinstance(expression, exp.Create):
         schema = expression.this if isinstance(expression.this, exp.Schema) else None
         query = expression.expression
-        if schema and any(isinstance(e, exp.ColumnDef) for e in schema.expressions):
+        # a column list's entries are ColumnDefs too when they have a COMMENT, but have no type
+        if schema and any(isinstance(e, exp.ColumnDef) and e.args.get("kind") for e in schema.expressions):
             expressions = schema.expressions
         elif isinstance(query, Expr) and (select := query.find(exp.Select)):
             expressions = select.expressions

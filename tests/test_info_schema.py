@@ -495,10 +495,11 @@ def test_info_schema_columns_set_data_type_drops_metadata(cur: snowflake.connect
     "statement",
     [
         "create view example (a) as select parse_json('[]')::array x",
+        "create view example (a comment 'only a comment') as select parse_json('[]')::array x",
         "create table example as select (parse_json('[]')::array) a",
         "create view example as select (parse_json('[]')::array) as a",
     ],
-    ids=["view-column-list", "ctas-parenthesised", "view-parenthesised"],
+    ids=["view-column-list", "view-column-list-comment", "ctas-parenthesised", "view-parenthesised"],
 )
 def test_info_schema_columns_semi_structured_named_output(
     cur: snowflake.connector.cursor.SnowflakeCursor, statement: str
