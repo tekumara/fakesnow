@@ -943,6 +943,17 @@ def test_server_retrieves_stored_query_result_from_another_connection(server: di
         assert cur.fetchall() == [(42,)]
 
 
+def test_server_describe_only_temporary_table(server: dict) -> None:
+    with (
+        snowflake.connector.connect(**server, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create temporary table example (l timestamp_ltz, z timestamp_tz)")
+        metadata = cur.describe("select l, z from example")
+        assert metadata is not None
+        assert [(m.name, m.type_code) for m in metadata] == [("L", 6), ("Z", 7)]
+
+
 def test_server_query_status_for_unknown_id(sconn: snowflake.connector.SnowflakeConnection) -> None:
     assert sconn.get_query_status("00000000-0000-0000-0000-000000000000") == QueryStatus.NO_DATA
 

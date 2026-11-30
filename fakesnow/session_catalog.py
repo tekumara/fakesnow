@@ -267,7 +267,10 @@ class SessionCatalog:
 
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
         if self._store.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
-            self._rewrite_references(bound_expr, current_database, current_schema, live, skip_ids)
+            # DESCRIBE <query>, eg: from cursor.describe(), reads the query's sources without running it
+            described = bound_expr.this if isinstance(bound_expr, exp.Describe) else None
+            root = described if isinstance(described, exp.Query) else bound_expr
+            self._rewrite_references(root, current_database, current_schema, live, skip_ids)
         return make_bound(bound_expr, resolved_target)
 
     def describe_sql(

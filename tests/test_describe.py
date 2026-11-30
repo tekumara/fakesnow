@@ -501,3 +501,9 @@ def test_describe_timestamp_ltz_quoted_current_namespace(
     cur.execute("create table example (l timestamp_ltz)")
     cur.execute("select l from example")
     assert [d.type_code for d in (cur.description or ())] == [6]
+
+
+def test_describe_timestamp_ltz_temporary_without_executing(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create temporary table example (l timestamp_ltz, z timestamp_tz)")
+
+    assert [(d.name, d.type_code) for d in (cur.describe("select * from example") or ())] == [("L", 6), ("Z", 7)]
