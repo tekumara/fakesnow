@@ -243,8 +243,9 @@ class FakeSnowflakeCursor:
             query = qualify(
                 expression.copy(),
                 schema=schema,
-                catalog=self._conn.database,
-                db=self._conn.schema,
+                # the session's names are already normalized; quoting keeps a quoted lower-case name's spelling
+                catalog=_quoted(self._conn.database),
+                db=_quoted(self._conn.schema),
                 dialect="snowflake",
                 validate_qualify_columns=False,
             )
@@ -950,6 +951,10 @@ class FakeResultBatch(ResultBatch):
 
     def populate_data(self, connection: SnowflakeConnection | None = None, **kwargs: Any) -> Self:
         raise NotImplementedError()
+
+
+def _quoted(name: str | None) -> str | None:
+    return exp.to_identifier(name, quoted=True).sql(dialect="snowflake") if name else None
 
 
 def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tuple[tuple[str, str], ...]]:

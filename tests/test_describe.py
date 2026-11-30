@@ -483,3 +483,21 @@ def test_describe_timestamp_ltz_set_data_type(cur: snowflake.connector.cursor.Sn
     cur.execute("alter table example alter column l set data type timestamp_ntz")
     cur.execute("select coalesce(l, '2026-10-26'::timestamp_tz) c from example")
     assert [d.type_code for d in (cur.description or ())] == [7]
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        ['create schema "lower_s"', 'use schema "lower_s"'],
+        ['create database "lower_d"', 'use database "lower_d"', "create schema s", "use schema s"],
+    ],
+    ids=["schema", "database"],
+)
+def test_describe_timestamp_ltz_quoted_current_namespace(
+    cur: snowflake.connector.cursor.SnowflakeCursor, setup: list[str]
+):
+    for statement in setup:
+        cur.execute(statement)
+    cur.execute("create table example (l timestamp_ltz)")
+    cur.execute("select l from example")
+    assert [d.type_code for d in (cur.description or ())] == [6]
