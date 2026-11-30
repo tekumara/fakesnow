@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 
 import datetime
+import importlib
 from base64 import b64decode
 
 import pandas as pd
@@ -359,14 +360,33 @@ def test_read_base64_from_actual_snowflake_result() -> None:
     }
 
 
+def connector_rows(table: pa.Table) -> list[tuple]:
+    """Decode an arrow result as the installed connector does, in the UTC session time zone."""
+    try:  # Connector 5.x
+        arrow_context = importlib.import_module("snowflake.connector._internal.arrow_context")
+        arrow_stream_iterator = importlib.import_module("snowflake.connector._internal.arrow_stream_iterator")
+    except ModuleNotFoundError as e:  # Connector 4.x
+        if e.name not in {"snowflake.connector._internal", "snowflake.connector._internal.arrow_context"}:
+            raise
+        arrow_context = importlib.import_module("snowflake.connector.arrow_context")
+        row_iterator = importlib.import_module("snowflake.connector.nanoarrow_arrow_iterator").PyArrowRowIterator
+        context = arrow_context.ArrowConverterContext({"TIMEZONE": "Etc/UTC"})
+        return list(row_iterator(None, to_ipc(table).to_pybytes(), context, False, False, False, True))
+
+    from pyarrow.cffi import ffi
+
+    # the connector reads results from an Arrow C stream, which the iterator releases
+    stream = ffi.new("struct ArrowArrayStream*")
+    stream_ptr = int(ffi.cast("uintptr_t", stream))
+    pa.ipc.open_stream(to_ipc(table))._export_to_c(stream_ptr)  # noqa: SLF001
+    context = arrow_context.ArrowConverterContext("Etc/UTC")
+    return list(arrow_stream_iterator.ArrowStreamIterator(stream_ptr, context))
+
+
 @pytest.mark.parametrize("scale", range(10))
 def test_ltz_struct_connector_decode(scale: int) -> None:
     # Exercise the connector's two-field LTZ wire format at every supported scale.
     # Kept: the decoded values are what a Snowflake user sees, so this guards fakesnow's wire format.
-    from pyarrow.cffi import ffi
-    from snowflake.connector._internal.arrow_context import ArrowConverterContext
-    from snowflake.connector._internal.arrow_stream_iterator import ArrowStreamIterator
-
     micros = 123456 // (10 ** max(6 - scale, 0)) * (10 ** max(6 - scale, 0))
     values = [
         datetime.datetime(1969, 12, 31, 23, 59, 59, micros, tzinfo=pytz.utc),
@@ -375,10 +395,4 @@ def test_ltz_struct_connector_decode(scale: int) -> None:
     table = pa.table({"L": pa.array(values, type=pa.timestamp("us", tz="UTC"))})
     metadata = rowtype(["TIMESTAMP_LTZ"])
     metadata[0]["scale"] = scale
-    encoded = to_sf(table, metadata)
-    # the connector reads results from an Arrow C stream, which the iterator releases
-    stream = ffi.new("struct ArrowArrayStream*")
-    stream_ptr = int(ffi.cast("uintptr_t", stream))
-    pa.ipc.open_stream(to_ipc(encoded))._export_to_c(stream_ptr)  # noqa: SLF001
-    rows = list(ArrowStreamIterator(stream_ptr, ArrowConverterContext("Etc/UTC")))
-    assert rows == [(value,) for value in values]
+    assert connector_rows(to_sf(table, metadata)) == [(value,) for value in values]
