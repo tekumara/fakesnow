@@ -1177,6 +1177,22 @@ def test_write_pandas_unquoted_column_names_reserved_by_duckdb(conn: snowflake.c
         assert cur.fetchall() == [(1, 2)]
 
 
+@pytest.mark.xfail(
+    reason="fakesnow shares the rule rejecting unquoted names Snowflake reserves only from #482", strict=True
+)
+@pytest.mark.parametrize("name", ["group", "order", "qualify", "null"])
+def test_write_pandas_unquoted_column_name_reserved_by_snowflake(
+    conn: snowflake.connector.SnowflakeConnection, name: str
+):
+    with conn.cursor() as cur:
+        cur.execute(f'create table example ("{name.upper()}" int)')
+
+        df = pd.DataFrame({name: [7]})
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", quote_identifiers=False)
+        assert excinfo.value.errno == 1003
+
+
 def test_write_pandas_overwrite_quoted_table_name(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute('create table "my-table" (ID int)')
