@@ -448,9 +448,16 @@ class FakeSnowflakeCursor:
         if refused:
             raise NotImplementedError(f"reading table {refused[0]} that a CTE is named like")
 
-        if found := checks.miscased_column(
-            expression, lambda table: self._conn.catalog.column_names(table, database, schema)
-        ):
+        # a statement can name a table many times, eg: through a chain of CTEs
+        columns: dict[tuple[str, str, str], list[str] | None] = {}
+
+        def columns_of(table: exp.Table) -> list[str] | None:
+            key = (table.catalog, table.db, table.name)
+            if key not in columns:
+                columns[key] = self._conn.catalog.column_names(table, database, schema)
+            return columns[key]
+
+        if found := checks.miscased_column(expression, columns_of):
             name = found.column.sql(dialect="snowflake")
             if not found.invalid:
                 # Snowflake binds it exactly, where DuckDB matches regardless of case, so it would bind elsewhere

@@ -322,7 +322,17 @@ class ColumnCase(NamedTuple):
     invalid: bool
 
 
-ColumnsOf = Callable[[exp.Table], Sequence[str] | None]
+class ColumnsOf:
+    """A statement's tables' and CTEs' column names, each worked out once."""
+
+    def __init__(self, columns_of: Callable[[exp.Table], Sequence[str] | None]) -> None:
+        self._columns_of = columns_of
+        self.ctes: dict[int, list[str] | None] = {}
+
+    def __call__(self, table: exp.Table) -> Sequence[str] | None:
+        return self._columns_of(table)
+
+
 # a query level's sources, by name, and each one's column names, or None when they aren't known
 Sources = dict[str, list[str] | None]
 
@@ -334,16 +344,17 @@ class _Level(NamedTuple):
     aliases: set[str]
 
 
-def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | None:
+def miscased_column(expression: Expr, table_columns: Callable[[exp.Table], Sequence[str] | None]) -> ColumnCase | None:
     """The first column whose case means DuckDB won't bind it as Snowflake does.
 
-    `columns_of` gives a table's column names in order, exactly as stored, or None when they aren't
+    `table_columns` gives a table's column names in order, exactly as stored, or None when they aren't
     known. A column is judged only when every source it could come from, at each level up to where
     it binds, is known; otherwise it's left to DuckDB, except in a statement that writes, which is
     refused when some source has the column only in another case. Nothing is rewritten: a column
     DuckDB could bind differently is reported rather than steered.
     """
 
+    columns_of = ColumnsOf(table_columns)
     writes = isinstance(expression, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Copy))
     sources_by_scope: dict[int, Sources] = {}
 
@@ -386,7 +397,11 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
     for scope in traverse_scope(expression):
         # scope.columns leaves out unqualified HAVING, QUALIFY and EXCLUDE columns
         for node in scope.walk():
-            if isinstance(node, exp.Column):
+            if isinstance(node, exp.Column) and isinstance(star := node.parent, exp.Star) and node.arg_key == "except_":
+                # EXCLUDE names a column of the star's sources, never a select alias
+                if judged := _judge(node, [_Level(_star_sources(star, scope_sources(scope)), set())], writes=writes):
+                    return judged
+            elif isinstance(node, exp.Column):
                 # only a bare ORDER BY column is bound to a select alias before a table column by DuckDB
                 aliases_first = (
                     isinstance(ordered := node.parent, exp.Ordered)
@@ -394,13 +409,24 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
                     and isinstance(order := ordered.parent, exp.Order)
                     and order.parent is scope.expression
                 )
-                if judged := _judge(node, levels(node, scope), aliases_first=aliases_first, writes=writes):
+                judged = _judge(
+                    node,
+                    levels(node, scope),
+                    aliases_first=aliases_first,
+                    alias_fallback=_clause(node, scope.expression) in ("having", "qualify", "order"),
+                    writes=writes,
+                )
+                if judged:
                     return judged
             elif isinstance(node, exp.Star):
-                # SELECT * REPLACE (... AS col) names a column of the sources
+                # SELECT * REPLACE (... AS col) names a column of the star's sources
                 for alias in node.args.get("replace") or []:
                     if isinstance(alias, exp.Alias) and (
-                        judged := _judge(alias.args["alias"], [_Level(scope_sources(scope), set())], writes=writes)
+                        judged := _judge(
+                            alias.args["alias"],
+                            [_Level(_star_sources(node, scope_sources(scope)), set())],
+                            writes=writes,
+                        )
                     ):
                         return judged
         if isinstance(select := scope.expression, exp.Select) and (
@@ -436,12 +462,19 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
 
 
 def _judge(
-    column: Expr, levels: list[_Level], *, aliases_first: bool = False, writes: bool = False
+    column: Expr,
+    levels: list[_Level],
+    *,
+    aliases_first: bool = False,
+    alias_fallback: bool = False,
+    writes: bool = False,
 ) -> ColumnCase | None:
     """Compare where Snowflake, matching exactly, and DuckDB, regardless of case, bind a column.
 
     `aliases_first` is for a bare ORDER BY column, which DuckDB binds to a select alias before a table
-    column. `writes` refuses a column that an unknown source may bind when another has it in another case.
+    column. `alias_fallback` is for a column in HAVING, QUALIFY or ORDER BY, which DuckDB may bind to a
+    select alias when the table column doesn't suit. `writes` refuses a column that an unknown source may
+    bind when another has it in another case.
     """
     if isinstance(column, exp.Column) and isinstance(column.this, exp.Star):
         name, qualifier = "", column.table
@@ -474,8 +507,11 @@ def _judge(
             alias_exact = name in aliases
             alias_similar = [alias for alias in aliases if alias.upper() == name.upper()]
             if i > 0 and alias_similar:
-                # whether Snowflake lets a subquery name the query's select aliases isn't known
-                return ColumnCase(column, invalid=False)
+                # whether Snowflake lets a subquery name the query's select aliases isn't known: refuse
+                # when one is in another case, or is the only exact match, and otherwise bind the column
+                if any(alias != name for alias in alias_similar) or not exact:
+                    return ColumnCase(column, invalid=False)
+                alias_exact, alias_similar = False, []
         if duckdb_level is None and (similar or alias_similar):
             duckdb_level = i
         if exact or alias_exact:
@@ -507,9 +543,23 @@ def _judge(
             # another source, or another of this source's columns, has it in another case
             return ColumnCase(column, invalid=False)
         # DuckDB may fall back to an alias named in another case, eg: in HAVING
-        return ColumnCase(column, invalid=False) if any(a != name for a in alias_similar) else None
+        return ColumnCase(column, invalid=False) if alias_fallback and any(a != name for a in alias_similar) else None
     # bound to an alias, where DuckDB would prefer a column in another case
     return ColumnCase(column, invalid=False) if similar or len(alias_similar) > 1 else None
+
+
+def _clause(node: Expr, query: Expr) -> str | None:
+    """The clause of a query a node is in, eg: "where" or "having"."""
+    while node.parent is not None and node.parent is not query:
+        node = node.parent
+    return node.arg_key if node.parent is query else None
+
+
+def _star_sources(star: exp.Star, sources: Sources) -> Sources:
+    """The sources a star expands: all of a query's, or the one a qualified star, eg: t.*, names."""
+    if isinstance(qualified := star.parent, exp.Column) and qualified.table:
+        return {qualified.table: sources[qualified.table]} if qualified.table in sources else {}
+    return sources
 
 
 def _has_in_any_case(name: str, names: Iterable[str]) -> bool:
@@ -672,11 +722,15 @@ def _relation_columns(
         if not isinstance(node.this, exp.Identifier):
             # a table function
             return None
-        if (cte := _cte_named(node)) is not None:
+        if (cte := cte_named(node)) is not None:
             if id(cte) in visiting:
                 # a recursive CTE's reference to itself
                 return _renamed(None, cte.args.get("alias"))
-            known = _query_columns(cte.this, cte.args.get("alias"), columns_of, visiting | {id(cte)})
+            if id(cte) not in columns_of.ctes:
+                columns_of.ctes[id(cte)] = _query_columns(
+                    cte.this, cte.args.get("alias"), columns_of, visiting | {id(cte)}
+                )
+            known = columns_of.ctes[id(cte)]
         else:
             known = _list(columns_of(node))
         return _renamed(known, alias)
@@ -729,21 +783,8 @@ def _star_columns(select: exp.Select, star: Expr, columns_of: ColumnsOf, visitin
         if (columns := _relation_columns(entry, columns_of, visiting)) is None:
             return None
         names += columns
-    excluded = {column.name for column in bare.args.get("except") or [] if isinstance(column, exp.Column)}
+    excluded = {column.name for column in bare.args.get("except_") or [] if isinstance(column, exp.Column)}
     return [name for name in names if name not in excluded] if entries else None
-
-
-def _cte_named(table: exp.Table) -> exp.CTE | None:
-    """The CTE a table reference names exactly, in the innermost WITH that has one."""
-    if table.args.get("db") or table.args.get("catalog"):
-        return None
-    node: Expr | None = table
-    while node := node.parent:
-        if isinstance(with_ := node.args.get("with_"), exp.With):
-            for cte in with_.expressions:
-                if cte.alias == table.name:
-                    return cte
-    return None
 
 
 def _renamed(known: list[str] | None, alias: Expr | None) -> list[str] | None:

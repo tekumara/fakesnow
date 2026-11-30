@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime
 import re
 import tempfile
+from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import snowflake.connector.cursor
 from snowflake.connector.errors import ProgrammingError
 
 import fakesnow
+from fakesnow.catalog_store import TableMetadataStore
 from tests.utils import dindent, indent
 
 
@@ -1997,6 +1999,114 @@ def test_write_through_a_source_of_unknown_columns_is_not_supported(cur: snowfla
 
     assert "not implemented" in str(excinfo.value)
     assert cur.execute("select * from customers").fetchall() == [(10,)]
+
+
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        (
+            "select id as id, (select count(*) from orders where orders.customer_id = id) as cnt "
+            "from customers order by 1",
+            [(1, 2), (2, 0)],
+        ),
+        (
+            "select id as id from customers where exists (select 1 from orders where orders.customer_id = id) "
+            "order by 1",
+            [(1,)],
+        ),
+    ],
+)
+def test_correlated_column_beside_an_outer_alias_of_the_same_name(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2)")
+    cur.execute("create table orders (customer_id int)")
+    cur.execute("insert into orders values (1), (1)")
+
+    assert cur.execute(sql).fetchall() == rows
+
+
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        ('select id * 10 as "id" from customers where id = 2', [(20,)]),
+        ('select id * 10 as "id" from customers group by id order by 1', [(10,), (20,)]),
+    ],
+)
+def test_where_and_group_by_column_beside_an_alias_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2)")
+
+    assert cur.execute(sql).fetchall() == rows
+
+
+def test_insert_select_where_column_beside_an_alias_in_other_case(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2)")
+    cur.execute("create table totals (x int)")
+
+    cur.execute('insert into totals select id * 10 as "id" from customers where id = 2')
+
+    assert cur.execute("select * from totals").fetchall() == [(20,)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'with customers as (select id as "id" from customers) select "id" from customers order by 1',
+        'with customers("id") as (select id from customers) select "id" from customers order by 1',
+        'with a as (select id from customers), customers as (select 2 as "id") select id from a order by 1',
+    ],
+)
+def test_cte_columns_come_from_the_relation_it_can_see(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2)")
+
+    assert cur.execute(sql).fetchall() == [(1,), (2,)]
+
+
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        ('select customers.* replace (customers.a + 1 as a), orders."a" from customers, orders', [(2, 2, 9)]),
+        ('select customers.* exclude (a), orders."a" from customers, orders', [(2, 9)]),
+        ('select 10 as "a", * exclude (a) from customers', [(10, 2)]),
+    ],
+)
+def test_star_replace_and_exclude_name_the_star_columns(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute("create table customers (a int, b int)")
+    cur.execute("insert into customers values (1, 2)")
+    cur.execute('create table orders ("a" int)')
+    cur.execute("insert into orders values (9)")
+
+    assert cur.execute(sql).fetchall() == rows
+
+
+def test_cte_chain_reads_the_catalog_a_few_times(
+    cur: snowflake.connector.cursor.SnowflakeCursor, monkeypatch: pytest.MonkeyPatch
+):
+    cur.execute("create table customers (id int)")
+    ctes = ", ".join(f"c{i} as (select * from c{i - 1})" for i in range(1, 30))
+    sql = f"with c0 as (select * from customers), {ctes} select id from c29"
+    reads = 0
+    for name, method in list(vars(TableMetadataStore).items()):
+        if callable(method) and not name.startswith("_"):
+
+            def counted(*args: object, _method: Callable[..., object] = method, **kwargs: object) -> object:
+                nonlocal reads
+                reads += 1
+                return _method(*args, **kwargs)
+
+            monkeypatch.setattr(TableMetadataStore, name, counted)
+
+    cur.execute(sql)
+
+    assert reads < 20
 
 
 def test_column_names_match_their_own_case_and_aliases(cur: snowflake.connector.cursor.SnowflakeCursor):
