@@ -2063,6 +2063,68 @@ def test_having_qualify_and_order_by_column_beside_an_alias_in_other_case(
     assert cur.execute(sql).fetchall() == rows
 
 
+@pytest.mark.parametrize(
+    "order_by", ["(id)", "((id)) desc", "id collate 'en'", "collate(id, 'en')", "(id collate 'en')"]
+)
+def test_wrapped_bare_order_by_column_beside_an_alias_in_other_case_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, order_by: str
+):
+    cur.execute("create table customers (id varchar)")
+    cur.execute("insert into customers values ('a'), ('b'), ('c')")
+
+    # fakesnow-specific: Snowflake orders by the column ID, but DuckDB orders by the alias "id", which
+    # reverses the order, as it does for a bare column
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(
+            f"""select case id when 'a' then 'z' when 'b' then 'y' else 'x' end as "id" from customers
+            order by {order_by}"""
+        )
+
+    assert "not implemented" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("group_by", ["1", "(id)", "rollup(id)", "cube(id)", "grouping sets ((id), ())"])
+def test_having_column_grouped_in_other_forms_beside_an_alias_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor, group_by: str
+):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2), (3)")
+
+    cur.execute(f'select id, -id as "id" from customers group by {group_by} having id > 1 order by 1')
+    assert cur.fetchall() == [(2, -2), (3, -3)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'select id, -id as "id" from customers group by all',
+        'select id + 0, -(id + 0) as "id" from customers group by id + 0',
+    ],
+)
+def test_having_column_not_grouped_by_itself_beside_an_alias_in_other_case_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    cur.execute("create table customers (id int)")
+
+    # fakesnow-specific: DuckDB doesn't take GROUP BY ALL or an expression as grouping id, so binds the alias
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(f"{sql} having id > 1")
+
+    assert "not implemented" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "having",
+    ["percentile_cont(0.5) within group (order by id) < 10", "count(*) filter (where id > 1) = 2"],
+)
+def test_aggregate_input_beside_an_alias_in_other_case(cur: snowflake.connector.cursor.SnowflakeCursor, having: str):
+    cur.execute("create table customers (id int, val int)")
+    cur.execute("insert into customers values (1, 100), (2, 5), (3, 50)")
+
+    cur.execute(f'select sum(val) as "id" from customers having {having}')
+    assert cur.fetchall() == [(155.0,)]
+
+
 def test_correlated_column_beside_an_outer_alias_in_other_case(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table customers (id int)")
     cur.execute("insert into customers values (1), (2)")

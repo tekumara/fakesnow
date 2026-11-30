@@ -402,17 +402,10 @@ def miscased_column(expression: Expr, table_columns: Callable[[exp.Table], Seque
                 if judged := _judge(node, [_Level(_star_sources(star, scope_sources(scope)), set())], writes=writes):
                     return judged
             elif isinstance(node, exp.Column):
-                # only a bare ORDER BY column is bound to a select alias before a table column by DuckDB
-                aliases_first = (
-                    isinstance(ordered := node.parent, exp.Ordered)
-                    and node.arg_key == "this"
-                    and isinstance(order := ordered.parent, exp.Order)
-                    and order.parent is scope.expression
-                )
                 judged = _judge(
                     node,
                     levels(node, scope),
-                    aliases_first=aliases_first,
+                    aliases_first=_bare_order_column(node, scope.expression),
                     alias_fallback=_alias_fallback(node, scope.expression),
                     writes=writes,
                 )
@@ -549,21 +542,66 @@ def _judge(
     return ColumnCase(column, invalid=False) if similar or len(alias_similar) > 1 else None
 
 
+def _bare_order_column(column: exp.Column, query: Expr) -> bool:
+    """Whether a column is a bare ORDER BY item, which DuckDB binds to a select alias before a table column.
+
+    Parentheses and COLLATE leave it bare; any other expression, eg: id + 0, binds the table column.
+    """
+    item: Expr = column
+    while isinstance(item.parent, (exp.Paren, exp.Collate)) and item.arg_key == "this":
+        item = item.parent
+    return (
+        isinstance(ordered := item.parent, exp.Ordered)
+        and item.arg_key == "this"
+        and isinstance(order := ordered.parent, exp.Order)
+        and order.parent is query
+    )
+
+
 def _alias_fallback(column: exp.Column, query: Expr) -> bool:
     """Whether DuckDB may bind a column to a select alias even though a table column matches it.
 
-    It does so only in HAVING, for a column that isn't grouped by and isn't inside an aggregate: a
-    grouped column, one inside an aggregate, and columns in WHERE, GROUP BY, QUALIFY, the select list
-    and ORDER BY expressions bind to the table column (a bare ORDER BY column is handled separately).
+    It does so only in HAVING, for a column that isn't grouped by and isn't an aggregate's input
+    (its argument, WITHIN GROUP ordering or FILTER predicate): a grouped column, an aggregate input,
+    and columns in WHERE, GROUP BY, QUALIFY, the select list and ORDER BY expressions bind to the
+    table column. A bare ORDER BY column is handled separately.
     """
     clause: Expr = column
     while clause.parent is not None and clause.parent is not query:
         clause = clause.parent
-    if clause.arg_key != "having" or isinstance(column.find_ancestor(exp.AggFunc, exp.Select), exp.AggFunc):
+    aggregate = column.find_ancestor(exp.AggFunc, exp.WithinGroup, exp.Filter, exp.Select)
+    if clause.arg_key != "having" or not isinstance(aggregate, exp.Select):
         return False
+    return column.name.upper() not in _grouped_columns(query)
+
+
+def _grouped_columns(query: Expr) -> set[str]:
+    """The names, upper-cased, of the bare columns a query groups by, directly, by ordinal, or in
+    ROLLUP, CUBE or GROUPING SETS. Not GROUP BY ALL or an expression, eg: id + 0, which DuckDB doesn't
+    treat as grouping the column."""
     group = query.args.get("group")
-    grouped = group.expressions if isinstance(group, exp.Group) else []
-    return not any(isinstance(e, exp.Column) and e.name.upper() == column.name.upper() for e in grouped)
+    if not isinstance(group, exp.Group):
+        return set()
+    names: set[str] = set()
+
+    def add(item: Expr | None) -> None:
+        while isinstance(item, exp.Paren):
+            item = item.this
+        if isinstance(item, exp.Literal) and item.is_int and isinstance(query, exp.Select):
+            selected = seq_get(query.expressions, int(item.name) - 1)
+            add(selected.this if isinstance(selected, exp.Alias) else selected)
+        elif isinstance(item, exp.Column):
+            names.add(item.name.upper())
+        elif isinstance(item, (exp.Rollup, exp.Cube, exp.GroupingSets, exp.Tuple)):
+            for inner in item.expressions:
+                add(inner)
+
+    for key in ("expressions", "rollup", "cube", "grouping_sets"):
+        # eg: WITH ROLLUP is a flag rather than a list
+        if isinstance(items := group.args.get(key), list):
+            for item in items:
+                add(item)
+    return names
 
 
 def _star_sources(star: exp.Star, sources: Sources) -> Sources:
