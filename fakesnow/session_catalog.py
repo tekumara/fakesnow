@@ -122,26 +122,37 @@ class SessionCatalog:
         current_schema: str | None,
         *,
         kind: str = "Object",
+        allow_public_fallback: bool = True,
     ) -> None:
         """Refuse a table a statement reads or writes that only matches a relation under another case.
 
         Snowflake looks up an unquoted name upper-cased and a quoted one exactly, so `foo` and `"foo"` name
         different relations, where DuckDB matches a permanent relation regardless of case. A name that
-        resolves to a temporary relation, or along SEARCH_PATH to one in PUBLIC, has already matched
-        exactly. `kind` is how Snowflake names the missing relation: "Table" for an INSERT target.
+        resolves to a temporary relation has already matched exactly. `kind` is how Snowflake names the
+        missing relation, eg: "Table" for an INSERT target. A statement's target, and a name in a view's
+        definition, is looked up in the current schema only, without SEARCH_PATH's fallback to PUBLIC,
+        see https://docs.snowflake.com/en/sql-reference/name-resolution
         """
         live = self._store.live_temp_tables()
-        resolved = self._resolve_table(table, current_database, current_schema, live)
-        if not isinstance(resolved, PermanentTable) or resolved.from_public_fallback:
+        resolved = self._resolve_table(
+            table, current_database, current_schema, live, allow_public_fallback=allow_public_fallback
+        )
+        if not isinstance(resolved, PermanentTable):
             return
         database, schema, name = resolved.logical_name
         if schema.upper() == "_FS_INFORMATION_SCHEMA":
             # fakesnow's own views, named in lower case, stand in for Snowflake's upper case ones
             return
 
-        folded = (database.upper(), schema.upper(), name.upper())
-        found = [logical for logical in live if tuple(part.upper() for part in logical) == folded]
-        found += self._store.permanent_relations_ignoring_case(database, schema, name)
+        # where the name was looked up: an unqualified one along SEARCH_PATH, falling back to PUBLIC
+        locations = [(database, schema)]
+        if allow_public_fallback and not (table.args.get("catalog") or table.args.get("db")) and schema != "PUBLIC":
+            locations.append((database, "PUBLIC"))
+        found: list[LogicalName] = []
+        for location in locations:
+            folded = (location[0].upper(), location[1].upper(), name.upper())
+            found += [logical for logical in live if tuple(part.upper() for part in logical) == folded]
+            found += self._store.permanent_relations_ignoring_case(*location, name)
         if not found or resolved.logical_name in found:
             return
 

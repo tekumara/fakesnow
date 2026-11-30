@@ -245,6 +245,8 @@ class FakeSnowflakeCursor:
 
             expression = parse_one(command)
             self.check_db_and_schema(expression)
+            # checked whole, before a statement split into several runs any of its parts
+            expression = self._resolve_identifiers(expression, params)
 
             for statement in self._transform_explode(expression):
                 transformed = self._transform(statement, params)
@@ -380,19 +382,22 @@ class FakeSnowflakeCursor:
                 )
             return
 
-        insert_target = expression.this if isinstance(expression, exp.Insert) else None
-        if isinstance(insert_target, exp.Schema):
-            insert_target = insert_target.this
+        target = checks.statement_target(expression)
+        # SEARCH_PATH isn't used inside a view, see https://docs.snowflake.com/en/sql-reference/name-resolution
+        in_view = isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "VIEW"
 
         for table in checks.referenced_tables(expression):
             self._conn.catalog.check_reference_case(
                 table,
                 self._conn.database,
                 self._conn._schema,
-                kind="Table" if table is insert_target else "Object",
+                kind="Table"
+                if table is target and isinstance(expression, (exp.Insert, exp.Copy, exp.TruncateTable))
+                else "Object",
+                allow_public_fallback=not (table is target or in_view),
             )
 
-    def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
+    def _resolve_identifiers(self, expression: Expr, params: MutableParams | None) -> Expr:
         expression = expression.transform(lambda e: transforms.identifier(e, params), copy=False).transform(
             transforms.upper_case_unquoted_identifiers, copy=False
         )
@@ -403,6 +408,9 @@ class FakeSnowflakeCursor:
             # An aborted transaction rejects the catalog reads, see #499. Outside autocommit, DDL ends the
             # transaction before it runs, so _execute checks it then. Anything else fails as it would here.
             self._unchecked_case = expression.copy()
+        return expression
+
+    def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
         return (
             expression.transform(transforms.alter_session, copy=False)
             .transform(transforms.update_variables, variables=self._conn.variables, copy=False)

@@ -263,7 +263,7 @@ class TableMetadataStore:
         rows = self._duck_conn.execute(
             """
             SELECT oid FROM duckdb_schemas()
-            WHERE upper(database_name) = upper(?) AND upper(schema_name) = upper(?)
+            WHERE database_name = ? AND schema_name = ?
             LIMIT 1
             """,
             [database, schema],
@@ -275,14 +275,14 @@ class TableMetadataStore:
             """
             SELECT 1 FROM duckdb_tables()
             WHERE NOT temporary
-              AND upper(database_name) = upper(?)
-              AND upper(schema_name) = upper(?)
+              AND database_name = ?
+              AND schema_name = ?
               AND table_name = ?
             UNION ALL
             SELECT 1 FROM duckdb_views()
             WHERE NOT temporary
-              AND upper(database_name) = upper(?)
-              AND upper(schema_name) = upper(?)
+              AND database_name = ?
+              AND schema_name = ?
               AND view_name = ?
             LIMIT 1
             """,

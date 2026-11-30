@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sqlglot import Expr, exp
+from sqlglot.helper import seq_get
 from sqlglot.optimizer.scope import traverse_scope
 
 
@@ -126,12 +127,27 @@ def _missing_qualifiers(node: exp.Table) -> tuple[bool, bool]:
     return no_database, no_schema
 
 
+def statement_target(expression: Expr) -> exp.Table | None:
+    """The table an INSERT, UPDATE, DELETE, MERGE, COPY INTO or TRUNCATE writes."""
+
+    if isinstance(expression, exp.TruncateTable):
+        # TRUNCATE IF EXISTS isn't supported, so its target isn't checked either
+        this = None if expression.args.get("exists") else seq_get(expression.expressions, 0)
+    elif isinstance(expression, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Copy)):
+        this = expression.args.get("this")
+    else:
+        return None
+    if isinstance(this, exp.Schema):
+        this = this.this
+    return this if isinstance(this, exp.Table) else None
+
+
 def referenced_tables(expression: Expr) -> list[exp.Table]:
     """Tables a statement reads or writes, which must already exist under the name given.
 
-    Query sources (including joins and CTE bodies) and the target of INSERT, UPDATE, DELETE and
-    MERGE. Not the object a CREATE, DROP, ALTER or SHOW names, nor table functions, stages, CTE
-    names or INFORMATION_SCHEMA.
+    Query sources (including joins and CTE bodies) and the target of INSERT, UPDATE, DELETE, MERGE,
+    COPY INTO and TRUNCATE. Not the object a CREATE, DROP, ALTER or SHOW names, nor a CREATE's LIKE
+    or CLONE source, table functions, stages, CTE names or INFORMATION_SCHEMA.
     """
 
     tables = [
@@ -141,16 +157,13 @@ def referenced_tables(expression: Expr) -> list[exp.Table]:
         if isinstance(source, exp.Table)
     ]
 
-    if isinstance(expression, (exp.Insert, exp.Update, exp.Delete, exp.Merge)):
-        this = expression.args.get("this")
-        if isinstance(this, exp.Schema):
-            this = this.this
-        if isinstance(this, exp.Table):
-            tables.append(this)
-        if isinstance(using := expression.args.get("using"), exp.Table) and using.name.upper() not in _cte_names(
-            expression
-        ):
-            tables.append(using)
+    if target := statement_target(expression):
+        tables.append(target)
+    if isinstance(expression, (exp.Delete, exp.Merge)) and (
+        isinstance(using := expression.args.get("using"), exp.Table)
+        and using.name.upper() not in _cte_names(expression)
+    ):
+        tables.append(using)
 
     return [
         t

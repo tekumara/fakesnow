@@ -7,8 +7,8 @@ import datetime
 import re
 import tempfile
 from decimal import Decimal
+from pathlib import Path
 
-import duckdb
 import pytest
 import pytz
 import snowflake.connector
@@ -691,17 +691,35 @@ def test_ddl_after_a_runtime_error_runs(
     assert cur.execute("select * from copied").fetchall() == [(7,)]
 
 
-def test_query_after_a_runtime_error_still_fails(
+# DuckDB has no savepoints, so a statement that fails at runtime aborts its whole transaction, see #499
+_QUERY_FAILS_AFTER_ABORT = pytest.mark.xfail(
+    reason="DuckDB aborts the transaction, so the query fails with DuckDB's TransactionException", strict=True
+)
+
+
+@_QUERY_FAILS_AFTER_ABORT
+def test_query_after_a_runtime_error_runs(
     conn: snowflake.connector.SnowflakeConnection, cur: snowflake.connector.cursor.SnowflakeCursor
 ):
     cur.execute('create table "customers" (id int)')
     _abort_transaction(conn, cur)
 
-    # only DDL ends the aborted transaction
-    with pytest.raises(duckdb.TransactionException, match="aborted"):
-        cur.execute('select * from "customers"')
-    with pytest.raises(duckdb.TransactionException, match="aborted"):
+    assert cur.execute('select * from "customers"').fetchall() == []
+
+
+@_QUERY_FAILS_AFTER_ABORT
+def test_query_after_a_runtime_error_checks_table_case(
+    conn: snowflake.connector.SnowflakeConnection, cur: snowflake.connector.cursor.SnowflakeCursor
+):
+    cur.execute('create table "customers" (id int)')
+    _abort_transaction(conn, cur)
+
+    with pytest.raises(ProgrammingError) as excinfo:
         cur.execute("select * from customers")
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
 
 
 def test_quoted_lower_case_name_does_not_match_unquoted_table(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -795,6 +813,107 @@ def test_insert_target_name_is_case_sensitive(cur: snowflake.connector.cursor.Sn
     assert "002003 (42S02): SQL compilation error:\nTable 'CUSTOMERS' does not exist or not authorized." in str(
         excinfo.value
     )
+
+
+def test_insert_target_does_not_fall_back_to_public(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create schema db1.public")
+    cur.execute("create table db1.public.customers (id int)")
+    cur.execute('create table db1.schema1."customers" (id int)')
+    cur.execute("use schema db1.schema1")
+
+    # a DML target is qualified with the current schema, it isn't looked up along SEARCH_PATH
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("insert into customers values (42)")
+
+    assert "002003 (42S02): SQL compilation error:\nTable 'CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
+    assert cur.execute("select * from db1.public.customers").fetchall() == []
+
+
+def test_view_definition_does_not_fall_back_to_public(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create schema db1.public")
+    cur.execute("create table db1.public.customers (id int)")
+    cur.execute('create table db1.schema1."customers" (id int)')
+    cur.execute("use schema db1.schema1")
+
+    # SEARCH_PATH isn't used inside a view
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("create view customer_view as select * from customers")
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
+
+
+def test_search_path_public_is_not_quoted_lower_case_public(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create schema db1."public"')
+    cur.execute('create table db1."public".customers (id int)')
+    cur.execute("use schema db1.schema1")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("select * from customers")
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
+
+
+def test_insert_overwrite_from_a_miscased_table_leaves_its_target(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1)")
+    cur.execute('create table "staged" (id int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("insert overwrite into customers select id from staged")
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'STAGED' does not exist or not authorized." in str(
+        excinfo.value
+    )
+    assert cur.execute("select * from customers").fetchall() == [(1,)]
+
+
+def test_merge_is_unaffected_by_a_table_named_merge_candidates(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "merge_candidates" (x int)')
+    cur.execute("create table customers (id int, name varchar)")
+    cur.execute("insert into customers values (1, 'old')")
+    cur.execute("create table updates (id int, name varchar)")
+    cur.execute("insert into updates values (1, 'new')")
+
+    cur.execute(
+        "merge into customers using updates on customers.id = updates.id when matched then update set name = updates.name"
+    )
+
+    assert cur.execute("select * from customers").fetchall() == [(1, "new")]
+
+
+def test_truncate_target_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "customers" (id int)')
+    cur.execute('insert into "customers" values (1)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("truncate table customers")
+
+    assert "002003 (42S02): SQL compilation error:\nTable 'CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
+    assert cur.execute('select * from "customers"').fetchall() == [(1,)]
+
+
+def test_copy_into_target_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path):
+    source = tmp_path / "customers.csv"
+    source.write_text("1\n")
+    cur.execute('create table "customers" (id int)')
+    cur.execute("create stage customer_stage")
+    cur.execute(f"put 'file://{source}' @customer_stage")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("copy into customers from @customer_stage")
+
+    assert "002003 (42S02): SQL compilation error:\nTable 'CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
+    assert cur.execute('select * from "customers"').fetchall() == []
 
 
 def test_use_schema_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):

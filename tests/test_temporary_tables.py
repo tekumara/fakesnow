@@ -590,7 +590,7 @@ def test_temporary_view_isolated_between_sessions(_fakesnow: None) -> None:
         assert cur2.fetchall() == [(2,)]
 
 
-def test_temporary_table_shadows_permanent_table_named_in_other_case(
+def test_unquoted_name_reads_temporary_table_not_quoted_lower_case_permanent_table(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:
     cur.execute('CREATE TABLE "case_shadow_t" (src VARCHAR)')
@@ -679,3 +679,14 @@ def test_unquoted_name_does_not_match_quoted_lower_case_temporary_view(
     assert "002003 (42S02): SQL compilation error:\nObject 'TMP_VIEW' does not exist or not authorized." in str(
         excinfo.value
     )
+
+
+def test_temporary_table_is_not_created_in_schema_named_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE SCHEMA db1."tmp_schema"')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("CREATE TEMP TABLE db1.tmp_schema.t1 (id INT)")
+
+    assert "Schema 'DB1.TMP_SCHEMA' does not exist or not authorized." in str(excinfo.value)
