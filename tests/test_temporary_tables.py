@@ -725,3 +725,28 @@ def test_column_case_follows_temporary_table_that_shadows_permanent_table(
 
     cur.execute('SELECT "src" FROM case_shadow_t')
     assert cur.fetchall() == [("temp",)]
+
+
+def test_column_case_does_not_follow_permanent_table_shadowed_by_temporary_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TABLE case_shadow_t (src VARCHAR)")
+    cur.execute('CREATE TEMP TABLE case_shadow_t ("src" VARCHAR)')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("SELECT src FROM case_shadow_t")
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert "invalid identifier 'SRC'" in str(excinfo.value)
+
+
+def test_correlated_column_binds_to_outer_temporary_table_when_subquery_has_it_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TEMP TABLE tmp_customers (id INT)")
+    cur.execute("INSERT INTO tmp_customers VALUES (1)")
+    cur.execute('CREATE TEMP TABLE tmp_orders ("id" INT)')
+    cur.execute("INSERT INTO tmp_orders VALUES (2)")
+
+    cur.execute("SELECT tmp_customers.id FROM tmp_customers WHERE EXISTS (SELECT 1 FROM tmp_orders WHERE id = 1)")
+    assert cur.fetchall() == [(1,)]
