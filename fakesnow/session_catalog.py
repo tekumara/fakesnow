@@ -238,7 +238,10 @@ class SessionCatalog:
                 effects,
                 skip_ids,
             )
-        elif isinstance(expression, exp.Alter) and str(expression.args.get("kind") or "").upper() == "TABLE":
+        elif isinstance(expression, exp.Alter) and (
+            (alter_kind := str(expression.args.get("kind") or "").upper()) == "TABLE"
+            or (alter_kind == "VIEW" and _is_rename(expression))
+        ):
             replaced_expr, resolved_target = self._prepare_alter(
                 expression, current_database, current_schema, live, effects, skip_ids
             )
@@ -560,6 +563,10 @@ class SessionCatalog:
             self._prepare_alter_columns(expression, resolved, effects)
             return None, resolved
 
+        if str(expression.args.get("kind") or "").upper() == "VIEW" and resolved.kind != "VIEW":
+            # ALTER VIEW doesn't rename a temporary table
+            return None, None
+
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
             new_tbl = actions[0].this
             new_name = _ident_name(new_tbl.this)
@@ -849,6 +856,11 @@ class SessionCatalog:
 
         if self._store.initialized and not in_transaction:
             self._store.prune_orphaned_temps()
+
+
+def _is_rename(expression: exp.Alter) -> bool:
+    actions = expression.args.get("actions") or []
+    return len(actions) == 1 and isinstance(actions[0], exp.AlterRename)
 
 
 def _ident_name(identifier: Expr | None) -> str | None:

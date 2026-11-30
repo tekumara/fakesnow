@@ -444,6 +444,25 @@ def test_info_schema_columns_semi_structured_view(
     assert cur.fetchall() == [(data_type,)]
 
 
+def test_info_schema_columns_renamed_view(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create view example as select parse_json('[]')::array x, 'a'::varchar(5) s")
+    cur.execute("alter view example rename to renamed")
+    cur.execute(
+        "select column_name, data_type, character_maximum_length from information_schema.columns "
+        "where table_name = 'RENAMED' order by ordinal_position"
+    )
+    assert cur.fetchall() == [("X", "ARRAY", None), ("S", "TEXT", 5)]
+
+
+def test_info_schema_columns_failed_view_rename(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create view example as select parse_json('[]')::array x")
+    cur.execute("create table taken (x int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cur.execute("alter view example rename to taken")
+    cur.execute("select data_type from information_schema.columns where table_name = 'EXAMPLE'")
+    assert cur.fetchall() == [("ARRAY",)]
+
+
 def test_info_schema_columns_text(cur: snowflake.connector.cursor.SnowflakeCursor):
     # see https://docs.snowflake.com/en/sql-reference/data-types-text
     cur.execute(

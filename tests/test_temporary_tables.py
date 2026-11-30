@@ -651,6 +651,19 @@ def test_drop_schema_prunes_orphaned_temporary_view(cur: snowflake.connector.cur
     assert excinfo.value.errno == 2003
 
 
+def test_alter_temporary_view_rename_keeps_column_metadata(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TEMPORARY VIEW before_v AS SELECT PARSE_JSON('[]')::ARRAY x, 'a'::VARCHAR(5) s")
+    cur.execute("ALTER VIEW before_v RENAME TO after_v")
+
+    cur.execute("SELECT x, s FROM after_v")
+    assert cur.fetchall() == [("[]", "a")]
+    cur.execute(
+        "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns "
+        "WHERE table_name = 'AFTER_V' ORDER BY ordinal_position"
+    )
+    assert cur.fetchall() == [("X", "ARRAY", None), ("S", "TEXT", 5)]
+
+
 @pytest.mark.parametrize(
     ("setup_stmt", "target_stmt", "expected_errno"),
     [
