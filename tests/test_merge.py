@@ -605,6 +605,23 @@ def test_merge_matched_only_with_aliased_source(
     assert cur.fetchall() == [(1, "updated"), (2, "unchanged")]
 
 
+def test_merge_insert_values_bare_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    # dbt generates the bare form, eg: INSERT ("ID", "VALUE") VALUES ("ID", "VALUE")
+    cur.execute("CREATE OR REPLACE TABLE merge_target (id INT, value VARCHAR)")
+    cur.execute("CREATE OR REPLACE TABLE merge_source (id INT, value VARCHAR)")
+    cur.execute("INSERT INTO merge_target VALUES (1, 'old'), (2, 'unchanged')")
+    cur.execute("INSERT INTO merge_source VALUES (1, 'updated'), (3, 'new')")
+
+    cur.execute("""
+        MERGE INTO merge_target AS dest USING merge_source AS src ON src.id = dest.id
+        WHEN NOT MATCHED THEN INSERT ("ID", "VALUE") VALUES ("ID", "VALUE")
+    """)
+    assert cur.fetchall() == [(1,)]
+
+    cur.execute("SELECT id, value FROM merge_target ORDER BY id")
+    assert cur.fetchall() == [(1, "old"), (2, "unchanged"), (3, "new")]
+
+
 def test_merge_with_bind_params(_fakesnow: None) -> None:
     # a MERGE is split into several statements, and only the one reading the source rows keeps
     # the placeholders. binding the params to all of them fails with a count mismatch.
