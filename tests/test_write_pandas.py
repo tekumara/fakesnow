@@ -533,6 +533,23 @@ def test_write_pandas_unquoted_table_name_reserved_by_snowflake(conn: snowflake.
         assert excinfo.value.errno == 1003
 
 
+@pytest.mark.parametrize(
+    "name", ["table(1)", "db1.schema1.example.x", "example at(offset => -60)", "identifier('example')"]
+)
+def test_write_pandas_table_name_must_be_a_name(conn: snowflake.connector.SnowflakeConnection, name: str):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        # the connector binds the name to IDENTIFIER(?), so it can't be a table expression
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, name, quote_identifiers=False)
+        assert excinfo.value.errno == 1003
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == []
+
+
 def test_write_pandas_temporary_table(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute("create temporary table example (ID int)")

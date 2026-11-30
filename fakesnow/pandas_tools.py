@@ -143,12 +143,17 @@ def write_pandas(
 def _parse_table(name: str) -> exp.Table:
     """Parse a qualified name as Snowflake would, so a name that isn't valid unquoted, such as my-table, fails."""
     try:
-        return sqlglot.parse_one(name, read="snowflake", into=exp.Table)
+        table = sqlglot.parse_one(name, read="snowflake", into=exp.Table)
     except ParseError as error:
         raise syntax_error(error) from None
     except TokenError as error:
         # an unbalanced quote, such as connector 4 leaves in a"b
         raise ProgrammingError(msg=str(error), errno=1003, sqlstate="42000") from None
+    # the connector binds the name to IDENTIFIER(?), so only a plain (database.)(schema.)table name resolves
+    parts = {key: value for key, value in table.args.items() if value}
+    if parts.keys() - {"this", "db", "catalog"} or not all(isinstance(part, exp.Identifier) for part in parts.values()):
+        raise ProgrammingError(msg=f"SQL compilation error:\ninvalid table name {name}", errno=1003, sqlstate="42000")
+    return table
 
 
 def _duckdb_target(conn: FakeSnowflakeConnection, table: exp.Table) -> str:
