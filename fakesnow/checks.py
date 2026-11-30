@@ -413,7 +413,7 @@ def miscased_column(expression: Expr, table_columns: Callable[[exp.Table], Seque
                     node,
                     levels(node, scope),
                     aliases_first=aliases_first,
-                    alias_fallback=_clause(node, scope.expression) in ("having", "qualify", "order"),
+                    alias_fallback=_alias_fallback(node, scope.expression),
                     writes=writes,
                 )
                 if judged:
@@ -472,8 +472,8 @@ def _judge(
     """Compare where Snowflake, matching exactly, and DuckDB, regardless of case, bind a column.
 
     `aliases_first` is for a bare ORDER BY column, which DuckDB binds to a select alias before a table
-    column. `alias_fallback` is for a column in HAVING, QUALIFY or ORDER BY, which DuckDB may bind to a
-    select alias when the table column doesn't suit. `writes` refuses a column that an unknown source may
+    column. `alias_fallback` is for a column DuckDB may bind to a select alias though a table column
+    matches, see _alias_fallback. `writes` refuses a column that an unknown source may
     bind when another has it in another case.
     """
     if isinstance(column, exp.Column) and isinstance(column.this, exp.Star):
@@ -507,9 +507,10 @@ def _judge(
             alias_exact = name in aliases
             alias_similar = [alias for alias in aliases if alias.upper() == name.upper()]
             if i > 0 and alias_similar:
-                # whether Snowflake lets a subquery name the query's select aliases isn't known: refuse
-                # when one is in another case, or is the only exact match, and otherwise bind the column
-                if any(alias != name for alias in alias_similar) or not exact:
+                # DuckDB binds a subquery's column to the query's column of that name, in any case, before
+                # its select alias. Whether Snowflake binds the alias isn't known, so refuse where it could
+                # matter: an alias matching exactly beside a column in another case, or with no column
+                if (alias_exact and not exact) or not similar:
                     return ColumnCase(column, invalid=False)
                 alias_exact, alias_similar = False, []
         if duckdb_level is None and (similar or alias_similar):
@@ -548,11 +549,21 @@ def _judge(
     return ColumnCase(column, invalid=False) if similar or len(alias_similar) > 1 else None
 
 
-def _clause(node: Expr, query: Expr) -> str | None:
-    """The clause of a query a node is in, eg: "where" or "having"."""
-    while node.parent is not None and node.parent is not query:
-        node = node.parent
-    return node.arg_key if node.parent is query else None
+def _alias_fallback(column: exp.Column, query: Expr) -> bool:
+    """Whether DuckDB may bind a column to a select alias even though a table column matches it.
+
+    It does so only in HAVING, for a column that isn't grouped by and isn't inside an aggregate: a
+    grouped column, one inside an aggregate, and columns in WHERE, GROUP BY, QUALIFY, the select list
+    and ORDER BY expressions bind to the table column (a bare ORDER BY column is handled separately).
+    """
+    clause: Expr = column
+    while clause.parent is not None and clause.parent is not query:
+        clause = clause.parent
+    if clause.arg_key != "having" or isinstance(column.find_ancestor(exp.AggFunc, exp.Select), exp.AggFunc):
+        return False
+    group = query.args.get("group")
+    grouped = group.expressions if isinstance(group, exp.Group) else []
+    return not any(isinstance(e, exp.Column) and e.name.upper() == column.name.upper() for e in grouped)
 
 
 def _star_sources(star: exp.Star, sources: Sources) -> Sources:

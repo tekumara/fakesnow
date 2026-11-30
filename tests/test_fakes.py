@@ -2043,6 +2043,39 @@ def test_where_and_group_by_column_beside_an_alias_in_other_case(
     assert cur.execute(sql).fetchall() == rows
 
 
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        # DuckDB binds the table column, as Snowflake does, for a grouped HAVING column, one inside an
+        # aggregate, a QUALIFY column and an ORDER BY expression
+        ('select id * 10 as "id" from customers group by id having id > 1 order by 1', [(20,)]),
+        ('select id * 10 as "id" from customers group by id having max(id) > 1 order by 1', [(20,)]),
+        ('select id * 10 as "id" from customers qualify row_number() over (order by id) > 0 and id > 1', [(20,)]),
+        ('select id * 10 as "id" from customers order by id + 0', [(10,), (20,)]),
+    ],
+)
+def test_having_qualify_and_order_by_column_beside_an_alias_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2)")
+
+    assert cur.execute(sql).fetchall() == rows
+
+
+def test_correlated_column_beside_an_outer_alias_in_other_case(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2)")
+    cur.execute("create table orders (customer_id int)")
+    cur.execute("insert into orders values (1), (1)")
+
+    # id is the customers' ID, not the alias "id"
+    cur.execute(
+        'select -id as "id", (select count(*) from orders where customer_id = id) as cnt from customers order by 1'
+    )
+    assert cur.fetchall() == [(-2, 0), (-1, 2)]
+
+
 def test_insert_select_where_column_beside_an_alias_in_other_case(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table customers (id int)")
     cur.execute("insert into customers values (1), (2)")
