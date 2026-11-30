@@ -448,11 +448,17 @@ class FakeSnowflakeCursor:
         if refused:
             raise NotImplementedError(f"reading table {refused[0]} that a CTE is named like")
 
-        if column := checks.miscased_column(
+        if found := checks.miscased_column(
             expression, lambda table: self._conn.catalog.column_names(table, database, schema)
         ):
+            name = found.column.sql(dialect="snowflake")
+            if not found.invalid:
+                # Snowflake binds it exactly, where DuckDB matches regardless of case, so it would bind elsewhere
+                raise NotImplementedError(
+                    f"binding column {name} as Snowflake does where a column or alias differs from it only in case"
+                )
             raise snowflake.connector.errors.ProgrammingError(
-                msg=f"SQL compilation error:\ninvalid identifier '{column.sql(dialect='snowflake')}'",
+                msg=f"SQL compilation error:\ninvalid identifier '{name}'",
                 errno=904,
                 sqlstate="42000",
             )

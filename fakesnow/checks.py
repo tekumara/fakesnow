@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Iterable, Sequence
+from typing import NamedTuple
 
 from sqlglot import Expr, exp
+from sqlglot.errors import OptimizeError
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.scope import Scope, ScopeType, traverse_scope
 
@@ -310,107 +312,158 @@ def cte_named(table: exp.Table, *, duckdb: bool = False) -> exp.CTE | None:
     return None
 
 
-def miscased_column(expression: Expr, columns_of: Callable[[exp.Table], Collection[str] | None]) -> exp.Expr | None:
-    """The first column a statement names in a case that matches none of its sources' columns.
+class ColumnCase(NamedTuple):
+    """A column whose case keeps fakesnow from binding it as Snowflake does."""
 
-    `columns_of` gives a table's column names, exactly as stored, or None when they aren't known.
-    A column is only judged when every source it could come from is known: the tables, CTEs,
-    subqueries and laterals in its scope and, for a subquery, in each query it's nested in, and the
-    aliases its select may name. So a name is refused only when it can't be anything but a column in
-    the wrong case.
+    column: exp.Column | exp.Identifier
+    # True when Snowflake can't bind it: it only matches a column in another case. False when Snowflake
+    # binds it to a column or alias that matches exactly, but DuckDB, which matches regardless of case,
+    # could bind it to a different one.
+    invalid: bool
 
-    Like Snowflake, a subquery's column that none of its own sources has under its exact name binds
-    to the query it's nested in. DuckDB would bind it to an inner source that has it under another
-    case, so such a column is qualified with the outer source it binds to.
+
+# a query level's sources, by name, and each one's column names, or None when they aren't known
+Sources = dict[str, list[str] | None]
+# the sources and select aliases a column can name, its own query first, then each it's nested in
+Levels = list[tuple[Sources, set[str]]]
+
+
+def miscased_column(expression: Expr, columns_of: Callable[[exp.Table], Sequence[str] | None]) -> ColumnCase | None:
+    """The first column whose case means DuckDB won't bind it as Snowflake does.
+
+    `columns_of` gives a table's column names in order, exactly as stored, or None when they aren't
+    known. A column is judged only when every source it could come from, at each level up to where
+    it binds, is known; otherwise it's left to DuckDB. Nothing is rewritten: a column DuckDB could
+    bind differently is reported rather than steered.
     """
 
-    sources_by_scope: dict[int, dict[str, set[str] | None]] = {}
+    sources_by_scope: dict[int, Sources] = {}
 
-    def scope_sources(scope: Scope) -> dict[str, set[str] | None]:
+    def scope_sources(scope: Scope) -> Sources:
         if id(scope) not in sources_by_scope:
-            sources_by_scope[id(scope)] = (
-                _dml_sources(expression, columns_of)
-                if scope.expression is expression and isinstance(expression, (exp.Update, exp.Delete, exp.Merge))
-                else {name: _source_columns(source, columns_of) for name, source in scope.sources.items()}
-            )
+            if scope.expression is expression and isinstance(expression, (exp.Update, exp.Delete, exp.Merge)):
+                sources_by_scope[id(scope)] = _dml_sources(expression, columns_of)
+            else:
+                # a lateral's sources are those of the select it's in; otherwise only what's selected from,
+                # not CTEs the query doesn't use
+                try:
+                    named = scope.sources if scope.scope_type == ScopeType.UDTF else scope.selected_sources
+                except OptimizeError:
+                    # eg: a duplicate alias, which fails later as it would in Snowflake
+                    named = {"": None}
+                sources_by_scope[id(scope)] = {
+                    name: _source_columns(source[1] if isinstance(source, tuple) else source, columns_of)
+                    for name, source in named.items()
+                }
         return sources_by_scope[id(scope)]
 
-    checked: set[int] = set()
-    # inner scopes come first, and a correlated column is also listed by the scopes it's nested in
+    def levels(column: exp.Column, scope: Scope) -> Levels:
+        result: Levels = []
+        level: Scope | None = scope
+        while level is not None:
+            sources = dict(scope_sources(level))
+            aliases: set[str] = set()
+            if level is scope and isinstance(scope.expression, exp.Select):
+                aliases = _select_aliases(column, scope.expression)
+            elif level is scope and isinstance(scope.expression, exp.SetOperation):
+                # a set operation's ORDER BY names its output columns
+                sources[""] = _query_columns(scope.expression, None)
+            result.append((sources, aliases))
+            # only a subquery, a lateral, or a branch of a set operation sees the query it's in
+            if level.scope_type not in (ScopeType.SUBQUERY, ScopeType.SET_OPERATION, ScopeType.UDTF):
+                break
+            level = level.parent
+        return result
+
     for scope in traverse_scope(expression):
-        for column in scope.columns:
-            if id(column) in checked:
+        # scope.columns leaves out unqualified HAVING, QUALIFY and EXCLUDE columns
+        for column in scope.walk():
+            if not isinstance(column, exp.Column):
                 continue
-            checked.add(id(column))
-            if _miscased_in_scope(column, scope, scope_sources):
-                return column
+            order = column.find_ancestor(exp.Order)
+            aliases_first = order is not None and order.parent is scope.expression
+            if judged := _judge(column, levels(column, scope), aliases_first=aliases_first):
+                return judged
         if isinstance(scope.expression, exp.Select) and (
-            found := _miscased_join_using(scope.expression, scope_sources(scope))
+            found := _miscased_join_using(
+                scope.expression.args.get("from_"), scope.expression.args.get("joins"), scope_sources(scope)
+            )
         ):
             return found
 
-    if isinstance(expression, (exp.Update, exp.Delete, exp.Merge)):
-        # their SET, WHERE and ON clauses aren't part of any scope
-        sources = _dml_sources(expression, columns_of)
-        assigned = _assigned_columns(expression)
-        target = expression.this.alias_or_name if isinstance(expression.this, exp.Table) else None
-        for column in expression.find_all(exp.Column):
-            if column.find_ancestor(exp.Select) or id(column) in checked:
-                continue
-            if id(column) in assigned:
-                # SET and INSERT name the target's columns, whatever the other sources have
-                found = _miscased([column], {target: sources.get(target)} if target else {})
-            else:
-                found = _miscased([column], sources)
-            if found:
-                return found
+    if isinstance(expression, (exp.Update, exp.Delete, exp.Merge)) and (found := _miscased_dml(expression, columns_of)):
+        return found
 
     if (
         isinstance(expression, exp.Insert)
         and isinstance(target := expression.this, exp.Schema)
         and isinstance(target.this, exp.Table)
     ):
-        identifiers = [i for i in target.expressions if isinstance(i, exp.Identifier)]
-        if found := _miscased(identifiers, {"": columns_of(target.this)}):
-            return found
+        levels_ = [({"": _list(columns_of(target.this))}, set[str]())]
+        for identifier in target.expressions:
+            if isinstance(identifier, exp.Identifier) and (judged := _judge(identifier, levels_)):
+                return judged
 
     return None
 
 
-def _miscased_in_scope(
-    column: exp.Column, scope: Scope, scope_sources: Callable[[Scope], dict[str, set[str] | None]]
-) -> bool:
-    """Whether a column, resolved outward from its scope as Snowflake binds it, only matches in another case."""
-    if not isinstance(column.this, exp.Identifier):
-        return False
-    level: Scope | None = scope
-    near_miss = False
-    while level is not None:
-        sources = dict(scope_sources(level))
-        if level is scope and isinstance(scope.expression, exp.Select):
-            sources[""] = _select_aliases(column, scope.expression)
-        if column.table:
-            if column.table in sources:
-                return (names := sources[column.table]) is not None and _only_other_case(column.name, names)
-            # a qualifier names a source, or an alias of one, in the same case
-            near_miss = near_miss or _only_other_case(column.table, [name for name in sources if name])
-        elif any(names is None for names in sources.values()):
-            return False
-        elif binds := [name for name, names in sources.items() if names is not None and column.name in names]:
-            if near_miss and len(binds) == 1 and binds[0]:
-                column.set("table", exp.Identifier(this=binds[0], quoted=True))
-            return False
+def _judge(column: exp.Column | exp.Identifier, levels: Levels, *, aliases_first: bool = False) -> ColumnCase | None:
+    """Compare where Snowflake, matching exactly, and DuckDB, regardless of case, bind a column.
+
+    `aliases_first` is for an ORDER BY column, which DuckDB binds to a select alias before a table column.
+    """
+    name = column.name
+    qualifier = column.table if isinstance(column, exp.Column) else ""
+    if isinstance(column, exp.Column) and not isinstance(column.this, exp.Identifier):
+        return None
+
+    duckdb_level = None
+    for i, (sources, aliases) in enumerate(levels):
+        if qualifier:
+            exact = [qualifier] if qualifier in sources else []
+            similar = [key for key in sources if key.upper() == qualifier.upper()]
+            alias_exact, alias_similar = False, []
         else:
-            near_miss = near_miss or any(_only_other_case(column.name, names or ()) for names in sources.values())
-        # only a subquery, or a branch of a set operation, sees the sources of the query it's in
-        if level.scope_type not in (ScopeType.SUBQUERY, ScopeType.SET_OPERATION):
+            if any(names is None for names in sources.values()):
+                # a source with unknown columns may bind it: leave it to DuckDB, unless DuckDB has already
+                # bound it, in another case, in an inner query
+                return None if duckdb_level is None else ColumnCase(column, invalid=False)
+            exact = [key for key, names in sources.items() if name in (names or ())]
+            similar = [key for key, names in sources.items() if _has_in_any_case(name, names or ())]
+            alias_exact = name in aliases
+            alias_similar = [alias for alias in aliases if alias.upper() == name.upper()]
+        if duckdb_level is None and (similar or alias_similar):
+            duckdb_level = i
+        if exact or alias_exact:
             break
-        level = level.parent
-    return near_miss
+    else:
+        return ColumnCase(column, invalid=True) if duckdb_level is not None else None
+
+    if duckdb_level is not None and duckdb_level < i:
+        # DuckDB binds it in an inner query, to a column named in another case
+        return ColumnCase(column, invalid=False)
+    if aliases_first and alias_similar and i == 0:
+        # DuckDB binds the alias, as Snowflake does only when it matches exactly
+        return None if alias_exact and len(alias_similar) == 1 else ColumnCase(column, invalid=False)
+    if qualifier:
+        if len(similar) > 1:
+            return ColumnCase(column, invalid=False)
+        names = sources[qualifier]
+        if names is None or name in names:
+            return None
+        return ColumnCase(column, invalid=True) if _has_in_any_case(name, names) else None
+    if len(exact) > 1:
+        # ambiguous in Snowflake too
+        return None
+    if exact:
+        # DuckDB prefers a column to an alias, as Snowflake does, but finds any column in another case
+        return None if similar == exact else ColumnCase(column, invalid=False)
+    # bound to an alias, where DuckDB would prefer a column in another case
+    return ColumnCase(column, invalid=False) if similar or len(alias_similar) > 1 else None
 
 
-def _only_other_case(name: str, names: Collection[str]) -> bool:
-    return name not in names and name.upper() in {n.upper() for n in names}
+def _has_in_any_case(name: str, names: Iterable[str]) -> bool:
+    return name.upper() in {n.upper() for n in names}
 
 
 def _select_aliases(column: exp.Column, select: exp.Select) -> set[str]:
@@ -422,40 +475,69 @@ def _select_aliases(column: exp.Column, select: exp.Select) -> set[str]:
     return {e.alias for e in (select.expressions if items is None else items) if isinstance(e, exp.Alias)}
 
 
-def _miscased_join_using(select: exp.Select, sources: Mapping[str, set[str] | None]) -> exp.Identifier | None:
+def _miscased_join_using(from_: Expr | None, joins: list[exp.Join] | None, sources: Sources) -> ColumnCase | None:
     """A JOIN ... USING column that either side has only under another case."""
-    left = [from_.this.alias_or_name] if isinstance(from_ := select.args.get("from_"), exp.From) else []
-    for join in select.args.get("joins") or []:
+    left = [from_.this.alias_or_name] if isinstance(from_, exp.From) else []
+    for join in joins or []:
         right = join.this.alias_or_name
         for identifier in join.args.get("using") or []:
             if not isinstance(identifier, exp.Identifier):
                 continue
             for side in (left, [right]):
-                columns = [sources.get(name) for name in side]
-                if not side or any(c is None for c in columns):
-                    continue
-                if _only_other_case(identifier.name, {name for c in columns for name in c or ()}):
-                    return identifier
+                if side and (judged := _judge(identifier, [({key: sources.get(key) for key in side}, set())])):
+                    return judged
         left.append(right)
     return None
 
 
-def _dml_sources(
-    expression: exp.Update | exp.Delete | exp.Merge, columns_of: Callable[[exp.Table], Collection[str] | None]
-) -> dict[str, set[str] | None]:
-    """The tables an UPDATE, DELETE or MERGE names columns of: its target, and its FROM or USING sources."""
+def _miscased_dml(
+    expression: exp.Update | exp.Delete | exp.Merge, columns_of: Callable[[exp.Table], Sequence[str] | None]
+) -> ColumnCase | None:
+    """A column in an UPDATE's, DELETE's or MERGE's own clauses, which aren't part of any scope."""
+    sources = _dml_sources(expression, columns_of)
+    target = expression.this.alias_or_name if isinstance(expression.this, exp.Table) else None
+    source = expression.args["using"].alias_or_name if isinstance(expression, exp.Merge) else None
+    assigned, inserted = _assigned_columns(expression)
+    for column in expression.find_all(exp.Column):
+        if column.find_ancestor(exp.Select):
+            continue
+        if id(column) in assigned:
+            # SET and INSERT name the target's columns, whatever the other sources have
+            scope: Sources = {target: sources.get(target)} if target else {}
+        elif id(column) in inserted:
+            # a MERGE's INSERT VALUES only sees the source, there being no target row
+            scope = {source: sources.get(source)} if source else {}
+        else:
+            scope = sources
+        if judged := _judge(column, [(scope, set())]):
+            return judged
+
+    for table in _dml_tables(expression):
+        if judged := _miscased_join_using(exp.From(this=table), table.args.get("joins"), sources):
+            return judged
+    return None
+
+
+def _dml_tables(expression: exp.Update | exp.Delete | exp.Merge) -> list[Expr]:
+    """An UPDATE's, DELETE's or MERGE's target, then its FROM or USING sources."""
     tables: list[Expr] = [expression.this]
     if isinstance(from_ := expression.args.get("from_"), exp.From):
         tables.append(from_.this)
-    if isinstance(using := expression.args.get("using"), Expr):
-        tables.append(using)
+    using = expression.args.get("using")
+    tables += using if isinstance(using, list) else [using] if isinstance(using, Expr) else []
+    return tables
+
+
+def _dml_sources(
+    expression: exp.Update | exp.Delete | exp.Merge, columns_of: Callable[[exp.Table], Sequence[str] | None]
+) -> Sources:
+    tables = _dml_tables(expression)
     # a comma separated list of sources is parsed as joins
     tables += [join.this for table in list(tables) for join in table.args.get("joins") or []]
-    sources: dict[str, set[str] | None] = {}
+    sources: Sources = {}
     for table in tables:
         if isinstance(table, exp.Table):
-            known = columns_of(table) if isinstance(table.this, exp.Identifier) else None
-            sources[table.alias_or_name] = set(known) if known is not None else None
+            sources[table.alias_or_name] = _source_columns(table, columns_of)
         elif isinstance(table, exp.Subquery) and isinstance(table.this, exp.Query):
             sources[table.alias_or_name] = _query_columns(table.this, table.args.get("alias"))
         else:
@@ -463,8 +545,8 @@ def _dml_sources(
     return sources
 
 
-def _assigned_columns(expression: exp.Update | exp.Delete | exp.Merge) -> set[int]:
-    """The columns an UPDATE's or MERGE's SET, or a MERGE's INSERT column list, assigns."""
+def _assigned_columns(expression: exp.Update | exp.Delete | exp.Merge) -> tuple[set[int], set[int]]:
+    """The columns a SET or a MERGE's INSERT column list assigns, and those its INSERT VALUES names."""
     updates = [expression] if isinstance(expression, exp.Update) else []
     inserts: list[exp.Insert] = []
     if isinstance(expression, exp.Merge) and isinstance(whens := expression.args.get("whens"), exp.Whens):
@@ -476,22 +558,27 @@ def _assigned_columns(expression: exp.Update | exp.Delete | exp.Merge) -> set[in
                 inserts.append(then)
     assigned = {id(eq.this) for update in updates for eq in update.expressions if isinstance(eq, exp.EQ)}
     assigned |= {
+        id(column) for insert in inserts if isinstance(insert.this, Expr) for column in insert.this.find_all(exp.Column)
+    }
+    inserted = {
         id(column)
         for insert in inserts
-        if isinstance(insert.this, exp.Tuple)
-        for column in insert.this.expressions
-        if isinstance(column, exp.Column)
+        if isinstance(insert.expression, Expr)
+        for column in insert.expression.find_all(exp.Column)
     }
-    return assigned
+    return assigned, inserted
 
 
 def _source_columns(
-    source: exp.Table | Scope, columns_of: Callable[[exp.Table], Collection[str] | None]
-) -> set[str] | None:
+    source: exp.Table | Scope | Expr | None, columns_of: Callable[[exp.Table], Sequence[str] | None]
+) -> list[str] | None:
     if isinstance(source, exp.Table):
-        known = columns_of(source)
-        return set(known) if known is not None else None
-    if not isinstance(source.expression, exp.Query):
+        known = columns_of(source) if isinstance(source.this, exp.Identifier) else None
+        alias = source.args.get("alias")
+        # a column list, eg: FROM t AS x(id), renames the table's leading columns
+        listed = [column.name for column in alias.columns] if isinstance(alias, exp.TableAlias) else []
+        return None if known is None else listed + list(known[len(listed) :])
+    if not isinstance(source, Scope) or not isinstance(source.expression, exp.Query):
         return None
     parent = source.expression.parent
     return _query_columns(
@@ -499,32 +586,18 @@ def _source_columns(
     )
 
 
-def _query_columns(query: exp.Query, alias: Expr | None) -> set[str] | None:
+def _query_columns(query: exp.Query, alias: Expr | None) -> list[str] | None:
     selects = list(query.named_selects)
     # a star, or a source sqlglot can't name the columns of (eg: TABLE(FLATTEN(...)))
     if not selects or "*" in selects:
         return None
     # a column list, eg: WITH c(id) AS (...), renames the source's leading columns
     listed = [column.name for column in alias.columns] if isinstance(alias, exp.TableAlias) else []
-    return set(listed + selects[len(listed) :])
+    return listed + selects[len(listed) :]
 
 
-def _miscased(
-    columns: Collection[exp.Column | exp.Identifier], sources: Mapping[str, Collection[str] | None]
-) -> exp.Column | exp.Identifier | None:
-    for column in columns:
-        if isinstance(column, exp.Column):
-            if not isinstance(column.this, exp.Identifier):
-                continue
-            candidates = [sources.get(column.table)] if column.table else list(sources.values())
-        else:
-            candidates = list(sources.values())
-        if not candidates or any(c is None for c in candidates):
-            continue
-        names = {name for c in candidates for name in c or ()}
-        if _only_other_case(column.name, names):
-            return column
-    return None
+def _list(names: Sequence[str] | None) -> list[str] | None:
+    return None if names is None else list(names)
 
 
 def equal(left: exp.Identifier, right: exp.Identifier) -> bool:

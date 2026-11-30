@@ -322,15 +322,15 @@ class TableMetadataStore:
         return [(row[0], row[1], row[2]) for row in rows]
 
     def column_names(self, table: ResolvedTable) -> list[str]:
-        """A table or view's column names exactly as stored."""
-        location = (
-            [TEMP_CATALOG, TEMP_SCHEMA, table.physical_name]
-            if isinstance(table, TempTable)
-            else list(table.logical_name)
-        )
+        """A table or view's column names in order, exactly as stored."""
+        if isinstance(table, TempTable):
+            where = "database_name = ? AND schema_name = ? AND table_name = ?"
+            params = [TEMP_CATALOG, TEMP_SCHEMA, table.physical_name]
+        else:
+            where = f"database_name = ? AND {SCHEMA_NAME} = ? AND table_name = ?"
+            params = list(table.logical_name)
         rows = self._duck_conn.execute(
-            "SELECT column_name FROM duckdb_columns() WHERE database_name = ? AND schema_name = ? AND table_name = ?",
-            location,
+            f"SELECT column_name FROM duckdb_columns() WHERE {where} ORDER BY column_index", params
         ).fetchall()
         return [row[0] for row in rows]
 
