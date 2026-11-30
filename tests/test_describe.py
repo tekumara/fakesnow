@@ -459,3 +459,27 @@ def test_describe_timestamp_ltz_created_as_cast(cur: snowflake.connector.cursor.
     cur.execute(f"create {kind} example as select '2026-10-26'::timestamp_ltz as l")
     cur.execute("select l from example")
     assert [d.type_code for d in (cur.description or ())] == [6]
+
+
+def test_describe_timestamp_ltz_renamed_view(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create view example as select '2026-10-26'::timestamp_ltz as l")
+    cur.execute("alter view example rename to renamed")
+    cur.execute("select l from renamed")
+    assert [d.type_code for d in (cur.description or ())] == [6]
+
+
+def test_describe_timestamp_ltz_temporary_table_added_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create temporary table example (id int)")
+    cur.execute("alter table example add column l1 timestamp_ltz, l2 timestamp_ltz")
+    cur.execute("select l1, l2 from example")
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("L1", 6), ("L2", 6)]
+
+
+def test_describe_timestamp_ltz_set_data_type(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # local-only: Snowflake rejects changing TIMESTAMP_LTZ to TIMESTAMP_NTZ, see
+    # https://docs.snowflake.com/en/sql-reference/sql/alter-table-column, but where fakesnow allows it
+    # the column mustn't keep describing as LTZ.
+    cur.execute("create table example (l timestamp_ltz)")
+    cur.execute("alter table example alter column l set data type timestamp_ntz")
+    cur.execute("select coalesce(l, '2026-10-26'::timestamp_tz) c from example")
+    assert [d.type_code for d in (cur.description or ())] == [7]
