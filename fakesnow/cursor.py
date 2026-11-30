@@ -27,6 +27,7 @@ import fakesnow.info_schema as info_schema
 import fakesnow.macros as macros
 import fakesnow.transforms as transforms
 from fakesnow import logger
+from fakesnow.catalog_store import SCHEMA_NAME
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, syntax_error
 from fakesnow.params import MutableParams
@@ -369,7 +370,7 @@ class FakeSnowflakeCursor:
             else:
                 database = target.catalog or target.db or self._conn.database
                 found = self._duck_conn.execute(
-                    """select database_name, schema_name from duckdb_schemas()
+                    f"""select database_name, {SCHEMA_NAME} from duckdb_schemas()
                     where lower(database_name) = lower(?) and lower(schema_name) = lower(?)""",
                     [database, target.name],
                 ).fetchall()
@@ -383,18 +384,33 @@ class FakeSnowflakeCursor:
             return
 
         target = checks.statement_target(expression)
-        # SEARCH_PATH isn't used inside a view, see https://docs.snowflake.com/en/sql-reference/name-resolution
+        database, schema = self._conn.database, self._conn._schema
+        # A view's definition is resolved in the view's own schema, without SEARCH_PATH, as DuckDB does too,
+        # see https://docs.snowflake.com/en/sql-reference/name-resolution
         in_view = isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "VIEW"
+        if in_view and isinstance(view := expression.this, exp.Table):
+            database, schema = view.catalog or database, view.db or schema
 
         for table in checks.referenced_tables(expression):
             self._conn.catalog.check_reference_case(
                 table,
-                self._conn.database,
-                self._conn._schema,
+                database,
+                schema,
                 kind="Table"
                 if table is target and isinstance(expression, (exp.Insert, exp.Copy, exp.TruncateTable))
                 else "Object",
                 allow_public_fallback=not (table is target or in_view),
+            )
+
+        if table := checks.miscased_cte_reference(expression):
+            # Snowflake reads a table named like a CTE only in another case, where DuckDB reads the CTE
+            name = table.sql(dialect="snowflake")
+            if self._conn.catalog.relation_exists(table, database, schema):
+                raise NotImplementedError(f"reading table {name} that a CTE is named like")
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nObject '{name}' does not exist or not authorized.",
+                errno=2003,
+                sqlstate="42S02",
             )
 
     def _resolve_identifiers(self, expression: Expr, params: MutableParams | None) -> Expr:
@@ -412,7 +428,9 @@ class FakeSnowflakeCursor:
 
     def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
         return (
-            expression.transform(transforms.alter_session, copy=False)
+            # again, for the names a statement split into several adds, eg: autoincrement's sequence
+            expression.transform(transforms.upper_case_unquoted_identifiers, copy=False)
+            .transform(transforms.alter_session, copy=False)
             .transform(transforms.update_variables, variables=self._conn.variables, copy=False)
             .transform(transforms.current_version, copy=False)
             .transform(transforms.set_schema, current_database=self._conn.database, copy=False)

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
+import duckdb
 import snowflake.connector
 from duckdb import DuckDBPyConnection
 from snowflake.connector.cursor import DictCursor, SnowflakeCursor
@@ -13,6 +14,7 @@ from sqlglot import exp
 
 import fakesnow.info_schema as info_schema
 import fakesnow.macros as macros
+from fakesnow.catalog_store import SCHEMA_NAME
 from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor
 from fakesnow.dialect import parse
 from fakesnow.expr import normalise_ident
@@ -41,7 +43,7 @@ class FakeSnowflakeConnection:
         # they appear as upper-cased in information_schema, and a quoted name keeps its case.
         self.database = database and normalise_ident(database)
         self._schema = schema and normalise_ident(schema)
-        if self._schema and self._schema.upper() == "INFORMATION_SCHEMA":
+        if self._schema == "INFORMATION_SCHEMA":
             self._schema = "_FS_INFORMATION_SCHEMA"
 
         self.database_set = False
@@ -84,8 +86,13 @@ class FakeSnowflakeConnection:
             and self._schema
             and not self._catalog_has(self.database, self._schema, ignore_case=True)
         ):
-            duck_conn.execute(f"CREATE SCHEMA {_quote_ident(self.database)}.{_quote_ident(self._schema)}")
-            schema_exists = True
+            try:
+                duck_conn.execute(f"CREATE SCHEMA {_quote_ident(self.database)}.{_quote_ident(self._schema)}")
+                schema_exists = True
+            except duckdb.CatalogException as e:
+                # eg: "information_schema", which DuckDB resolves to its own
+                if "already exists" not in str(e):
+                    raise
 
         # set database and schema if both exist
         if schema_exists and self.database and self._schema:
@@ -103,9 +110,9 @@ class FakeSnowflakeConnection:
         # fakesnow's information schema is stored in lower case, and stands in for Snowflake's upper case one
         ignore_case = ignore_case or schema == "_FS_INFORMATION_SCHEMA"
         compare = "upper({}) = upper(?)" if ignore_case else "{} = ?"
-        sql = f"select 1 from information_schema.schemata where {compare.format('catalog_name')}"
+        sql = f"select 1 from duckdb_schemas() where {compare.format('database_name')}"
         if schema is not None:
-            sql += f" and {compare.format('schema_name')}"
+            sql += f" and {compare.format(SCHEMA_NAME)}"
         return bool(self._duck_conn.execute(sql, [database] if schema is None else [database, schema]).fetchall())
 
     def __enter__(self) -> Self:

@@ -173,6 +173,21 @@ def referenced_tables(expression: Expr) -> list[exp.Table]:
     ]
 
 
+def miscased_cte_reference(expression: Expr) -> exp.Table | None:
+    """A table reference named like a CTE in scope only in another case, which isn't a reference to the CTE."""
+    for table in expression.find_all(exp.Table):
+        if not isinstance(table.this, exp.Identifier) or table.args.get("db") or table.args.get("catalog"):
+            continue
+        ctes: set[str] = set()
+        node: Expr | None = table
+        while node := node.parent:
+            if isinstance(with_ := node.args.get("with_"), exp.With):
+                ctes |= {cte.alias for cte in with_.expressions}
+        if table.name not in ctes and table.name.upper() in {cte.upper() for cte in ctes}:
+            return table
+    return None
+
+
 def equal(left: exp.Identifier, right: exp.Identifier) -> bool:
     # as per https://docs.snowflake.com/en/sql-reference/identifiers-syntax#label-identifier-casing
     lid = left.this if left.quoted else left.this.upper()

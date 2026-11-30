@@ -173,6 +173,26 @@ def test_connect_with_quoted_schema_does_not_use_schema_named_in_other_case(_fak
     )
 
 
+def test_connect_with_main_schema(_fakesnow: None):
+    with snowflake.connector.connect(database="db1", schema="main") as conn, conn.cursor() as cur:
+        assert cur.execute("select current_schema()").fetchall() == [("MAIN",)]
+        cur.execute("create table customers (id int)")
+        assert cur.execute("select * from db1.main.customers").fetchall() == []
+
+
+def test_connect_with_quoted_lower_case_information_schema_has_no_current_schema(_fakesnow: None):
+    with (
+        snowflake.connector.connect(database="db1", schema='"information_schema"') as conn,
+        conn.cursor() as cur,
+        pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo,
+    ):
+        cur.execute("create table customers (id int)")
+
+    assert "090106 (22000): Cannot perform CREATE TABLE. This session does not have a current schema." in str(
+        excinfo.value
+    )
+
+
 def test_connect_current_version(cur: snowflake.connector.cursor.SnowflakeCursor):
     version = cur.execute("SELECT CURRENT_VERSION()").fetchone()
 

@@ -916,6 +916,58 @@ def test_copy_into_target_name_is_case_sensitive(cur: snowflake.connector.cursor
     assert cur.execute('select * from "customers"').fetchall() == []
 
 
+def test_use_schema_main(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("use schema main")
+
+    assert cur.execute("select current_schema()").fetchall() == [("MAIN",)]
+
+
+def test_view_definition_resolves_in_the_view_schema(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create schema db1.other")
+    cur.execute("create table db1.other.customers (id int)")
+    cur.execute("insert into db1.other.customers values (2)")
+    cur.execute('create table db1.schema1."customers" (id int)')
+    cur.execute("use schema db1.schema1")
+
+    cur.execute("create view other.customer_view as select * from customers")
+
+    assert cur.execute("select * from other.customer_view").fetchall() == [(2,)]
+
+
+def test_view_definition_checks_case_in_the_view_schema(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create schema db1.other")
+    cur.execute('create table db1.other."customers" (id int)')
+    cur.execute("create table db1.schema1.customers (id int)")
+    cur.execute("use schema db1.schema1")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("create view other.customer_view as select * from customers")
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
+
+
+def test_quoted_cte_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int)")
+
+    # C isn't the CTE "c", so it names a table
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('with "c" as (select id from customers) select id from c')
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'C' does not exist or not authorized." in str(excinfo.value)
+
+
+def test_table_named_like_a_quoted_cte_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table c (id int)")
+
+    # fakesnow-specific: Snowflake reads the table C, but DuckDB would read the CTE "c", so fakesnow refuses
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('with "c" as (select 1 as id) select id from c')
+
+    assert "not implemented" in str(excinfo.value)
+
+
 def test_use_schema_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create schema db1."jaffles"')
 

@@ -179,6 +179,13 @@ class SessionCatalog:
             sqlstate=sqlstate,
         )
 
+    def relation_exists(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> bool:
+        """Whether a query reading `table` finds a relation under its exact name."""
+        resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())
+        if isinstance(resolved, PermanentTable):
+            return self._store.permanent_relation_exists(*resolved.logical_name)
+        return resolved is not None
+
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         """Return whether file_name was previously loaded into this table instance."""
         return self._store.has_loaded_file(target, file_name)
