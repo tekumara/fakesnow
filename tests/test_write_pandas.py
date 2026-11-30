@@ -545,6 +545,38 @@ def test_write_pandas_temporary_table_shadows_permanent(conn: snowflake.connecto
         assert cur.fetchall() == []
 
 
+def test_write_pandas_overwrite_auto_create_temporary_table(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create temporary table example (ID int, AGE int)")
+        cur.execute("insert into example values (1, 20)")
+
+        df = pd.DataFrame({"ID": [7]})
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", auto_create_table=True, overwrite=True)
+
+        # the temporary table is dropped and replaced with a table of the dataframe's columns
+        cur.execute("select * from example")
+        assert cur.fetchall() == [(7,)]
+
+
+def test_write_pandas_overwrite_auto_create_temporary_table_shadowing_permanent(
+    conn: snowflake.connector.SnowflakeConnection,
+):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+        cur.execute("insert into example values (99)")
+        cur.execute("create temporary table example (ID int)")
+
+        df = pd.DataFrame({"ID": [7]})
+        # the connector drops the temporary table, then can't rename its new table over the permanent one
+        with pytest.raises(snowflake.connector.errors.ProgrammingError):
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", auto_create_table=True, overwrite=True)
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == [(99,)]
+        cur.execute("select table_name from information_schema.tables where table_schema = 'SCHEMA1'")
+        assert cur.fetchall() == [("EXAMPLE",)]
+
+
 def test_write_pandas_overwrite_quoted_table_name(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute('create table "my-table" (ID int)')

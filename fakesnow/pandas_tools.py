@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import struct
+import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -99,8 +100,10 @@ def write_pandas(
     # qualify the name as the installed connector does: connector 5 quotes each part, doubling any embedded quotes,
     # while connector 4 adds quotes to a part only where it doesn't already start or end with one
     name = build_location_helper(database, schema, table_name, quote_identifiers)
-    table = _parse_table(name)
+    # fail on a name Snowflake can't parse before changing anything
+    _parse_table(name)
 
+    target = name
     if auto_create_table:
         cols = [
             f"{_quote(c) if quote_identifiers else c} {sql_type(t, use_logical_type=bool(use_logical_type))}"
@@ -108,15 +111,25 @@ def write_pandas(
         ]
 
         if overwrite:
-            # overwrite drops and recreates the table, so its schema matches the dataframe
-            conn.cursor().execute(f"DROP TABLE IF EXISTS {name}")
+            # like the connector, load a new table and then swap it in for the one it replaces, so its schema
+            # matches the dataframe
+            staging = f"__WRITE_PANDAS_TABLE_{uuid.uuid4().hex[:16].upper()}"
+            target = build_location_helper(database, schema, staging, quote_identifiers)
 
-        conn.cursor().execute(f"CREATE TABLE IF NOT EXISTS {name} ({','.join(cols)})")
+        conn.cursor().execute(f"CREATE TABLE IF NOT EXISTS {target} ({','.join(cols)})")
     elif overwrite:
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    count = _insert_df(conn._duck_conn, df, _duckdb_target(conn, table))  # noqa: SLF001
+    try:
+        count = _insert_df(conn._duck_conn, df, _duckdb_target(conn, _parse_table(target)))  # noqa: SLF001
+        if target != name:
+            conn.cursor().execute(f"DROP TABLE IF EXISTS {name}")
+            conn.cursor().execute(f"ALTER TABLE {target} RENAME TO {name}")
+    except Exception:
+        if target != name:
+            conn.cursor().execute(f"DROP TABLE IF EXISTS {target}")
+        raise
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
