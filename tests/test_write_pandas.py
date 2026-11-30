@@ -18,6 +18,7 @@ import fakesnow.pandas_tools
 from tests.utils import indent
 
 CONNECTOR_4 = Version(snowflake.connector.__version__).major < 5
+CONNECTOR_CHECKS_UNQUOTED_COLUMNS = Version(snowflake.connector.__version__) >= Version("4.8.1")
 
 
 def test_write_pandas_auto_create(conn: snowflake.connector.SnowflakeConnection):
@@ -1138,7 +1139,7 @@ def test_write_pandas_column_case_mismatch(
         assert f"invalid identifier '{identifier}'" in str(excinfo.value)
 
 
-@pytest.mark.skipif(CONNECTOR_4, reason="connector 4 words this check differently, and has it only from 4.8.1")
+@pytest.mark.skipif(not CONNECTOR_CHECKS_UNQUOTED_COLUMNS, reason="connector 4 checks this from 4.8.1")
 def test_write_pandas_unquoted_column_requires_valid_identifier(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute('create table example ("my col" int)')
@@ -1149,10 +1150,20 @@ def test_write_pandas_unquoted_column_requires_valid_identifier(conn: snowflake.
 
         # raised by the connector itself before any SQL is sent
         assert excinfo.value.errno == -1
-        assert str(excinfo.value) == (
-            "------: Column name 'my col' is not a valid unquoted identifier. "
-            "Use quote_identifiers=True to allow other names."
-        )
+        assert "'my col'" in str(excinfo.value)
+
+
+@pytest.mark.skipif(CONNECTOR_4, reason="connector 4 words this check differently")
+def test_write_pandas_unquoted_column_requires_valid_identifier_message(conn: snowflake.connector.SnowflakeConnection):
+    df = pd.DataFrame({"my col": [1]})
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", quote_identifiers=False)
+
+    assert str(excinfo.value) == (
+        "------: Column name 'my col' is not a valid unquoted identifier. "
+        "Use quote_identifiers=True to allow other names."
+    )
 
 
 def test_write_pandas_unquoted_column_names_reserved_by_duckdb(conn: snowflake.connector.SnowflakeConnection):

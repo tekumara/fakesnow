@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import re
 import struct
@@ -9,6 +10,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import duckdb
+import snowflake.connector.pandas_tools
 from duckdb import DuckDBPyConnection
 from snowflake.connector.errors import ProgrammingError
 from snowflake.connector.pandas_tools import build_location_helper
@@ -20,6 +22,17 @@ if TYPE_CHECKING:
     # don't require pandas or numpy at import time
     import numpy as np
     import pandas as pd
+
+
+# The connector's check of a column name used with quote_identifiers=False, which both connectors keep private.
+try:  # Connector 5.x
+    _column_identifier = importlib.import_module(
+        "snowflake.connector._internal.write_pandas_operation"
+    ).sql_column_identifier
+except ModuleNotFoundError as e:  # Connector 4.x, which checks from 4.8.1
+    if e.name not in {"snowflake.connector._internal", "snowflake.connector._internal.write_pandas_operation"}:
+        raise
+    _column_identifier = getattr(snowflake.connector.pandas_tools, "_sql_column_identifier", None)
 
 
 CopyResult = tuple[
@@ -96,15 +109,10 @@ def write_pandas(
     use_logical_type: bool | None = None,
     **kwargs: Any,
 ) -> WritePandasResult:
-    if not quote_identifiers:
-        # Follow connector 5's check, raised before any SQL is sent. Its
-        # sql_column_identifier helper is private, in snowflake.connector._internal.
+    if not quote_identifiers and _column_identifier:
+        # the installed connector's check, raised before any SQL is sent
         for col in df.columns:
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", str(col)):
-                raise ProgrammingError(
-                    f"Column name {str(col)!r} is not a valid unquoted identifier. "
-                    "Use quote_identifiers=True to allow other names."
-                )
+            _column_identifier(str(col), False)
 
     # qualify the name as the installed connector does: connector 5 quotes each part, doubling any embedded quotes,
     # while connector 4 adds quotes to a part only where it doesn't already start or end with one
