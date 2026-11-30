@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import json
+from typing import Any
 
 import pandas as pd
 import pyarrow as pa
@@ -589,6 +590,52 @@ def test_write_pandas_overwrite_auto_create_temporary_table_shadowing_permanent(
         assert cur.fetchall() == [(99,)]
         cur.execute("select table_name from information_schema.tables where table_schema = 'SCHEMA1'")
         assert cur.fetchall() == [("EXAMPLE",)]
+
+
+@pytest.mark.parametrize("current_schema_has_table", [True, False])
+@pytest.mark.parametrize(
+    ("database", "table_name", "kwargs"),
+    [
+        ("DB1", "s2.t1", {"quote_identifiers": False}),
+        ("DB1", '"S2"."T1"', {"quote_identifiers": False}),
+        ("DB1", "T1", {"schema": "S2"}),
+        ("DB2", "db2.s2.t1", {"quote_identifiers": False}),
+        ("DB2", "T1", {"database": "DB2", "schema": "S2"}),
+    ],
+)
+def test_write_pandas_overwrite_auto_create_in_another_schema(
+    conn: snowflake.connector.SnowflakeConnection,
+    database: str,
+    table_name: str,
+    kwargs: dict[str, Any],
+    current_schema_has_table: bool,
+):
+    with conn.cursor() as cur:
+        if current_schema_has_table:
+            cur.execute("create table schema1.t1 (ID int)")
+            cur.execute("insert into schema1.t1 values (1)")
+        if database != "DB1":
+            cur.execute(f"create database {database}")
+        cur.execute(f"create schema {database}.s2")
+        cur.execute(f"create table {database}.s2.t1 (ID int)")
+        cur.execute(f"insert into {database}.s2.t1 values (99)")
+        cur.execute("use schema db1.schema1")
+
+        df = pd.DataFrame({"ID": [42]})
+        snowflake.connector.pandas_tools.write_pandas(
+            conn, df, table_name, auto_create_table=True, overwrite=True, **kwargs
+        )
+
+        cur.execute(f"select * from {database}.s2.t1")
+        assert cur.fetchall() == [(42,)]
+        # no staging table is left behind
+        cur.execute(f"select table_name from {database}.information_schema.tables where table_schema = 'S2'")
+        assert cur.fetchall() == [("T1",)]
+        cur.execute("select table_name from db1.information_schema.tables where table_schema = 'SCHEMA1'")
+        assert cur.fetchall() == ([("T1",)] if current_schema_has_table else [])
+        if current_schema_has_table:
+            cur.execute("select * from schema1.t1")
+            assert cur.fetchall() == [(1,)]
 
 
 def test_write_pandas_overwrite_quoted_table_name(conn: snowflake.connector.SnowflakeConnection):

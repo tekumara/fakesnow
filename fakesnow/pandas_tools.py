@@ -101,7 +101,7 @@ def write_pandas(
     # while connector 4 adds quotes to a part only where it doesn't already start or end with one
     name = build_location_helper(database, schema, table_name, quote_identifiers)
     # fail on a name Snowflake can't parse before changing anything
-    _parse_table(name)
+    table = _parse_table(name)
 
     target = name
     if auto_create_table:
@@ -112,9 +112,11 @@ def write_pandas(
 
         if overwrite:
             # like the connector, load a new table and then swap it in for the one it replaces, so its schema
-            # matches the dataframe
-            staging = f"__WRITE_PANDAS_TABLE_{uuid.uuid4().hex[:16].upper()}"
-            target = build_location_helper(database, schema, staging, quote_identifiers)
+            # matches the dataframe. Create it beside that table: on Snowflake the connector's rename can move a
+            # table into another schema, but DuckDB's rename can't.
+            staging = table.copy()
+            staging.set("this", exp.to_identifier(f"__WRITE_PANDAS_TABLE_{uuid.uuid4().hex[:16].upper()}", quoted=True))
+            target = staging.sql(dialect="snowflake")
 
         conn.cursor().execute(f"CREATE TABLE IF NOT EXISTS {target} ({','.join(cols)})")
     elif overwrite:
