@@ -28,7 +28,7 @@ import fakesnow.macros as macros
 import fakesnow.transforms as transforms
 from fakesnow import logger
 from fakesnow.copy_into import copy_into
-from fakesnow.dialect import parse_one, syntax_error
+from fakesnow.dialect import FakesnowDuckDB, check_table_names, parse_one, syntax_error
 from fakesnow.params import MutableParams
 from fakesnow.rowtype import ColumnInfo, columns_as_rowtype, describe_as_result_metadata, rowtype_as_result_metadata
 from fakesnow.transforms import stage
@@ -487,6 +487,9 @@ class FakeSnowflakeCursor:
             self._store_result(CachedQueryResult(source.table, source.table.num_rows, source.columns, transformed))
             return
 
+        # The session catalog renames temporary tables, so DuckDB never sees a name like GROUP to reject it.
+        check_table_names(transformed)
+
         # Snowflake implicitly commits any active transaction before executing DDL statements,
         # whether the transaction started implicitly (autocommit=False) or via explicit BEGIN.
         # Commit before temporary-table preparation so catalog lookups do not run inside an
@@ -509,7 +512,7 @@ class FakeSnowflakeCursor:
         transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
         cmd = expr.key_command(transformed)
 
-        sql = transformed.sql(dialect="duckdb")
+        sql = transformed.sql(dialect=FakesnowDuckDB)
 
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))

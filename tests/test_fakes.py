@@ -630,6 +630,95 @@ def test_unquoted_identifiers_are_upper_cased(dcur: snowflake.connector.cursor.S
     ]
 
 
+# DuckDB and Snowflake both reserve these words
+SNOWFLAKE_RESERVED_NAMES = [
+    "by",
+    "check",
+    "create",
+    "group",
+    "ilike",
+    "in",
+    "is",
+    "like",
+    "null",
+    "qualify",
+    "tablesample",
+    "all",
+    "any",
+    "column",
+    "order",
+    "some",
+    "table",
+    "to",
+    "unique",
+]
+
+
+@pytest.mark.parametrize("name", SNOWFLAKE_RESERVED_NAMES)
+def test_unquoted_table_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create table {name} (x int)")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("name", SNOWFLAKE_RESERVED_NAMES)
+def test_unquoted_column_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create table example ({name} int)")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("name", ["order", "table"])
+def test_unquoted_table_alias_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    cur.execute("create table example (x int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"select {name}.x from example as {name}")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("name", ["order", "table"])
+def test_unquoted_cte_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"with {name} as (select 1 as x) select x from {name}")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+def test_unquoted_table_name_window(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # Snowflake's documentation lists WINDOW as reserved, but Snowflake accepts it as a name
+    cur.execute("create table window (x int)")
+    cur.execute("insert into window values (1)")
+    cur.execute("select x from window")
+    assert cur.fetchall() == [(1,)]
+
+
+def test_unquoted_column_name_window(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (window int)")
+    cur.execute("insert into example (window) values (1)")
+    cur.execute("select window from example")
+    assert cur.fetchall() == [(1,)]
+
+
+def test_json_path_key_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("""select parse_json('{"order": 1}'):order""")
+    assert cur.fetchall() == [("1",)]
+
+
+@pytest.mark.parametrize("name", ["group", "order"])
+def test_unquoted_temporary_table_name_reserved_by_snowflake(
+    cur: snowflake.connector.cursor.SnowflakeCursor, name: str
+):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create temporary table {name} (x int)")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("name", ["group", "order"])
+def test_unquoted_temporary_view_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create temporary view {name} as select 1 as x")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
 def test_timestamp_ltz_with_precision(cur: snowflake.connector.cursor.SnowflakeCursor):
     # snowflake accepts a precision on TIMESTAMP_LTZ, duckdb's TIMESTAMPTZ does not
     cur.execute("CREATE TABLE example (ts TIMESTAMP_LTZ(9))")
