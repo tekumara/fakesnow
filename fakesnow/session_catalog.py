@@ -77,6 +77,8 @@ class _PendingTableComment:
 class _PendingColumnMetadata:
     target: ResolvedTable
     columns: list[ColumnMetadata]
+    dropped: list[str] = field(default_factory=list)
+    renamed: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -216,7 +218,7 @@ class SessionCatalog:
                     kind="VIEW" if create_kind == "VIEW" else "TABLE",
                 )
             elif create_kind == "VIEW":
-                self._prepare_create_view(expression, skip_ids)
+                self._prepare_create_view(expression, current_database, current_schema, effects, skip_ids)
         elif isinstance(expression, exp.Comment) and str(expression.args.get("kind") or "").upper() == "TABLE":
             replaced_expr, resolved_target = self._prepare_comment_on_table(
                 expression, current_database, current_schema, live, effects
@@ -383,10 +385,30 @@ class SessionCatalog:
             effects.column_metadata = _PendingColumnMetadata(target=resolved, columns=column_metadata)
         return resolved
 
-    def _prepare_create_view(self, expression: exp.Create, skip_ids: set[int]) -> None:
+    def _prepare_create_view(
+        self,
+        expression: exp.Create,
+        current_database: str | None,
+        current_schema: str | None,
+        effects: _PendingEffects,
+        skip_ids: set[int],
+    ) -> None:
         _pop_create_comment(expression)
-        if target := _extract_target_table(expression.this):
-            skip_ids.add(id(target))
+        target = _extract_target_table(expression.this)
+        if target is None:
+            return
+        skip_ids.add(id(target))
+
+        logical_name = _extract_logical_name(target, current_database, current_schema)
+        if logical_name is None:
+            return
+        view = PermanentTable(*logical_name)
+        if expression.args.get("exists") and self._store.permanent_relation_exists(*logical_name):
+            # CREATE VIEW IF NOT EXISTS <existing> is a no-op; preserve existing metadata.
+            return
+        effects.create_table = _PendingCreateTable(target=view)
+        if column_metadata := _extract_column_metadata(expression):
+            effects.column_metadata = _PendingColumnMetadata(target=view, columns=column_metadata)
 
     def _prepare_comment_on_table(
         self,
@@ -482,9 +504,6 @@ class SessionCatalog:
                         sqlstate="02000",
                     )
                 _rewrite_to_temp(table, resolved.physical_name, alias=None)
-            elif drop_kind == "VIEW":
-                # a permanent view is dropped by DuckDB as it is, and a table of that name is not touched
-                continue
             effects.drops.append(resolved)
             if first_target is None:
                 first_target = resolved
@@ -538,8 +557,7 @@ class SessionCatalog:
                     effects.rename_perm = _PendingRenamePerm(old=resolved, new=new_target)
                 return None, new_target
 
-            if column_metadata := _extract_column_metadata(expression):
-                effects.column_metadata = _PendingColumnMetadata(target=resolved, columns=column_metadata)
+            self._prepare_alter_columns(expression, resolved, effects)
             return None, resolved
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
@@ -577,9 +595,34 @@ class SessionCatalog:
 
         _rewrite_to_temp(target, resolved.physical_name, alias=None)
         effects.altered_temp = resolved
-        if column_metadata := _extract_column_metadata(expression):
-            effects.column_metadata = _PendingColumnMetadata(target=resolved, columns=column_metadata)
+        self._prepare_alter_columns(expression, resolved, effects)
         return None, resolved
+
+    def _prepare_alter_columns(self, expression: exp.Alter, target: ResolvedTable, effects: _PendingEffects) -> None:
+        """Capture the column metadata an ALTER TABLE adds, changes, drops or renames."""
+        actions = expression.args.get("actions") or []
+        # ADD COLUMN IF NOT EXISTS leaves an existing column, and its metadata, as it is.
+        kept = {
+            action.name
+            for action in actions
+            if isinstance(action, exp.ColumnDef)
+            and action.args.get("exists")
+            and self._store.column_exists(target, action.name)
+        }
+        columns = [column for column in _extract_column_metadata(expression) if column.column_name not in kept]
+        dropped = [
+            column.name
+            for action in actions
+            if isinstance(action, exp.Drop) and str(action.args.get("kind") or "").upper() == "COLUMN"
+            for column in action.args.get("tables") or []
+        ]
+        renamed = [
+            (action.this.name, action.args["to"].name) for action in actions if isinstance(action, exp.RenameColumn)
+        ]
+        if columns or dropped or renamed:
+            effects.column_metadata = _PendingColumnMetadata(
+                target=target, columns=columns, dropped=dropped, renamed=renamed
+            )
 
     def _prepare_truncate(
         self,
@@ -796,8 +839,13 @@ class SessionCatalog:
                 touch_last_altered=effects.table_comment.touch_last_altered,
             )
 
-        if effects.column_metadata is not None:
-            self._store.write_column_metadata(effects.column_metadata.target, effects.column_metadata.columns)
+        if (pending_columns := effects.column_metadata) is not None:
+            for column in pending_columns.dropped:
+                self._store.delete_column_metadata(pending_columns.target, column)
+            for old, new in pending_columns.renamed:
+                self._store.rename_column_metadata(pending_columns.target, old, new)
+            if pending_columns.columns:
+                self._store.write_column_metadata(pending_columns.target, pending_columns.columns)
 
         if self._store.initialized and not in_transaction:
             self._store.prune_orphaned_temps()

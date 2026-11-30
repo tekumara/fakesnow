@@ -486,6 +486,54 @@ def test_temporary_table_semi_structured_type_isolated_between_sessions(_fakesno
             assert cur.fetchall() == [(data_type,)]
 
 
+# Each case checks that a temporary table's column metadata follows one DDL lifecycle operation.
+@pytest.mark.parametrize(
+    ("statements", "expected"),
+    [
+        (
+            ["ALTER TABLE life_t RENAME COLUMN x TO y", "ALTER TABLE life_t RENAME COLUMN s TO t"],
+            [("ID", "NUMBER", None), ("Y", "ARRAY", None), ("T", "TEXT", 2)],
+        ),
+        (
+            [
+                "ALTER TABLE life_t DROP COLUMN x",
+                "ALTER TABLE life_t DROP COLUMN s",
+                "ALTER TABLE life_t ADD COLUMN x VARIANT",
+                "ALTER TABLE life_t ADD COLUMN s VARCHAR",
+            ],
+            [("ID", "NUMBER", None), ("X", "VARIANT", None), ("S", "TEXT", 16777216)],
+        ),
+        (
+            [
+                "ALTER TABLE life_t ADD COLUMN IF NOT EXISTS x OBJECT",
+                "ALTER TABLE life_t ADD COLUMN IF NOT EXISTS s VARCHAR",
+            ],
+            [("ID", "NUMBER", None), ("X", "ARRAY", None), ("S", "TEXT", 2)],
+        ),
+        (
+            ["CREATE TEMP TABLE IF NOT EXISTS life_t (id INT, x OBJECT, s VARCHAR)"],
+            [("ID", "NUMBER", None), ("X", "ARRAY", None), ("S", "TEXT", 2)],
+        ),
+        (
+            ["CREATE OR REPLACE TEMP TABLE life_t (id INT, x VARIANT, s VARCHAR)"],
+            [("ID", "NUMBER", None), ("X", "VARIANT", None), ("S", "TEXT", 16777216)],
+        ),
+    ],
+    ids=["rename-column", "drop-add-column", "add-noop", "create-noop", "replace"],
+)
+def test_temporary_table_column_metadata_lifecycle(
+    cur: snowflake.connector.cursor.SnowflakeCursor, statements: list[str], expected: list[tuple]
+) -> None:
+    cur.execute("CREATE TEMP TABLE life_t (id INT, x ARRAY, s VARCHAR(2))")
+    for statement in statements:
+        cur.execute(statement)
+    cur.execute(
+        "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns "
+        "WHERE table_name = 'LIFE_T' ORDER BY ordinal_position"
+    )
+    assert cur.fetchall() == expected
+
+
 def test_internal_temp_catalog_tables_hidden_from_show(dcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur.execute("CREATE TEMP TABLE visible_only_in_info_schema (id INT)")
 

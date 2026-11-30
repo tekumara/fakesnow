@@ -485,6 +485,62 @@ class TableMetadataStore:
             ],
         )
 
+    def column_exists(self, target: ResolvedTable, column: str) -> bool:
+        database, schema, table = (
+            (TEMP_CATALOG, TEMP_SCHEMA, target.physical_name) if isinstance(target, TempTable) else target.logical_name
+        )
+        rows = self._duck_conn.execute(
+            """
+            SELECT 1 FROM duckdb_columns()
+            WHERE upper(database_name) = upper(?)
+              AND upper(schema_name) = upper(?)
+              AND table_name = ?
+              AND column_name = ?
+            LIMIT 1
+            """,
+            [database, schema, table, column],
+        ).fetchall()
+        return bool(rows)
+
+    def delete_column_metadata(self, target: ResolvedTable, column: str) -> None:
+        if isinstance(target, TempTable):
+            self._duck_conn.execute(
+                f"DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} "
+                "WHERE temp_id = ? AND column_name = ?",
+                [target.temp_id, column],
+            )
+            return
+
+        self._duck_conn.execute(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_columns_ext
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ? AND ext_column_name = ?
+            """,
+            [target.database, target.schema, target.table, column],
+        )
+
+    def rename_column_metadata(self, target: ResolvedTable, old: str, new: str) -> None:
+        self.delete_column_metadata(target, new)
+        if isinstance(target, TempTable):
+            self._duck_conn.execute(
+                f"""
+                UPDATE {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
+                SET column_name = ?
+                WHERE temp_id = ? AND column_name = ?
+                """,
+                [new, target.temp_id, old],
+            )
+            return
+
+        self._duck_conn.execute(
+            """
+            UPDATE _fs_global._fs_information_schema._fs_columns_ext
+            SET ext_column_name = ?
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ? AND ext_column_name = ?
+            """,
+            [new, target.database, target.schema, target.table, old],
+        )
+
     def read_column_metadata(self, src: ResolvedTable) -> list[ColumnMetadata]:
         if isinstance(src, TempTable):
             if not self._initialized:
