@@ -321,6 +321,19 @@ class TableMetadataStore:
         ).fetchall()
         return [(row[0], row[1], row[2]) for row in rows]
 
+    def column_names(self, table: ResolvedTable) -> list[str]:
+        """A table or view's column names exactly as stored."""
+        location = (
+            [TEMP_CATALOG, TEMP_SCHEMA, table.physical_name]
+            if isinstance(table, TempTable)
+            else list(table.logical_name)
+        )
+        rows = self._duck_conn.execute(
+            "SELECT column_name FROM duckdb_columns() WHERE database_name = ? AND schema_name = ? AND table_name = ?",
+            location,
+        ).fetchall()
+        return [row[0] for row in rows]
+
     def database_exists(self, database: str) -> bool:
         """Whether a database is named exactly `database`."""
         return bool(

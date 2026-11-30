@@ -310,6 +310,18 @@ class SessionCatalog:
             return self._store.permanent_relation_exists(*resolved.logical_name)
         return resolved is not None
 
+    def column_names(
+        self, table: exp.Table, current_database: str | None, current_schema: str | None
+    ) -> list[str] | None:
+        """The column names, exactly as stored, of the relation a query would read for `table`.
+
+        None when that relation doesn't exist under its exact name, or is one of fakesnow's own views.
+        """
+        resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())
+        if resolved is None or resolved.schema.upper() == "_FS_INFORMATION_SCHEMA":
+            return None
+        return self._store.column_names(resolved) or None
+
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         """Return whether file_name was previously loaded into this table instance."""
         return self._store.has_loaded_file(target, file_name)

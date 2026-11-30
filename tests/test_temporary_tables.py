@@ -690,3 +690,38 @@ def test_temporary_table_is_not_created_in_schema_named_in_other_case(
         cur.execute("CREATE TEMP TABLE db1.tmp_schema.t1 (id INT)")
 
     assert "Schema 'DB1.TMP_SCHEMA' does not exist or not authorized." in str(excinfo.value)
+
+
+def test_unquoted_column_does_not_match_quoted_lower_case_temporary_table_column(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TEMP TABLE tmp_customers ("id" INT)')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("SELECT id FROM tmp_customers")
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+def test_unquoted_column_does_not_match_quoted_lower_case_temporary_view_column(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TEMPORARY VIEW tmp_view AS SELECT 1 AS "id"')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("SELECT id FROM tmp_view")
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+def test_column_case_follows_temporary_table_that_shadows_permanent_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TABLE case_shadow_t (src VARCHAR)")
+    cur.execute('CREATE TEMP TABLE case_shadow_t ("src" VARCHAR)')
+    cur.execute("INSERT INTO case_shadow_t VALUES ('temp')")
+
+    cur.execute('SELECT "src" FROM case_shadow_t')
+    assert cur.fetchall() == [("temp",)]
