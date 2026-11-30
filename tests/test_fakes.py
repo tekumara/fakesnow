@@ -1799,6 +1799,206 @@ def test_column_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.Snow
     assert "invalid identifier 'C.ID'" in str(excinfo.value)
 
 
+def test_update_from_cte_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int, v int)")
+    cur.execute("insert into customers values (1, 0)")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('with c as (select 1 as "id") update customers set v = c.id from c')
+
+    assert "invalid identifier 'C.ID'" in str(excinfo.value)
+    assert cur.execute("select * from customers").fetchall() == [(1, 0)]
+
+
+def test_copy_into_column_list_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path):
+    source = tmp_path / "customers.csv"
+    source.write_text("1\n")
+    cur.execute('create table customers ("id" int)')
+    cur.execute("create stage customer_stage")
+    cur.execute(f"put 'file://{source}' @customer_stage")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("copy into customers (id) from @customer_stage")
+
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+    assert cur.execute("select * from customers").fetchall() == []
+
+
+def test_values_column_list_names_the_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int, v int)")
+    cur.execute("insert into customers values (1, 0)")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('update customers set v = s.id from (values (99)) as s("id")')
+
+    assert "invalid identifier 'S.ID'" in str(excinfo.value)
+    assert cur.execute("select * from customers").fetchall() == [(1, 0)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'select "id" from (select 1 as id, 2 as "id") s',
+        'with s as (select 1 as id, 2 as "id") select "id" from s',
+        'select "id" from (select 1, 2) s(id, "id")',
+    ],
+)
+def test_source_with_columns_differing_only_in_case_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    # fakesnow-specific: DuckDB matches either column, so fakesnow refuses
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("order_by", ["-id", "id + 0"])
+def test_order_by_expression_over_an_alias_named_like_a_column_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, order_by: str
+):
+    cur.execute('create table customers ("id" int, val int)')
+
+    # fakesnow-specific: in an expression, DuckDB binds the column "id" rather than the alias ID
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(f"select val as id from customers order by {order_by}")
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_having_column_with_an_alias_named_in_other_case_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+):
+    cur.execute("create table customers (id int, g int, val int)")
+
+    # fakesnow-specific: Snowflake binds the column ID, but DuckDB could fall back to the alias "id"
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('select g, max(val) as "id" from customers group by g having id > 150')
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_subquery_column_named_like_an_outer_alias_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (val int)")
+    cur.execute('create table orders ("id" int)')
+
+    # fakesnow-specific: DuckDB could bind id to the outer alias "id"
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('select val as "id", (select id from orders) from customers')
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_column_name_is_case_sensitive_beside_a_lateral(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table customers ("id" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("select id from customers, lateral (select 1 as y) l")
+
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+def test_recursive_cte_column_list_names_the_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(
+            'with recursive c("id") as (select 1 union all select id + 1 from c where id < 3) select "id" from c'
+        )
+
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select * from customers natural join orders",
+        'select "id" from customers union all by name select id from orders',
+    ],
+)
+def test_matching_columns_by_name_across_cases_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    cur.execute('create table customers ("id" int, x int)')
+    cur.execute("create table orders (id int, y int)")
+
+    # fakesnow-specific: DuckDB matches "id" and ID by name, which Snowflake doesn't
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_star_replace_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table customers ("id" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("select * replace (99 as id) from customers")
+
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+def test_star_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int)")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('select C.* from customers as "c"')
+
+    assert "invalid identifier 'C.*'" in str(excinfo.value)
+
+
+def test_parenthesised_join_using_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (a int)")
+    cur.execute("create table orders (a int, id int)")
+    cur.execute('create table items ("id" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("select * from customers join (orders join items using (id)) on customers.a = orders.a")
+
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'with c("id") as (select * from customers) select id from c',
+        'select id from (select * from customers) as s("id")',
+        "select id from (select * from customers) s",
+    ],
+)
+def test_star_and_column_list_name_the_columns(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    cur.execute('create table customers ("id" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+def test_delete_through_a_star_subquery_checks_column_case(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table customers ("v" int)')
+    cur.execute("insert into customers values (10)")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("delete from customers where exists (select 1 from (select * from customers) s where V = 10)")
+
+    assert "invalid identifier 'V'" in str(excinfo.value)
+    assert cur.execute("select * from customers").fetchall() == [(10,)]
+
+
+def test_write_through_a_source_of_unknown_columns_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table customers ("v" int)')
+    cur.execute("insert into customers values (10)")
+
+    # fakesnow-specific: V could be the flatten's or, in another case, the customers' "v", so fakesnow refuses
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(
+            "delete from customers where exists "
+            "(select 1 from table(flatten(input => parse_json('[1]'))) f where V = 10)"
+        )
+
+    assert "not implemented" in str(excinfo.value)
+    assert cur.execute("select * from customers").fetchall() == [(10,)]
+
+
 def test_column_names_match_their_own_case_and_aliases(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table customers ("id" int, name varchar)')
     cur.execute("insert into customers (\"id\", NAME) values (1, 'a')")
