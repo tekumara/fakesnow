@@ -7,8 +7,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from duckdb import DuckDBPyConnection
 from snowflake.connector.pandas_tools import build_location_helper
+from sqlglot import exp
+from sqlglot.errors import ParseError
 
 from fakesnow.conn import FakeSnowflakeConnection
+from fakesnow.dialect import syntax_error
+from fakesnow.transforms import upper_case_unquoted_identifiers
 
 if TYPE_CHECKING:
     # don't require pandas or numpy at import time
@@ -109,13 +113,24 @@ def write_pandas(
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    count = _insert_df(conn._duck_conn, df, name)  # noqa: SLF001
+    count = _insert_df(conn._duck_conn, df, _duckdb_target(conn, name))  # noqa: SLF001
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
 
     # return success
     return (True, len(mock_copy_results), count, mock_copy_results)
+
+
+def _duckdb_target(conn: FakeSnowflakeConnection, name: str) -> str:
+    """The DuckDB table an INSERT into name writes to, which is a temporary table if one shadows it."""
+    try:
+        table = exp.to_table(name, dialect="snowflake")
+    except ParseError as error:
+        raise syntax_error(error) from None
+    insert = exp.Insert(this=table.transform(upper_case_unquoted_identifiers))
+    bound = conn.catalog.prepare(insert, conn.database, conn.schema)
+    return bound.expression.this.sql(dialect="duckdb")
 
 
 def _quote(name: object) -> str:

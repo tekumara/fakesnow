@@ -477,6 +477,33 @@ def test_write_pandas_unquoted_column_name_lands_in_upper_case_column(conn: snow
         assert cur.fetchall() == [(1,)]
 
 
+def test_write_pandas_temporary_table(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create temporary table example (ID int)")
+
+        df = pd.DataFrame({"ID": [7]})
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE")
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == [(7,)]
+
+
+def test_write_pandas_temporary_table_shadows_permanent(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+        cur.execute("create temporary table example (ID int)")
+
+        df = pd.DataFrame({"ID": [7]})
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE")
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == [(7,)]
+        # dropping the temporary table reveals the permanent one, which is unchanged
+        cur.execute("drop table example")
+        cur.execute("select * from example")
+        assert cur.fetchall() == []
+
+
 def test_write_pandas_overwrite_quoted_table_name(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute('create table "my-table" (ID int)')
