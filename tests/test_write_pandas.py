@@ -519,6 +519,19 @@ def test_write_pandas_unquoted_table_name_must_be_valid(
         assert cur.fetchall() == []
 
 
+@pytest.mark.xfail(
+    reason="fakesnow shares the rule rejecting unquoted names Snowflake reserves only from #482", strict=True
+)
+def test_write_pandas_unquoted_table_name_reserved_by_snowflake(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute('create table "GROUP" (ID int)')
+
+        df = pd.DataFrame({"ID": [1]})
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "group", quote_identifiers=False)
+        assert excinfo.value.errno == 1003
+
+
 def test_write_pandas_temporary_table(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute("create temporary table example (ID int)")
