@@ -37,6 +37,14 @@ def test_alias_on_join(conn: snowflake.connector.SnowflakeConnection):
     assert cur.fetchall() == [("VARCHAR1", "CHAR1", "JOIN"), ("VARCHAR2", "CHAR2", None)]
 
 
+def test_alter_table_rename_to_existing_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t1 (x int)")
+    cur.execute("create table t2 (x int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("alter table t1 rename to t2")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2002, "42710")
+
+
 def test_alter_table(dcur: snowflake.connector.cursor.SnowflakeCursor):
     dcur.execute("create table table1 (id int)")
     dcur.execute("alter table table1 add column name varchar(20)")

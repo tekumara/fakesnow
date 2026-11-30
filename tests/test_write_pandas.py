@@ -583,8 +583,9 @@ def test_write_pandas_overwrite_auto_create_temporary_table_shadowing_permanent(
 
         df = pd.DataFrame({"ID": [7]})
         # the connector drops the temporary table, then can't rename its new table over the permanent one
-        with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", auto_create_table=True, overwrite=True)
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (2002, "42710")
 
         cur.execute("select * from example")
         assert cur.fetchall() == [(99,)]
