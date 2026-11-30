@@ -26,9 +26,9 @@ if TYPE_CHECKING:
 
 # The connector's check of a column name used with quote_identifiers=False, which both connectors keep private.
 try:  # Connector 5.x
-    _column_identifier = importlib.import_module(
-        "snowflake.connector._internal.write_pandas_operation"
-    ).sql_column_identifier
+    _column_identifier = getattr(
+        importlib.import_module("snowflake.connector._internal.write_pandas_operation"), "sql_column_identifier", None
+    )
 except ModuleNotFoundError as e:  # Connector 4.x, which checks from 4.8.1
     if e.name not in {"snowflake.connector._internal", "snowflake.connector._internal.write_pandas_operation"}:
         raise
