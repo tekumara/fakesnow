@@ -568,8 +568,12 @@ class SessionCatalog:
             return None, resolved
 
         if alter_kind == "VIEW" and resolved.kind != "VIEW":
-            # ALTER VIEW doesn't rename a temporary table
-            return None, None
+            # the temporary table shadows any permanent view of its name
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error: Object found is of type '{resolved.kind}', not specified type 'VIEW'.",
+                errno=2203,
+                sqlstate="02000",
+            )
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
             new_tbl = actions[0].this

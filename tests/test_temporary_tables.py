@@ -651,6 +651,21 @@ def test_drop_schema_prunes_orphaned_temporary_view(cur: snowflake.connector.cur
     assert excinfo.value.errno == 2003
 
 
+@pytest.mark.parametrize("permanent_view", [False, True])
+def test_alter_view_on_temporary_table_errors(
+    cur: snowflake.connector.cursor.SnowflakeCursor, permanent_view: bool
+) -> None:
+    # The temporary table takes precedence over a permanent view of its name, so ALTER VIEW finds a table,
+    # as DROP VIEW does.
+    if permanent_view:
+        cur.execute("CREATE VIEW kind_v AS SELECT NULL::ARRAY a")
+    cur.execute("CREATE TEMP TABLE kind_v (t INT)")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("ALTER VIEW kind_v RENAME TO renamed_v")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2203, "02000")
+
+
 def test_alter_temporary_view_rename_keeps_column_metadata(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("CREATE TEMPORARY VIEW before_v AS SELECT PARSE_JSON('[]')::ARRAY x, 'a'::VARCHAR(5) s")
     cur.execute("ALTER VIEW before_v RENAME TO after_v")
