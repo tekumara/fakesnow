@@ -22,6 +22,7 @@ from fakesnow.catalog_store import (
     LoadHistoryRecord,
     LogicalName,
     PermanentTable,
+    RelationKind,
     ResolvedTable,
     TableMetadataStore,
     TempTable,
@@ -198,29 +199,42 @@ class SessionCatalog:
         skip_ids: set[int] = set()
 
         # 1. Statement targets (must be classified distinctly from query sources).
-        if _is_create_table(expression) or _is_create_temporary_view(expression):
-            # a temporary view is named like a temporary table: DuckDB keeps both in its temp catalog
-            assert isinstance(expression, exp.Create)
-            resolved_target = self._prepare_create_table(
-                expression,
-                current_database,
-                current_schema,
-                live,
-                effects,
-                skip_ids,
-                is_temporary=bool(expression.find(exp.TemporaryProperty)),
-            )
-        elif _is_create_view(expression):
-            assert isinstance(expression, exp.Create)
-            self._prepare_create_view(expression, skip_ids)
+        if isinstance(expression, exp.Create) and not expression.args.get("merge_internal"):
+            create_kind = str(expression.args.get("kind") or "").upper()
+            is_temporary = bool(expression.find(exp.TemporaryProperty))
+            if create_kind == "TABLE" or (create_kind == "VIEW" and is_temporary):
+                # A temporary view is named like a temporary table: DuckDB keeps both in its temp catalog.
+                resolved_target = self._prepare_create_table(
+                    expression,
+                    current_database,
+                    current_schema,
+                    live,
+                    effects,
+                    skip_ids,
+                    is_temporary=is_temporary,
+                    kind="VIEW" if create_kind == "VIEW" else "TABLE",
+                )
+            elif create_kind == "VIEW":
+                self._prepare_create_view(expression, skip_ids)
         elif isinstance(expression, exp.Comment) and str(expression.args.get("kind") or "").upper() == "TABLE":
             replaced_expr, resolved_target = self._prepare_comment_on_table(
                 expression, current_database, current_schema, live, effects
             )
             if replaced_expr is not None:
                 return make_bound(replaced_expr, resolved_target)
-        elif isinstance(expression, exp.Drop) and str(expression.args.get("kind") or "").upper() in ("TABLE", "VIEW"):
-            resolved_target = self._prepare_drop(expression, current_database, current_schema, live, effects, skip_ids)
+        elif isinstance(expression, exp.Drop) and (drop_kind := str(expression.args.get("kind") or "").upper()) in (
+            "TABLE",
+            "VIEW",
+        ):
+            resolved_target = self._prepare_drop(
+                expression,
+                "VIEW" if drop_kind == "VIEW" else "TABLE",
+                current_database,
+                current_schema,
+                live,
+                effects,
+                skip_ids,
+            )
         elif isinstance(expression, exp.Alter) and str(expression.args.get("kind") or "").upper() == "TABLE":
             replaced_expr, resolved_target = self._prepare_alter(
                 expression, current_database, current_schema, live, effects, skip_ids
@@ -275,6 +289,7 @@ class SessionCatalog:
         skip_ids: set[int],
         *,
         is_temporary: bool,
+        kind: RelationKind = "TABLE",
     ) -> ResolvedTable | None:
         target = _extract_target_table(expression.this)
         if target is None:
@@ -309,6 +324,12 @@ class SessionCatalog:
             existing = live.get(logical_name)
             replace = bool(expression.args.get("replace"))
             if existing is not None:
+                if existing.kind != kind:
+                    raise snowflake.connector.errors.ProgrammingError(
+                        msg=f"SQL compilation error:\nObject '{table_name}' already exists as {existing.kind}",
+                        errno=1998,
+                        sqlstate="42710",
+                    )
                 if if_not_exists:
                     # Let DuckDB treat CREATE TEMPORARY TABLE IF NOT EXISTS <existing> as a no-op.
                     _set_temp_target(target, existing.physical_name)
@@ -334,6 +355,7 @@ class SessionCatalog:
                 temp_id=temp_id,
                 physical_name=physical_name,
                 owner_schema_oid=schema_oid,
+                kind=kind,
             )
             replaced_temp = existing
         else:
@@ -428,6 +450,7 @@ class SessionCatalog:
     def _prepare_drop(
         self,
         expression: exp.Drop,
+        drop_kind: RelationKind,
         current_database: str | None,
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
@@ -447,11 +470,20 @@ class SessionCatalog:
             resolved = self._resolve_table(table, current_database, current_schema, live, allow_public_fallback=False)
             if resolved is None:
                 continue
-            if str(expression.args.get("kind") or "").upper() == "VIEW" and not isinstance(resolved, TempTable):
+            if isinstance(resolved, TempTable):
+                if resolved.kind != drop_kind:
+                    raise snowflake.connector.errors.ProgrammingError(
+                        msg=(
+                            "SQL compilation error: "
+                            f"Object found is of type '{resolved.kind}', not specified type '{drop_kind}'."
+                        ),
+                        errno=2203,
+                        sqlstate="02000",
+                    )
+                _rewrite_to_temp(table, resolved.physical_name, alias=None)
+            elif drop_kind == "VIEW":
                 # a permanent view is dropped by DuckDB as it is, and a table of that name is not touched
                 continue
-            if isinstance(resolved, TempTable):
-                _rewrite_to_temp(table, resolved.physical_name, alias=None)
             effects.drops.append(resolved)
             if first_target is None:
                 first_target = resolved
@@ -537,6 +569,7 @@ class SessionCatalog:
                 temp_id=resolved.temp_id,
                 physical_name=resolved.physical_name,
                 owner_schema_oid=new_schema_oid,
+                kind=resolved.kind,
             )
             effects.rename_temp = renamed
             return SUCCESS_NOP.copy(), renamed
@@ -854,22 +887,6 @@ def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str,
         text_lengths.append((col_name, size))
 
     return text_lengths
-
-
-def _is_create_table(expression: Expr) -> bool:
-    return (
-        isinstance(expression, exp.Create)
-        and str(expression.args.get("kind") or "").upper() == "TABLE"
-        and not expression.args.get("merge_internal")
-    )
-
-
-def _is_create_view(expression: Expr) -> bool:
-    return isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "VIEW"
-
-
-def _is_create_temporary_view(expression: Expr) -> bool:
-    return _is_create_view(expression) and bool(expression.find(exp.TemporaryProperty))
 
 
 def _is_info_schema_overlay_target(table: exp.Table) -> bool:

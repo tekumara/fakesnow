@@ -19,9 +19,18 @@ def test_qualified_temporary_create_and_select(cur: snowflake.connector.cursor.S
     assert cur.fetchall() == [(1, "a"), (2, "b")]
 
 
-def test_qualified_temporary_create_in_missing_schema_errors(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+@pytest.mark.parametrize(
+    "stmt",
+    [
+        "CREATE TEMP TABLE db1.missing_schema.t1 (id INT)",
+        "CREATE TEMPORARY VIEW db1.missing_schema.v1 AS SELECT 1 AS id",
+    ],
+)
+def test_qualified_temporary_create_in_missing_schema_errors(
+    cur: snowflake.connector.cursor.SnowflakeCursor, stmt: str
+) -> None:
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute("CREATE TEMP TABLE db1.missing_schema.t1 (id INT)")
+        cur.execute(stmt)
     assert excinfo.value.errno == 2003
 
 
@@ -502,19 +511,53 @@ def test_qualified_temporary_view_create_select_and_drop(cur: snowflake.connecto
     assert excinfo.value.errno == 2003
 
 
-def test_qualified_temporary_view_in_missing_schema_errors(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+def test_create_or_replace_temporary_view_replaces_existing(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE OR REPLACE TEMPORARY VIEW db1.schema1.v1 AS SELECT 1 AS id")
+    cur.execute("CREATE OR REPLACE TEMPORARY VIEW db1.schema1.v1 AS SELECT 2 AS id")
+
+    cur.execute("SELECT id FROM db1.schema1.v1")
+    assert cur.fetchall() == [(2,)]
+
+
+def test_drop_schema_prunes_orphaned_temporary_view(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE SCHEMA ephemeral")
+    cur.execute("CREATE TEMPORARY VIEW db1.ephemeral.v1 AS SELECT 1 AS id")
+
+    cur.execute("DROP SCHEMA db1.ephemeral")
+    cur.execute("CREATE SCHEMA db1.ephemeral")
+
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute("CREATE TEMPORARY VIEW db1.missing_schema.v1 AS SELECT 1 AS id")
+        cur.execute("SELECT id FROM db1.ephemeral.v1")
     assert excinfo.value.errno == 2003
 
 
-def test_unqualified_temporary_view_is_found_by_its_qualified_name(
+@pytest.mark.parametrize(
+    ("setup_stmt", "target_stmt", "expected_errno"),
+    [
+        (
+            "CREATE TEMP TABLE kind_mismatch (id INT)",
+            "CREATE OR REPLACE TEMPORARY VIEW kind_mismatch AS SELECT 1 AS id",
+            1998,
+        ),
+        (
+            "CREATE TEMPORARY VIEW kind_mismatch AS SELECT 1 AS id",
+            "CREATE OR REPLACE TEMPORARY TABLE kind_mismatch (id INT)",
+            1998,
+        ),
+        ("CREATE TEMP TABLE kind_mismatch (id INT)", "DROP VIEW IF EXISTS kind_mismatch", 2203),
+        ("CREATE TEMPORARY VIEW kind_mismatch AS SELECT 1 AS id", "DROP TABLE IF EXISTS kind_mismatch", 2203),
+    ],
+)
+def test_temporary_relation_kind_mismatch_errors(
     cur: snowflake.connector.cursor.SnowflakeCursor,
+    setup_stmt: str,
+    target_stmt: str,
+    expected_errno: int,
 ) -> None:
-    cur.execute("CREATE TEMPORARY VIEW v1 AS SELECT 1 AS id")
-
-    cur.execute("SELECT id FROM db1.schema1.v1")
-    assert cur.fetchall() == [(1,)]
+    cur.execute(setup_stmt)
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(target_stmt)
+    assert excinfo.value.errno == expected_errno
 
 
 def test_temporary_view_reads_its_table_as_it_is_now(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:

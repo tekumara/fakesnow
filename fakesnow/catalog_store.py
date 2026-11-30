@@ -25,14 +25,24 @@ TEMP_INFO_LOAD_HISTORY_VIEW = "_fs_temp_info_load_history"
 MAX_VARCHAR_OCTET_LENGTH = 134217728
 
 LogicalName = tuple[str, str, str]
+RelationKind = Literal["TABLE", "VIEW"]
 
 # The session's temporary relations in DuckDB: its temporary tables, and its temporary views, which are kept
 # in the same temp catalog (a temporary view can't be named in another catalog either).
 _TEMP_RELATIONS = """(
-    SELECT table_name, temporary FROM duckdb_tables()
+    SELECT table_name, temporary, 'TABLE' AS kind FROM duckdb_tables()
     UNION ALL
-    SELECT view_name AS table_name, temporary FROM duckdb_views()
+    SELECT view_name AS table_name, temporary, 'VIEW' AS kind FROM duckdb_views()
 )"""
+
+_SQL_SELECT_LIVE_TEMP_RELATIONS = f"""
+SELECT r.database_name, r.schema_name, r.table_name, r.temp_id, r.physical_name, r.owner_schema_oid, t.kind
+FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
+JOIN {_TEMP_RELATIONS} t
+  ON t.temporary AND t.table_name = r.physical_name
+JOIN duckdb_schemas() s
+  ON s.oid = r.owner_schema_oid
+"""
 
 _SQL_INIT_TEMP_CATALOG = f"""
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} (
@@ -188,7 +198,7 @@ class PermanentTable:
 
 @dataclass(frozen=True)
 class TempTable:
-    """Resolved session-local temporary table with logical and physical storage identity."""
+    """Resolved session-local temporary table or view with logical and physical storage identity."""
 
     database: str
     schema: str
@@ -196,6 +206,7 @@ class TempTable:
     temp_id: str
     physical_name: str
     owner_schema_oid: int
+    kind: RelationKind = "TABLE"
 
     @property
     def is_temporary(self) -> Literal[True]:
@@ -232,16 +243,7 @@ class TableMetadataStore:
     def live_temp_tables(self) -> dict[LogicalName, TempTable]:
         if not self._initialized:
             return {}
-        rows = self._duck_conn.execute(
-            f"""
-            SELECT r.database_name, r.schema_name, r.table_name, r.temp_id, r.physical_name, r.owner_schema_oid
-            FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
-            JOIN {_TEMP_RELATIONS} t
-              ON t.temporary AND t.table_name = r.physical_name
-            JOIN duckdb_schemas() s
-              ON s.oid = r.owner_schema_oid
-            """
-        ).fetchall()
+        rows = self._duck_conn.execute(_SQL_SELECT_LIVE_TEMP_RELATIONS).fetchall()
         return {(row[0], row[1], row[2]): TempTable(*row) for row in rows}
 
     def resolve_qualified_temp(self, database: str, schema: str, table: str) -> TempTable | None:
@@ -249,12 +251,7 @@ class TableMetadataStore:
             return None
         rows = self._duck_conn.execute(
             f"""
-            SELECT r.database_name, r.schema_name, r.table_name, r.temp_id, r.physical_name, r.owner_schema_oid
-            FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
-            JOIN {_TEMP_RELATIONS} t
-              ON t.temporary AND t.table_name = r.physical_name
-            JOIN duckdb_schemas() s
-              ON s.oid = r.owner_schema_oid
+            {_SQL_SELECT_LIVE_TEMP_RELATIONS}
             WHERE r.database_name = ? AND r.schema_name = ? AND r.table_name = ?
             LIMIT 1
             """,
@@ -366,7 +363,7 @@ class TableMetadataStore:
                 [table.temp_id],
             )
         if drop_physical:
-            self._duck_conn.execute(f"DROP TABLE IF EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{table.physical_name}")
+            self._duck_conn.execute(f"DROP {table.kind} IF EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{table.physical_name}")
 
     def rename_temp_table(self, table: TempTable) -> None:
         self._duck_conn.execute(
@@ -498,15 +495,21 @@ class TableMetadataStore:
         try:
             orphans = self._duck_conn.execute(
                 f"""
-                SELECT r.database_name, r.schema_name, r.table_name, r.temp_id, r.physical_name, r.owner_schema_oid
+                SELECT r.database_name, r.schema_name, r.table_name, r.temp_id, r.physical_name, r.owner_schema_oid,
+                       t.kind
                 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
                 LEFT JOIN duckdb_schemas() s
                   ON s.oid = r.owner_schema_oid
+                LEFT JOIN {_TEMP_RELATIONS} t
+                  ON t.temporary AND t.table_name = r.physical_name
                 WHERE s.oid IS NULL
                 """
             ).fetchall()
-            for row in orphans:
-                self.remove_temp_table(TempTable(*row), drop_physical=True)
+            for db, schema, tbl, temp_id, physical_name, owner_schema_oid, kind in orphans:
+                self.remove_temp_table(
+                    TempTable(db, schema, tbl, temp_id, physical_name, owner_schema_oid, kind=kind or "TABLE"),
+                    drop_physical=kind is not None,
+                )
         except duckdb.TransactionException:
             # Never interfere with an active or aborted transaction; stale rows are already
             # hidden from reads and views by the duckdb_schemas() OID join.
