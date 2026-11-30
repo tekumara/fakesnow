@@ -651,19 +651,42 @@ def test_drop_schema_prunes_orphaned_temporary_view(cur: snowflake.connector.cur
     assert excinfo.value.errno == 2003
 
 
-@pytest.mark.parametrize("permanent_view", [False, True])
-def test_alter_view_on_temporary_table_errors(
-    cur: snowflake.connector.cursor.SnowflakeCursor, permanent_view: bool
+@pytest.mark.parametrize("shadowed", [False, True])
+@pytest.mark.parametrize(
+    ("create", "alter", "message"),
+    [
+        (
+            "CREATE TEMP TABLE kind_t (t INT)",
+            "ALTER VIEW kind_t RENAME TO renamed_t",
+            "Object found is of type 'TABLE', not specified type 'VIEW'.",
+        ),
+        (
+            "CREATE TEMPORARY VIEW kind_t AS SELECT 1 AS t",
+            "ALTER TABLE kind_t RENAME TO renamed_t",
+            "Object found is of type 'VIEW', not specified type 'TABLE'.",
+        ),
+        (
+            "CREATE TEMPORARY VIEW kind_t AS SELECT 1 AS t",
+            "ALTER TABLE kind_t ADD COLUMN u INT",
+            "Object found is of type 'VIEW', not specified type 'TABLE'.",
+        ),
+    ],
+    ids=["alter-view-on-table", "rename-table-on-view", "add-column-on-view"],
+)
+def test_alter_of_the_other_kind_on_temporary_relation_errors(
+    cur: snowflake.connector.cursor.SnowflakeCursor, create: str, alter: str, message: str, shadowed: bool
 ) -> None:
-    # The temporary table takes precedence over a permanent view of its name, so ALTER VIEW finds a table,
-    # as DROP VIEW does.
-    if permanent_view:
-        cur.execute("CREATE VIEW kind_v AS SELECT NULL::ARRAY a")
-    cur.execute("CREATE TEMP TABLE kind_v (t INT)")
+    # The temporary relation takes precedence over a permanent one of its name, so ALTER finds it and,
+    # as DROP does, rejects the other kind.
+    if shadowed:
+        # a permanent relation of the kind the ALTER names
+        cur.execute("CREATE VIEW kind_t AS SELECT 1 AS p" if "ALTER VIEW" in alter else "CREATE TABLE kind_t (p INT)")
+    cur.execute(create)
 
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute("ALTER VIEW kind_v RENAME TO renamed_v")
+        cur.execute(alter)
     assert (excinfo.value.errno, excinfo.value.sqlstate) == (2203, "02000")
+    assert message in excinfo.value.msg
 
 
 def test_alter_temporary_view_rename_keeps_column_metadata(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:

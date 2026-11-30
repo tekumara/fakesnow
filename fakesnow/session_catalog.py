@@ -547,6 +547,22 @@ class SessionCatalog:
             return None, None
 
         alter_kind: RelationKind = "VIEW" if str(expression.args.get("kind") or "").upper() == "VIEW" else "TABLE"
+        # Snowflake checks the kind of the object the name resolves to, a temporary one first, where DuckDB
+        # would let ALTER TABLE rename a view.
+        found_kind = (
+            resolved.kind
+            if isinstance(resolved, TempTable)
+            else self._store.permanent_relation_kind(*resolved.logical_name)
+        )
+        if found_kind is not None and found_kind != alter_kind:
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=(
+                    f"SQL compilation error: Object found is of type '{found_kind}', not specified type '{alter_kind}'."
+                ),
+                errno=2203,
+                sqlstate="02000",
+            )
+
         actions = expression.args.get("actions") or []
         if isinstance(resolved, PermanentTable):
             if (
@@ -558,22 +574,12 @@ class SessionCatalog:
                 # DuckDB's ALTER TABLE RENAME keeps permanent tables in the same database and schema.
                 new_target = PermanentTable(resolved.database, resolved.schema, new_name)
                 # ALTER ... IF EXISTS on a missing table or view renames nothing, so moves no metadata.
-                if new_target.logical_name != resolved.logical_name and self._store.permanent_relation_exists(
-                    *resolved.logical_name, kind=alter_kind
-                ):
+                if new_target.logical_name != resolved.logical_name and found_kind is not None:
                     effects.rename_perm = _PendingRenamePerm(old=resolved, new=new_target)
                 return None, new_target
 
             self._prepare_alter_columns(expression, resolved, effects)
             return None, resolved
-
-        if alter_kind == "VIEW" and resolved.kind != "VIEW":
-            # the temporary table shadows any permanent view of its name
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=f"SQL compilation error: Object found is of type '{resolved.kind}', not specified type 'VIEW'.",
-                errno=2203,
-                sqlstate="02000",
-            )
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
             new_tbl = actions[0].this
