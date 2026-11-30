@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -113,6 +114,59 @@ class SessionCatalog:
     def resolve_qualified(self, database: str, schema: str, table: str) -> TempTable | None:
         """Resolve an explicit (database, schema, table) against live session temp tables."""
         return self._store.resolve_qualified_temp(database, schema, table)
+
+    def check_reference_case(
+        self,
+        table: exp.Table,
+        current_database: str | None,
+        current_schema: str | None,
+        *,
+        kind: str = "Object",
+    ) -> None:
+        """Refuse a table a statement reads or writes that only matches a relation under another case.
+
+        Snowflake looks up an unquoted name upper-cased and a quoted one exactly, so `foo` and `"foo"` name
+        different relations, where DuckDB matches a permanent relation regardless of case. A name that
+        resolves to a temporary relation, or along SEARCH_PATH to one in PUBLIC, has already matched
+        exactly. `kind` is how Snowflake names the missing relation: "Table" for an INSERT target.
+        """
+        live = self._store.live_temp_tables()
+        resolved = self._resolve_table(table, current_database, current_schema, live)
+        if not isinstance(resolved, PermanentTable) or resolved.from_public_fallback:
+            return
+        database, schema, name = resolved.logical_name
+        if schema.upper() == "_FS_INFORMATION_SCHEMA":
+            # fakesnow's own views, named in lower case, stand in for Snowflake's upper case ones
+            return
+
+        folded = (database.upper(), schema.upper(), name.upper())
+        found = [logical for logical in live if tuple(part.upper() for part in logical) == folded]
+        found += self._store.permanent_relations_ignoring_case(database, schema, name)
+        if not found or resolved.logical_name in found:
+            return
+
+        def name_sql(part: Expr | None, name: str) -> str:
+            # a name written in the statement keeps its quoting, a current one is quoted unless upper case
+            if not isinstance(part, exp.Identifier):
+                part = exp.Identifier(this=name, quoted=not re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name))
+            return part.sql(dialect="snowflake")
+
+        # like Snowflake, name the first part of the path that doesn't exist under its exact name
+        database_sql = name_sql(table.args.get("catalog"), database)
+        if not self._store.database_exists(database):
+            kind, missing, sqlstate = "Database", database_sql, "02000"
+        elif not self._store.schema_exists(database, schema):
+            kind, missing, sqlstate = "Schema", f"{database_sql}.{name_sql(table.args.get('db'), schema)}", "02000"
+        else:
+            missing, sqlstate = ".".join(part.sql(dialect="snowflake") for part in table.parts), "42S02"
+            if table.db and not table.catalog:
+                # Snowflake fills in the current database of a schema qualified name
+                missing = f"{database_sql}.{missing}"
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=f"SQL compilation error:\n{kind} '{missing}' does not exist or not authorized.",
+            errno=2003,
+            sqlstate=sqlstate,
+        )
 
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         """Return whether file_name was previously loaded into this table instance."""
