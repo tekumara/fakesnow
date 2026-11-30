@@ -198,7 +198,8 @@ class SessionCatalog:
         skip_ids: set[int] = set()
 
         # 1. Statement targets (must be classified distinctly from query sources).
-        if _is_create_table(expression):
+        if _is_create_table(expression) or _is_create_temporary_view(expression):
+            # a temporary view is named like a temporary table: DuckDB keeps both in its temp catalog
             assert isinstance(expression, exp.Create)
             resolved_target = self._prepare_create_table(
                 expression,
@@ -218,7 +219,7 @@ class SessionCatalog:
             )
             if replaced_expr is not None:
                 return make_bound(replaced_expr, resolved_target)
-        elif isinstance(expression, exp.Drop) and str(expression.args.get("kind") or "").upper() == "TABLE":
+        elif isinstance(expression, exp.Drop) and str(expression.args.get("kind") or "").upper() in ("TABLE", "VIEW"):
             resolved_target = self._prepare_drop(expression, current_database, current_schema, live, effects, skip_ids)
         elif isinstance(expression, exp.Alter) and str(expression.args.get("kind") or "").upper() == "TABLE":
             replaced_expr, resolved_target = self._prepare_alter(
@@ -445,6 +446,9 @@ class SessionCatalog:
             skip_ids.add(id(table))
             resolved = self._resolve_table(table, current_database, current_schema, live, allow_public_fallback=False)
             if resolved is None:
+                continue
+            if str(expression.args.get("kind") or "").upper() == "VIEW" and not isinstance(resolved, TempTable):
+                # a permanent view is dropped by DuckDB as it is, and a table of that name is not touched
                 continue
             if isinstance(resolved, TempTable):
                 _rewrite_to_temp(table, resolved.physical_name, alias=None)
@@ -862,6 +866,10 @@ def _is_create_table(expression: Expr) -> bool:
 
 def _is_create_view(expression: Expr) -> bool:
     return isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "VIEW"
+
+
+def _is_create_temporary_view(expression: Expr) -> bool:
+    return _is_create_view(expression) and bool(expression.find(exp.TemporaryProperty))
 
 
 def _is_info_schema_overlay_target(table: exp.Table) -> bool:
