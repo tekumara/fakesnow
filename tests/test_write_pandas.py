@@ -1138,6 +1138,7 @@ def test_write_pandas_column_case_mismatch(
         assert f"invalid identifier '{identifier}'" in str(excinfo.value)
 
 
+@pytest.mark.skipif(CONNECTOR_4, reason="connector 4 words this check differently, and has it only from 4.8.1")
 def test_write_pandas_unquoted_column_requires_valid_identifier(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute('create table example ("my col" int)')
