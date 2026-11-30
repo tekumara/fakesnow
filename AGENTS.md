@@ -11,7 +11,7 @@ Do not compare raw DuckDB JSON strings when the assertion is intended to match r
 
 ## Live behavior in tests
 
-Tests should assert the live Snowflake behavior rather than the fake implementation's current limitation.
+Tests should assert the live Snowflake behavior rather than the fake implementation's current limitation. Verify changes against live Snowflake using the [snowflake-check](.agents/skills/snowflake-check/SKILL.md) skill.
 
 ## Keep tests behavior-focused
 
@@ -29,3 +29,7 @@ Before adding special handling to a caller, check whether the module
 responsible for that behavior can handle it through its existing interface.
 Prefer this over requiring callers to perform extra steps, even through
 a shared helper.
+
+## Pull requests
+
+Read [CONTRIBUTING.md#raising-a-pr](CONTRIBUTING.md#raising-a-pr) before raising, reviewing, or updating a PR title or description.
