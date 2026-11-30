@@ -10,10 +10,11 @@ import pytz
 import snowflake.connector
 import snowflake.connector.cursor
 import snowflake.connector.pandas_tools
+from packaging.version import Version
 
 from tests.utils import indent
 
-CONNECTOR_4 = int(snowflake.connector.__version__.split(".")[0]) < 5
+CONNECTOR_4 = Version(snowflake.connector.__version__).major < 5
 
 
 def test_write_pandas_auto_create(conn: snowflake.connector.SnowflakeConnection):
