@@ -463,6 +463,22 @@ def test_info_schema_columns_failed_view_rename(cur: snowflake.connector.cursor.
     assert cur.fetchall() == [("ARRAY",)]
 
 
+def test_info_schema_columns_set_data_type_drops_metadata(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # local-only: Snowflake rejects these type changes, see
+    # https://docs.snowflake.com/en/sql-reference/sql/alter-table-column, but where fakesnow allows them
+    # the column mustn't keep the old type's metadata.
+    cur.execute("create table example (x array, s varchar(5))")
+    cur.execute("alter table example alter column x set data type int")
+    cur.execute("alter table example alter column s set data type int")
+    cur.execute(
+        "select column_name, data_type, character_maximum_length from information_schema.columns "
+        "where table_name = 'EXAMPLE' order by ordinal_position"
+    )
+    assert cur.fetchall() == [("X", "NUMBER", None), ("S", "NUMBER", None)]
+    cur.execute("select * from _fs_global._fs_information_schema._fs_columns_ext where ext_table_name = 'EXAMPLE'")
+    assert cur.fetchall() == []
+
+
 def test_info_schema_columns_text(cur: snowflake.connector.cursor.SnowflakeCursor):
     # see https://docs.snowflake.com/en/sql-reference/data-types-text
     cur.execute(

@@ -626,6 +626,13 @@ class SessionCatalog:
         renamed = [
             (action.this.name, action.args["to"].name) for action in actions if isinstance(action, exp.RenameColumn)
         ]
+        # SET DATA TYPE to a type without metadata drops what the column's old type had.
+        retyped = {column.column_name for column in columns}
+        dropped += [
+            action.name
+            for action in actions
+            if isinstance(action, exp.AlterColumn) and action.args.get("dtype") and action.name not in retyped
+        ]
         if columns or dropped or renamed:
             effects.column_metadata = _PendingColumnMetadata(
                 target=target, columns=columns, dropped=dropped, renamed=renamed
