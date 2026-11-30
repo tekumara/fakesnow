@@ -429,6 +429,19 @@ def test_write_pandas_already_quoted_table_name(conn: snowflake.connector.Snowfl
         assert cur.fetchall() == []
 
 
+@pytest.mark.skipif(not CONNECTOR_4, reason="connector 5 takes the quotes as part of the name")
+def test_write_pandas_already_quoted_table_name_connector_4(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute('create table "my-table" (ID int)')
+
+        df = pd.DataFrame({"ID": [1]})
+        # connector 4 keeps quotes the caller adds as the name's quoting
+        snowflake.connector.pandas_tools.write_pandas(conn, df, '"my-table"')
+
+        cur.execute('select * from "my-table"')
+        assert cur.fetchall() == [(1,)]
+
+
 @pytest.mark.skipif(CONNECTOR_4, reason="connector 4 doesn't double a quote inside a name")
 def test_write_pandas_table_name_with_double_quote(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
