@@ -46,14 +46,17 @@ def check_table_names(expression: Expr) -> None:
     """
     for table in expression.find_all(exp.Table):
         first = next((part for part in (table.args.get("catalog"), table.args.get("db"), table.this) if part), None)
-        if (
-            isinstance(first, exp.Identifier)
-            and not first.quoted
-            and first.name.lower() in SNOWFLAKE_REJECTED_UNQUOTED_NAMES
-        ):
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=f"SQL compilation error:\nsyntax error unexpected '{first.name}'.", errno=1003, sqlstate="42000"
-            )
+        check_unquoted_name(first)
+
+
+def check_unquoted_name(name: Expr | None) -> None:
+    """Reject a name Snowflake rejects unquoted, such as GROUP or NULL."""
+    if isinstance(name, exp.Null) or (
+        isinstance(name, exp.Identifier) and not name.quoted and name.name.lower() in SNOWFLAKE_REJECTED_UNQUOTED_NAMES
+    ):
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=f"SQL compilation error:\nsyntax error unexpected '{name.sql()}'.", errno=1003, sqlstate="42000"
+        )
 
 
 def parse(command: str) -> list[Expr | None]:

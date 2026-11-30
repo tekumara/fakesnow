@@ -749,6 +749,14 @@ def test_create_table_as_star_from_alias_reserved_by_snowflake(cur: snowflake.co
     assert "001003 (42000)" in str(excinfo.value)
 
 
+@pytest.mark.parametrize("name", ["group", "null", "order", "qualify"])
+def test_create_table_as_column_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    cur.execute("create table source (x int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create table copied ({name} int) as select x from source")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
 def test_create_table_as_star_from_missing_table(cur: snowflake.connector.cursor.SnowflakeCursor):
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("create table copied (y int) as select * from missing")

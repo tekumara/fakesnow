@@ -10,7 +10,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
-from fakesnow.dialect import FakesnowDuckDB
+from fakesnow.dialect import FakesnowDuckDB, check_unquoted_name
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.variables import Variables
 
@@ -1464,6 +1464,8 @@ def create_table_as(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
         new_expressions = []
         for i, col_def in enumerate(create_col_defs):
             create_col_id = col_def.this
+            # the names become aliases of the SELECT, which DuckDB accepts even where Snowflake rejects them
+            check_unquoted_name(create_col_id)
             assert isinstance(create_col_id, exp.Identifier), f"Expected Identifier, got {type(create_col_id)}"
             create_col_type = col_def.kind
             select_col = select_query.expressions[i]
