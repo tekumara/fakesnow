@@ -915,11 +915,18 @@ def _pop_create_comment(expression: exp.Create) -> str | None:
 
 def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnMetadata]:
     """Extract the VARCHAR/TEXT lengths and declared semi-structured types of the columns a statement defines."""
+    # an explicit column list, eg: CREATE VIEW v (a, b) AS ..., names the query's columns by position
+    listed: list[str] = []
     if isinstance(expression, exp.Create):
-        if isinstance(expression.this, exp.Schema):
-            expressions = expression.this.expressions
-        elif isinstance(expression.expression, Expr) and (select := expression.expression.find(exp.Select)):
+        schema = expression.this if isinstance(expression.this, exp.Schema) else None
+        query = expression.expression
+        if schema and any(isinstance(e, exp.ColumnDef) for e in schema.expressions):
+            expressions = schema.expressions
+        elif isinstance(query, Expr) and (select := query.find(exp.Select)):
             expressions = select.expressions
+            listed = [e.name for e in schema.expressions] if schema else []
+            if listed and (len(listed) != len(expressions) or any(e.is_star for e in expressions)):
+                expressions = []
         else:
             expressions = []
     else:
@@ -927,20 +934,31 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
 
     text_types = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT)
     columns: list[ColumnMetadata] = []
-    for e in expressions:
+    for i, e in enumerate(expressions):
         if isinstance(e, (exp.ColumnDef, exp.AlterColumn)):
             declared = e.args.get("kind" if isinstance(e, exp.ColumnDef) else "dtype")
             dts = [declared] if isinstance(declared, exp.DataType) and declared.this in text_types else []
         else:
-            # a CTAS column has the type it's cast to
-            declared = col.to if isinstance(col := e.unalias(), exp.Cast) else None
+            # a CTAS or view column has the type it's cast to
+            col = e.unalias()
+            while isinstance(col, exp.Paren):
+                col = col.this
+            declared = col.to if isinstance(col, exp.Cast) else None
             dts = [dt for dt in e.find_all(exp.DataType) if dt.this in text_types]
 
         data_type = declared.meta.get(SNOWFLAKE_TYPE) if isinstance(declared, exp.DataType) else None
         if not (dts or data_type):
             continue
 
-        col_name = e.alias if isinstance(e, exp.Alias) else e.name
+        if listed:
+            col_name = listed[i]
+        elif isinstance(e, exp.Alias):
+            col_name = e.alias
+        elif isinstance(e, (exp.ColumnDef, exp.AlterColumn, exp.Column)):
+            col_name = e.name
+        else:
+            # DuckDB names an unaliased expression after its SQL, which isn't known here
+            continue
         if not col_name:
             continue
 
