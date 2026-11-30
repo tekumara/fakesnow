@@ -507,3 +507,11 @@ def test_describe_timestamp_ltz_temporary_without_executing(cur: snowflake.conne
     cur.execute("create temporary table example (l timestamp_ltz, z timestamp_tz)")
 
     assert [(d.name, d.type_code) for d in (cur.describe("select * from example") or ())] == [("L", 6), ("Z", 7)]
+
+
+@pytest.mark.parametrize("kind", ["table", "view"])
+def test_describe_timestamp_ltz_rename_of_missing_source(cur: snowflake.connector.cursor.SnowflakeCursor, kind: str):
+    cur.execute("create table example (l timestamp_ltz)")
+    cur.execute(f"alter {kind} if exists missing rename to example")
+    cur.execute("select l from example")
+    assert [d.type_code for d in (cur.description or ())] == [6]
