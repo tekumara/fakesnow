@@ -468,6 +468,36 @@ def test_describe_and_information_schema_columns_for_temporary_table(
     ]
 
 
+def test_describe_and_information_schema_columns_for_temporary_timestamp_ltz_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TEMP TABLE ltz_t (l TIMESTAMP_LTZ, z TIMESTAMP_TZ)")
+
+    cur.execute("DESCRIBE TABLE ltz_t")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [("L", "TIMESTAMP_LTZ(9)"), ("Z", "TIMESTAMP_TZ(9)")]
+
+    cur.execute(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_name = 'LTZ_T' ORDER BY ordinal_position"
+    )
+    assert cur.fetchall() == [("L", "TIMESTAMP_LTZ"), ("Z", "TIMESTAMP_TZ")]
+
+
+def test_temporary_table_timestamp_ltz_description_isolated_between_sessions(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        conn1.cursor() as cur1,
+        conn2.cursor() as cur2,
+    ):
+        cur1.execute("CREATE TEMP TABLE sess_t (ts TIMESTAMP_LTZ)")
+        cur2.execute("CREATE TEMP TABLE sess_t (ts TIMESTAMP_TZ)")
+
+        for cur, type_code in [(cur1, 6), (cur2, 7)]:
+            cur.execute("SELECT ts FROM sess_t")
+            assert [(d.name, d.type_code) for d in (cur.description or ())] == [("TS", type_code)]
+
+
 def test_describe_and_information_schema_columns_for_temporary_semi_structured_table(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:

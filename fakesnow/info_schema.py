@@ -93,7 +93,7 @@ def columns_projection_sql(
         WHEN columns.data_type = 'DOUBLE' THEN 'FLOAT'
         WHEN columns.data_type = 'BLOB' THEN 'BINARY'
         WHEN columns.data_type = 'TIMESTAMP' THEN 'TIMESTAMP_NTZ'
-        WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN 'TIMESTAMP_TZ'
+        WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN coalesce({data_type}, 'TIMESTAMP_TZ')
         WHEN columns.data_type = 'JSON' THEN coalesce({data_type}, 'VARIANT')
         ELSE columns.data_type
     END AS DATA_TYPE,

@@ -489,6 +489,41 @@ class TableMetadataStore:
             ],
         )
 
+    def column_types(self, tables: Sequence[str]) -> list[tuple[str, str, str, str, str | None]]:
+        """The declared type of each column of the named tables, in any database or schema.
+
+        A temporary table is named as a query reads it once SessionCatalog has bound it: by its physical
+        name in temp.main, unquoted, so spelled in upper case once Snowflake normalizes it.
+        """
+        rows = self._duck_conn.execute(
+            f"""
+            SELECT database_name, schema_name, table_name, column_name, ext_data_type
+            FROM duckdb_columns()
+            LEFT JOIN _fs_global._fs_information_schema._fs_columns_ext
+              ON database_name = ext_table_catalog AND schema_name = ext_table_schema
+             AND table_name = ext_table_name AND column_name = ext_column_name
+            WHERE database_name != '{TEMP_CATALOG}' AND list_contains(?, table_name)
+            ORDER BY column_index
+            """,
+            [list(tables)],
+        ).fetchall()
+        if self._initialized and (physical_names := [t for t in tables if t.startswith(TEMP_TABLE_PREFIX)]):
+            rows += self._duck_conn.execute(
+                f"""
+                SELECT '{TEMP_CATALOG.upper()}', '{TEMP_SCHEMA.upper()}', upper(c.table_name), c.column_name,
+                       ext.data_type
+                FROM duckdb_columns() c
+                JOIN {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
+                  ON c.database_name = '{TEMP_CATALOG}' AND r.physical_name = c.table_name
+                LEFT JOIN {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} ext
+                  ON ext.temp_id = r.temp_id AND ext.column_name = c.column_name
+                WHERE list_contains(?, c.table_name)
+                ORDER BY c.column_index
+                """,
+                [physical_names],
+            ).fetchall()
+        return rows
+
     def column_exists(self, target: ResolvedTable, column: str) -> bool:
         database, schema, table = (
             (TEMP_CATALOG, TEMP_SCHEMA, target.physical_name) if isinstance(target, TempTable) else target.logical_name
