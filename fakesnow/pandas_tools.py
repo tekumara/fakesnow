@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import struct
 import uuid
@@ -130,7 +131,9 @@ def write_pandas(
             conn.cursor().execute(f"ALTER TABLE {target} RENAME TO {name}")
     except Exception:
         if target != name:
-            conn.cursor().execute(f"DROP TABLE IF EXISTS {target}")
+            # as in the connector, a failure to clean up doesn't hide the original error
+            with contextlib.suppress(Exception):
+                conn.cursor().execute(f"DROP TABLE IF EXISTS {target}")
         raise
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output

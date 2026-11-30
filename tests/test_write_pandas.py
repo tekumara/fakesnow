@@ -13,6 +13,8 @@ import snowflake.connector.cursor
 import snowflake.connector.pandas_tools
 from packaging.version import Version
 
+import fakesnow.cursor
+import fakesnow.pandas_tools
 from tests.utils import indent
 
 CONNECTOR_4 = Version(snowflake.connector.__version__).major < 5
@@ -654,6 +656,29 @@ def test_write_pandas_overwrite_auto_create_in_another_schema(
         if current_schema_has_table:
             cur.execute("select * from schema1.t1")
             assert cur.fetchall() == [(1,)]
+
+
+def test_write_pandas_overwrite_auto_create_cleanup_keeps_original_error(
+    conn: snowflake.connector.SnowflakeConnection, monkeypatch: pytest.MonkeyPatch
+):
+    def fail_insert(*args: Any, **kwargs: Any) -> int:
+        raise ValueError("insert failed")
+
+    execute = fakesnow.cursor.FakeSnowflakeCursor.execute
+
+    def fail_staging_drop(
+        self: fakesnow.cursor.FakeSnowflakeCursor, command: str, *args: Any, **kwargs: Any
+    ) -> fakesnow.cursor.FakeSnowflakeCursor:
+        if command.startswith("DROP TABLE IF EXISTS") and "__WRITE_PANDAS_TABLE_" in command:
+            raise RuntimeError("cleanup failed")
+        return execute(self, command, *args, **kwargs)
+
+    monkeypatch.setattr(fakesnow.pandas_tools, "_insert_df", fail_insert)
+    monkeypatch.setattr(fakesnow.cursor.FakeSnowflakeCursor, "execute", fail_staging_drop)
+
+    df = pd.DataFrame({"ID": [7]})
+    with pytest.raises(ValueError, match="insert failed"):
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", auto_create_table=True, overwrite=True)
 
 
 def test_write_pandas_overwrite_quoted_table_name(conn: snowflake.connector.SnowflakeConnection):
