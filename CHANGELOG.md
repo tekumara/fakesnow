@@ -2,6 +2,21 @@
 
 # Changelog
 
+## [0.13.2](https://github.com/tekumara/fakesnow/compare/v0.13.1...v0.13.2) (2026-11-30)
+
+
+### Features
+
+* support ARRAY_CONSTRUCT_COMPACT as an argument to array functions ([#466](https://github.com/tekumara/fakesnow/issues/466)) ([e248918](https://github.com/tekumara/fakesnow/commit/e248918741c55721e4258cfc7e76c2cd57349d40))
+* support bare columns in MERGE INSERT VALUES ([#515](https://github.com/tekumara/fakesnow/issues/515)) ([c9abf91](https://github.com/tekumara/fakesnow/commit/c9abf91efc097337f572115d5beaf20f12ec2b89))
+* support schema-qualified temporary views ([#516](https://github.com/tekumara/fakesnow/issues/516)) ([34ec1d5](https://github.com/tekumara/fakesnow/commit/34ec1d59ad7e7258bf42092308cbb693454256b2))
+
+
+### Bug Fixes
+
+* convert aliased ARRAY_CONSTRUCT and list-returning array functions to JSON ([b295585](https://github.com/tekumara/fakesnow/commit/b2955857b81b6488f85c406afd1f1d145155368a))
+* handle temporary view replacement, orphan pruning, and kind mismatches ([b2b1c7e](https://github.com/tekumara/fakesnow/commit/b2b1c7e3e2fa7bdfad5bd3f1637814bb6439ac26))
+
 ## [0.13.1](https://github.com/tekumara/fakesnow/compare/v0.13.0...v0.13.1) (2026-11-29)
 
 
