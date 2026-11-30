@@ -280,23 +280,28 @@ class TableMetadataStore:
         ).fetchall()
         return int(rows[0][0]) if rows else None
 
-    def permanent_relation_exists(self, database: str, schema: str, table: str) -> bool:
+    def permanent_relation_exists(
+        self, database: str, schema: str, table: str, kind: RelationKind | None = None
+    ) -> bool:
+        """Return whether a permanent table or view, or only one of the given kind, exists."""
         rows = self._duck_conn.execute(
             """
             SELECT 1 FROM duckdb_tables()
             WHERE NOT temporary
+              AND coalesce(?, 'TABLE') = 'TABLE'
               AND upper(database_name) = upper(?)
               AND upper(schema_name) = upper(?)
               AND table_name = ?
             UNION ALL
             SELECT 1 FROM duckdb_views()
             WHERE NOT temporary
+              AND coalesce(?, 'VIEW') = 'VIEW'
               AND upper(database_name) = upper(?)
               AND upper(schema_name) = upper(?)
               AND view_name = ?
             LIMIT 1
             """,
-            [database, schema, table, database, schema, table],
+            [kind, database, schema, table, kind, database, schema, table],
         ).fetchall()
         return bool(rows)
 

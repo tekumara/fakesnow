@@ -454,6 +454,18 @@ def test_info_schema_columns_renamed_view(cur: snowflake.connector.cursor.Snowfl
     assert cur.fetchall() == [("X", "ARRAY", None), ("S", "TEXT", 5)]
 
 
+@pytest.mark.parametrize("kind", ["table", "view"])
+def test_info_schema_columns_rename_of_missing_source(cur: snowflake.connector.cursor.SnowflakeCursor, kind: str):
+    # renaming nothing leaves the existing destination's metadata as it is
+    cur.execute("create table example (x array, s varchar(5))")
+    cur.execute(f"alter {kind} if exists missing rename to example")
+    cur.execute(
+        "select column_name, data_type, character_maximum_length from information_schema.columns "
+        "where table_name = 'EXAMPLE' order by ordinal_position"
+    )
+    assert cur.fetchall() == [("X", "ARRAY", None), ("S", "TEXT", 5)]
+
+
 def test_info_schema_columns_failed_view_rename(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create view example as select parse_json('[]')::array x")
     cur.execute("create table taken (x int)")

@@ -546,6 +546,7 @@ class SessionCatalog:
         if resolved is None:
             return None, None
 
+        alter_kind: RelationKind = "VIEW" if str(expression.args.get("kind") or "").upper() == "VIEW" else "TABLE"
         actions = expression.args.get("actions") or []
         if isinstance(resolved, PermanentTable):
             if (
@@ -556,14 +557,17 @@ class SessionCatalog:
             ):
                 # DuckDB's ALTER TABLE RENAME keeps permanent tables in the same database and schema.
                 new_target = PermanentTable(resolved.database, resolved.schema, new_name)
-                if new_target.logical_name != resolved.logical_name:
+                # ALTER ... IF EXISTS on a missing table or view renames nothing, so moves no metadata.
+                if new_target.logical_name != resolved.logical_name and self._store.permanent_relation_exists(
+                    *resolved.logical_name, kind=alter_kind
+                ):
                     effects.rename_perm = _PendingRenamePerm(old=resolved, new=new_target)
                 return None, new_target
 
             self._prepare_alter_columns(expression, resolved, effects)
             return None, resolved
 
-        if str(expression.args.get("kind") or "").upper() == "VIEW" and resolved.kind != "VIEW":
+        if alter_kind == "VIEW" and resolved.kind != "VIEW":
             # ALTER VIEW doesn't rename a temporary table
             return None, None
 
