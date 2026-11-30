@@ -45,6 +45,13 @@ def test_alter_table_rename_to_existing_table(cur: snowflake.connector.cursor.Sn
     assert (excinfo.value.errno, excinfo.value.sqlstate) == (2002, "42710")
 
 
+@pytest.mark.parametrize("sql", ['select * from "already exists"', 'drop table "already exists!"'])
+def test_missing_table_named_already_exists(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(sql)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "42S02")
+
+
 def test_alter_table(dcur: snowflake.connector.cursor.SnowflakeCursor):
     dcur.execute("create table table1 (id int)")
     dcur.execute("alter table table1 add column name varchar(20)")
