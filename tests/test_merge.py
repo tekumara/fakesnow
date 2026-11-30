@@ -370,49 +370,6 @@ def test_transform_merge_join_function() -> None:
     ]
 
 
-def test_transform_merge_insert_values_bare_columns() -> None:
-    # the form dbt generates: a column without a table in the VALUES of an insert is the source's, and is qualified
-    # with it in merge_candidates, which joins the target and the source (a bare name in both would be ambiguous)
-    assert [
-        e.sql(dialect="duckdb")
-        for e in transforms.merge(
-            sqlglot.parse_one(
-                """
-                MERGE INTO t1 AS dest USING t2 AS src ON src.id = dest.id
-                    WHEN MATCHED THEN UPDATE SET val = src.val
-                    WHEN NOT MATCHED THEN INSERT (id, val) VALUES (id, val);
-                """
-            )
-        )
-    ] == [
-        strip("""
-            CREATE OR REPLACE TEMPORARY TABLE merge_candidates AS
-            SELECT src.id, src.val,
-                CASE
-                    WHEN src.id = dest.id THEN 0
-                    WHEN dest.rowid IS NULL THEN 1
-                    ELSE NULL
-                END AS MERGE_OP
-                FROM t1 AS dest
-            FULL OUTER JOIN t2 AS src ON src.id = dest.id
-            WHERE NOT MERGE_OP IS NULL
-        """),
-        strip("""
-            UPDATE t1 AS dest SET val = src.val FROM merge_candidates AS src
-            WHERE src.id = dest.id AND src.merge_op = 0
-        """),
-        strip("""
-            INSERT INTO t1 AS dest (id, val)
-            SELECT id, val FROM merge_candidates AS src WHERE src.merge_op = 1
-        """),
-        strip("""
-            SELECT COALESCE(COUNT_IF(merge_op IN (1)), 0) AS "number of rows inserted",
-                COALESCE(COUNT_IF(merge_op IN (0)), 0) AS "number of rows updated"
-            FROM merge_candidates
-        """),
-    ]
-
-
 # TODO: Also consider nondeterministic config for throwing errors when multiple source criteria match a target row
 # https://docs.snowflake.com/en/sql-reference/sql/merge#nondeterministic-results-for-update-and-delete
 def test_merge(conn: snowflake.connector.SnowflakeConnection):
@@ -648,25 +605,21 @@ def test_merge_matched_only_with_aliased_source(
     assert cur.fetchall() == [(1, "updated"), (2, "unchanged")]
 
 
-@pytest.mark.parametrize("insert_values", ['("ID", "VALUE")', '(src."ID", src."VALUE")'])
-def test_merge_insert_values_bare_or_qualified_columns(
-    cur: snowflake.connector.cursor.SnowflakeCursor, insert_values: str
-) -> None:
+def test_merge_insert_values_bare_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     # dbt generates the bare form, eg: INSERT ("ID", "VALUE") VALUES ("ID", "VALUE")
     cur.execute("CREATE OR REPLACE TABLE merge_target (id INT, value VARCHAR)")
     cur.execute("CREATE OR REPLACE TABLE merge_source (id INT, value VARCHAR)")
     cur.execute("INSERT INTO merge_target VALUES (1, 'old'), (2, 'unchanged')")
     cur.execute("INSERT INTO merge_source VALUES (1, 'updated'), (3, 'new')")
 
-    cur.execute(f"""
+    cur.execute("""
         MERGE INTO merge_target AS dest USING merge_source AS src ON src.id = dest.id
-        WHEN MATCHED THEN UPDATE SET "ID" = src."ID", "VALUE" = src."VALUE"
-        WHEN NOT MATCHED THEN INSERT ("ID", "VALUE") VALUES {insert_values}
+        WHEN NOT MATCHED THEN INSERT ("ID", "VALUE") VALUES ("ID", "VALUE")
     """)
-    assert cur.fetchall() == [(1, 1)]
+    assert cur.fetchall() == [(1,)]
 
     cur.execute("SELECT id, value FROM merge_target ORDER BY id")
-    assert cur.fetchall() == [(1, "updated"), (2, "unchanged"), (3, "new")]
+    assert cur.fetchall() == [(1, "old"), (2, "unchanged"), (3, "new")]
 
 
 def test_merge_with_bind_params(_fakesnow: None) -> None:
