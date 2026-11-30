@@ -948,6 +948,53 @@ def test_view_definition_checks_case_in_the_view_schema(cur: snowflake.connector
     )
 
 
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        # a CTE's definition sees only the CTEs before it
+        (
+            'with c as (select id from customers), "customers" as (select id from c where id = 2) '
+            'select id from "customers"',
+            [(2,)],
+        ),
+        (
+            'with a as (select id from customers), "customers" as (select 99 as id) select id from a order by id',
+            [(1,), (2,)],
+        ),
+        # so a CTE named like a table reads the table
+        ('with "customers" as (select id from customers) select id from "customers" order by id', [(1,), (2,)]),
+    ],
+)
+def test_cte_definition_sees_only_earlier_ctes(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2)")
+
+    assert cur.execute(sql).fetchall() == rows
+
+
+def test_cte_named_like_a_quoted_table_reads_it(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "customers" (id int)')
+    cur.execute('insert into "customers" values (5)')
+
+    assert cur.execute('with customers as (select id from "customers") select id from customers').fetchall() == [(5,)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "merge into customers using (with local_cte as (select 1 as id) select id from local_cte) s "
+        "on customers.id = s.id when not matched then insert (id) values (s.id)",
+        "delete from customers using (with local_cte as (select 1 as id) select id from local_cte) s "
+        "where customers.id = s.id",
+    ],
+)
+def test_using_subquery_reads_its_own_cte(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    cur.execute("create table customers (id int)")
+    cur.execute('create table "local_cte" (x int)')
+
+    cur.execute(sql)
+
+
 def test_quoted_cte_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table customers (id int)")
 

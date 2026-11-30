@@ -160,16 +160,13 @@ def referenced_tables(expression: Expr) -> list[exp.Table]:
     if target := statement_target(expression):
         tables.append(target)
     if isinstance(expression, (exp.Delete, exp.Merge)):
-        # every USING entry, including those joined to a subquery, which aren't all in a scope
+        # each USING entry, and those joined to it, as a list of several is parsed as joins to the first;
+        # a subquery's own tables are in its scope
         using = expression.args.get("using")
-        ctes = (
-            {cte.alias for cte in with_.expressions}
-            if isinstance(with_ := expression.args.get("with_"), exp.With)
-            else set()
-        )
         seen = {id(t) for t in tables}
         for entry in using if isinstance(using, list) else [using] if isinstance(using, Expr) else []:
-            tables += [t for t in entry.find_all(exp.Table) if id(t) not in seen and t.name not in ctes]
+            joined = [entry, *(join.this for join in entry.args.get("joins") or [])]
+            tables += [t for t in joined if isinstance(t, exp.Table) and id(t) not in seen and not cte_named(t)]
 
     return [t for t in tables if isinstance(t.this, exp.Identifier) and not _is_information_schema_view(t)]
 
@@ -188,20 +185,40 @@ def miscased_cte_reference(expression: Expr) -> tuple[exp.Table, bool] | None:
     whether Snowflake binds it to a CTE (rather than a table).
     """
     for table in expression.find_all(exp.Table):
-        if not isinstance(table.this, exp.Identifier) or table.args.get("db") or table.args.get("catalog"):
-            continue
-        snowflake_cte = duckdb_cte = None
-        node: Expr | None = table
-        while (node := node.parent) and snowflake_cte is None:
-            if not isinstance(with_ := node.args.get("with_"), exp.With):
-                continue
-            for cte in with_.expressions:
-                if duckdb_cte is None and cte.alias.upper() == table.name.upper():
-                    duckdb_cte = cte
-                if snowflake_cte is None and cte.alias == table.name:
-                    snowflake_cte = cte
-        if duckdb_cte is not snowflake_cte:
+        if (snowflake_cte := cte_named(table)) is not cte_named(table, ignore_case=True):
             return table, snowflake_cte is not None
+    return None
+
+
+def cte_named(table: exp.Table, *, ignore_case: bool = False) -> exp.CTE | None:
+    """The CTE a table reference names, or None when it names a table.
+
+    It's the innermost CTE so named that the reference can see: a CTE's definition sees the CTEs
+    before it, and itself too when the WITH is RECURSIVE, and the query after the WITH sees them all.
+    A statement's target is never a CTE.
+    """
+    statement = table.parent.parent if isinstance(table.parent, exp.Schema) else table.parent
+    if (
+        not isinstance(table.this, exp.Identifier)
+        or table.args.get("db")
+        or table.args.get("catalog")
+        or (statement is not None and statement_target(statement) is table)
+    ):
+        return None
+    name = table.name.upper() if ignore_case else table.name
+    child: Expr = table
+    node = table.parent
+    while node is not None:
+        if isinstance(node, exp.With) and isinstance(child, exp.CTE) and child.index is not None:
+            ctes = node.expressions[: child.index + (1 if node.args.get("recursive") else 0)]
+        elif isinstance(with_ := node.args.get("with_"), exp.With) and child is not with_:
+            ctes = with_.expressions
+        else:
+            ctes = []
+        for cte in ctes:
+            if (cte.alias.upper() if ignore_case else cte.alias) == name:
+                return cte
+        child, node = node, node.parent
     return None
 
 

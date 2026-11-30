@@ -159,7 +159,9 @@ class SessionCatalog:
             folded = (location[0].upper(), location[1].upper(), name.upper())
             found += [logical for logical in live if tuple(part.upper() for part in logical) == folded]
             found += self._store.permanent_relations_ignoring_case(*location, name)
-        if not found or resolved.logical_name in found:
+            if resolved.logical_name in found:
+                return
+        if not found:
             return
 
         self._raise_not_found(table, database, schema, kind, schema_exists=self._store.schema_exists(database, schema))
