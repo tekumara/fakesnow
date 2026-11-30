@@ -406,7 +406,7 @@ def miscased_column(expression: Expr, table_columns: Callable[[exp.Table], Seque
                     node,
                     levels(node, scope),
                     aliases_first=_bare_order_column(node, scope.expression),
-                    alias_fallback=_alias_fallback(node, scope.expression),
+                    alias_fallback=_alias_fallback(node, scope.expression, columns_of),
                     writes=writes,
                 )
                 if judged:
@@ -558,7 +558,7 @@ def _bare_order_column(column: exp.Column, query: Expr) -> bool:
     )
 
 
-def _alias_fallback(column: exp.Column, query: Expr) -> bool:
+def _alias_fallback(column: exp.Column, query: Expr, columns_of: ColumnsOf) -> bool:
     """Whether DuckDB may bind a column to a select alias even though a table column matches it.
 
     It does so only in HAVING, for a column that isn't grouped by and isn't an aggregate's input
@@ -572,24 +572,32 @@ def _alias_fallback(column: exp.Column, query: Expr) -> bool:
     aggregate = column.find_ancestor(exp.AggFunc, exp.WithinGroup, exp.Filter, exp.Select)
     if clause.arg_key != "having" or not isinstance(aggregate, exp.Select):
         return False
-    return column.name.upper() not in _grouped_columns(query)
+    return column.name.upper() not in _grouped_columns(query, columns_of)
 
 
-def _grouped_columns(query: Expr) -> set[str]:
-    """The names, upper-cased, of the bare columns a query groups by, directly, by ordinal, or in
-    ROLLUP, CUBE or GROUPING SETS. Not GROUP BY ALL or an expression, eg: id + 0, which DuckDB doesn't
-    treat as grouping the column."""
+def _grouped_columns(query: Expr, columns_of: ColumnsOf) -> set[str]:
+    """The names, upper-cased, of the bare columns a query groups by: directly, by ordinal (into the select
+    list, with its stars expanded), in ROLLUP, CUBE or GROUPING SETS, or with an empty COLLATE. Not GROUP
+    BY ALL, an expression, eg: id + 0, or another collation, which DuckDB doesn't treat as grouping it."""
     group = query.args.get("group")
-    if not isinstance(group, exp.Group):
+    if not isinstance(group, exp.Group) or not isinstance(query, exp.Select):
         return set()
     names: set[str] = set()
+    projection = _projection(query, columns_of)
 
-    def add(item: Expr | None) -> None:
-        while isinstance(item, exp.Paren):
+    def add(item: Expr | None, *, ordinal: bool = True) -> None:
+        while isinstance(item, exp.Paren) or (
+            isinstance(item, exp.Collate) and isinstance(item.expression, exp.Literal) and item.expression.name == ""
+        ):
             item = item.this
-        if isinstance(item, exp.Literal) and item.is_int and isinstance(query, exp.Select):
-            selected = seq_get(query.expressions, int(item.name) - 1)
-            add(selected.this if isinstance(selected, exp.Alias) else selected)
+        if ordinal and isinstance(item, exp.Literal) and item.is_int:
+            # an ordinal names a select item once: a constant there isn't another ordinal
+            position = int(item.name)
+            selected = projection[position - 1] if 0 < position <= len(projection) else None
+            if isinstance(selected, str):
+                names.add(selected.upper())
+            elif selected is not None:
+                add(selected.this if isinstance(selected, exp.Alias) else selected, ordinal=False)
         elif isinstance(item, exp.Column):
             names.add(item.name.upper())
         elif isinstance(item, (exp.Rollup, exp.Cube, exp.GroupingSets, exp.Tuple)):
@@ -602,6 +610,23 @@ def _grouped_columns(query: Expr) -> set[str]:
             for item in items:
                 add(item)
     return names
+
+
+def _projection(select: exp.Select, columns_of: ColumnsOf) -> list[Expr | str | None]:
+    """A select list with its stars expanded into the column names they select, so that an ordinal can
+    be resolved. A column a star replaces is None, and so is everything from a star that can't be expanded."""
+    projection: list[Expr | str | None] = []
+    for item in select.expressions:
+        star = item if isinstance(item, exp.Star) else item.this if isinstance(item, exp.Column) else None
+        if not isinstance(star, exp.Star):
+            projection.append(item)
+            continue
+        if (expanded := _star_columns(select, item, columns_of, frozenset())) is None:
+            # the positions of whatever follows aren't known
+            return projection + [None] * len(select.expressions)
+        replaced = {alias.alias for alias in star.args.get("replace") or [] if isinstance(alias, exp.Alias)}
+        projection += [None if name in replaced else name for name in expanded]
+    return projection
 
 
 def _star_sources(star: exp.Star, sources: Sources) -> Sources:

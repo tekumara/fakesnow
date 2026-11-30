@@ -2094,6 +2094,36 @@ def test_having_column_grouped_in_other_forms_beside_an_alias_in_other_case(
     assert cur.fetchall() == [(2, -2), (3, -3)]
 
 
+@pytest.mark.parametrize("constant", ["1", "2"])
+def test_group_by_ordinal_of_a_constant(cur: snowflake.connector.cursor.SnowflakeCursor, constant: str):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2), (3)")
+
+    # the constant an ordinal names isn't itself an ordinal
+    cur.execute(f"select {constant}, id from customers group by 1, 2 having id > 1 order by 2")
+    assert cur.fetchall() == [(int(constant), 2), (int(constant), 3)]
+
+
+def test_having_column_grouped_by_ordinal_of_a_star(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1), (2), (3)")
+
+    cur.execute('select *, -id as "id" from customers group by 1 having id > 1 order by 1')
+    assert cur.fetchall() == [(2, -2), (3, -3)]
+
+
+@pytest.mark.parametrize("group_by", ["id collate ''", "collate(id, '')"])
+def test_having_column_grouped_with_empty_collation(cur: snowflake.connector.cursor.SnowflakeCursor, group_by: str):
+    cur.execute("create table customers (id varchar)")
+    cur.execute("insert into customers values ('a'), ('b'), ('c')")
+
+    cur.execute(
+        f"""select id, case id when 'a' then 'z' when 'b' then 'y' else 'x' end as "id" from customers
+        group by {group_by} having id > 'a' order by 1"""
+    )
+    assert cur.fetchall() == [("b", "y"), ("c", "x")]
+
+
 @pytest.mark.parametrize(
     "sql",
     [
