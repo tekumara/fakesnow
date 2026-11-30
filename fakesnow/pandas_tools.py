@@ -369,7 +369,8 @@ def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str,
         # don't jsonify string
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
-    escaped_cols = ",".join(_quote(col) if quote_identifiers else col for col in columns)
+    # columns are resolved to the target's names above, so quote them even with quote_identifiers=False
+    escaped_cols = ",".join(_quote(col) for col in columns)
     duck_conn.execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM df")
 
     return duck_conn.fetchall()[0][0]

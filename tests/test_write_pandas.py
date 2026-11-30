@@ -1155,6 +1155,17 @@ def test_write_pandas_unquoted_column_requires_valid_identifier(conn: snowflake.
         )
 
 
+def test_write_pandas_unquoted_column_names_reserved_by_duckdb(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        df = pd.DataFrame({"pivot": [1], "semi": [2]})
+        snowflake.connector.pandas_tools.write_pandas(
+            conn, df, "EXAMPLE", auto_create_table=True, quote_identifiers=False
+        )
+
+        cur.execute("select pivot, semi from example")
+        assert cur.fetchall() == [(1, 2)]
+
+
 def test_write_pandas_overwrite_quoted_table_name(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute('create table "my-table" (ID int)')
