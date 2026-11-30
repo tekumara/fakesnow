@@ -2143,6 +2143,26 @@ def test_group_by_ordinal_of_a_filtered_star_is_not_supported(
     assert "not implemented" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'select q."ID" from (select (select * from s) as "id", 7 as "ID") q',
+        'select q."ID" from (select (select s.* from s) as "id", 7 as "ID") q',
+        'with q as (select (select * from s) as "id", 7 as "ID") select q."ID" from q',
+    ],
+)
+def test_scalar_subquery_star_is_one_column_of_its_query(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    cur.execute("create table s (value int)")
+    cur.execute("insert into s values (42)")
+
+    # fakesnow-specific: the subquery's * is a single column, "id", so the query still has columns "id" and
+    # "ID". Snowflake selects 7; DuckDB can't tell them apart, so fakesnow refuses rather than return 42
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
 @pytest.mark.parametrize("group_by", ["id collate ''", "collate(id, '')"])
 def test_having_column_grouped_with_empty_collation(cur: snowflake.connector.cursor.SnowflakeCursor, group_by: str):
     cur.execute("create table customers (id varchar)")

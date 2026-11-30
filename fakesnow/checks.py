@@ -647,10 +647,16 @@ def _plain_star(item: Expr, *, renames: bool = False) -> exp.Star | None:
 
 
 def _has_star(item: Expr) -> bool:
-    """Whether a select item expands a star, eg: * LIKE 'v%', other than as a function's argument, eg: COUNT(*)."""
+    """Whether a select item expands a star, eg: * LIKE 'v%', other than as a function's argument, eg: COUNT(*),
+    or inside a nested query, eg: a scalar subquery's SELECT *, which is a single column of this query."""
     for star in item.find_all(exp.Star):
         node: Expr | None = star
-        while node is not None and node is not item and not isinstance(node.parent, exp.Func):
+        while (
+            node is not None
+            and node is not item
+            and not isinstance(node.parent, exp.Func)
+            and not isinstance(node, exp.Query)
+        ):
             node = node.parent
         if node is item:
             return True
