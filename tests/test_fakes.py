@@ -703,6 +703,23 @@ def test_json_path_key_reserved_by_snowflake(cur: snowflake.connector.cursor.Sno
     assert cur.fetchall() == [("1",)]
 
 
+def test_create_table_as_star_from_name_reserved_by_duckdb(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table pivot (semi int)")
+    cur.execute("insert into pivot values (1)")
+    cur.execute("create table copied (anti int) as select * from pivot")
+    cur.execute("select anti from copied")
+    assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("name", ["NULL", "QUALIFY"])
+def test_create_table_as_star_from_quoted_reserved_column(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    cur.execute(f'create table source ("{name}" int)')
+    cur.execute("insert into source values (7)")
+    cur.execute("create table copied (x int) as select * from source")
+    cur.execute("select x from copied")
+    assert cur.fetchall() == [(7,)]
+
+
 @pytest.mark.parametrize("name", ["group", "order"])
 def test_unquoted_temporary_table_name_reserved_by_snowflake(
     cur: snowflake.connector.cursor.SnowflakeCursor, name: str
@@ -717,6 +734,25 @@ def test_unquoted_temporary_view_name_reserved_by_snowflake(cur: snowflake.conne
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute(f"create temporary view {name} as select 1 as x")
     assert "001003 (42000)" in str(excinfo.value)
+
+
+def test_create_table_as_star_from_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "GROUP" (x int)')
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("create table copied (y int) as select * from group")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+def test_create_table_as_star_from_alias_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("create table copied (y int) as select * from (select 1 as x) as order")
+    assert "001003 (42000)" in str(excinfo.value)
+
+
+def test_create_table_as_star_from_missing_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("create table copied (y int) as select * from missing")
+    assert "002003 (42S02)" in str(excinfo.value)
 
 
 def test_timestamp_ltz_with_precision(cur: snowflake.connector.cursor.SnowflakeCursor):

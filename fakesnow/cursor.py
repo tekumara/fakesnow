@@ -509,7 +509,16 @@ class FakeSnowflakeCursor:
             self._conn._in_transaction = False
 
         bound = self._conn.catalog.prepare(transformed, self._conn.database, self._conn.schema)
-        transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
+        try:
+            # CREATE TABLE ... AS SELECT * runs DuckDB's DESCRIBE on the query
+            transformed = bound.expression.transform(
+                lambda e: transforms.create_table_as(e, self._duck_conn), copy=False
+            )
+        except duckdb.ParserException as e:
+            raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=1003, sqlstate="42000") from e
+        except duckdb.CatalogException as e:
+            msg = cast(str, e.args[0]).split("\n")[0]
+            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=2003, sqlstate="42S02") from e
         cmd = expr.key_command(transformed)
 
         sql = transformed.sql(dialect=FakesnowDuckDB)
