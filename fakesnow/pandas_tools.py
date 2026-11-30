@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from duckdb import DuckDBPyConnection
+from snowflake.connector.pandas_tools import build_location_helper
 
 from fakesnow.conn import FakeSnowflakeConnection
 
@@ -89,8 +90,9 @@ def write_pandas(
     use_logical_type: bool | None = None,
     **kwargs: Any,
 ) -> WritePandasResult:
-    # qualify the name like the connector's qualify_name: each part is quoted, or none are
-    name = ".".join(_quote(p) if quote_identifiers else p for p in (database, schema, table_name) if p is not None)
+    # qualify the name as the installed connector does: connector 5 quotes each part, doubling any embedded quotes,
+    # while connector 4 adds quotes to a part only where it doesn't already start or end with one
+    name = build_location_helper(database, schema, table_name, quote_identifiers)
 
     if auto_create_table:
         cols = [

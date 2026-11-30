@@ -13,6 +13,8 @@ import snowflake.connector.pandas_tools
 
 from tests.utils import indent
 
+CONNECTOR_4 = int(snowflake.connector.__version__.split(".")[0]) < 5
+
 
 def test_write_pandas_auto_create(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
@@ -411,6 +413,7 @@ def test_write_pandas_quoted_table_name(conn: snowflake.connector.SnowflakeConne
         assert cur.fetchall() == [(1,)]
 
 
+@pytest.mark.skipif(CONNECTOR_4, reason="connector 4 adds quotes to a name only where it lacks them")
 def test_write_pandas_already_quoted_table_name(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute('create table "my-table" (ID int)')
@@ -426,6 +429,7 @@ def test_write_pandas_already_quoted_table_name(conn: snowflake.connector.Snowfl
         assert cur.fetchall() == []
 
 
+@pytest.mark.skipif(CONNECTOR_4, reason="connector 4 doesn't double a quote inside a name")
 def test_write_pandas_table_name_with_double_quote(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         df = pd.DataFrame({"ID": [1]})
