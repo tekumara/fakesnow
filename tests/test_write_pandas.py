@@ -536,7 +536,16 @@ def test_write_pandas_unquoted_table_name_reserved_by_snowflake(conn: snowflake.
 
 
 @pytest.mark.parametrize(
-    "name", ["table(1)", "db1.schema1.example.x", "example at(offset => -60)", "identifier('example')"]
+    "name",
+    [
+        "table(1)",
+        "db1.schema1.example.x",
+        "example at(offset => -60)",
+        pytest.param(
+            "identifier('example')",
+            marks=pytest.mark.skipif(CONNECTOR_4, reason="connector 4 quotes a name containing a single quote"),
+        ),
+    ],
 )
 def test_write_pandas_table_name_must_be_a_name(conn: snowflake.connector.SnowflakeConnection, name: str):
     with conn.cursor() as cur:
