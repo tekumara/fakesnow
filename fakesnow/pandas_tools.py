@@ -5,10 +5,12 @@ import struct
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+import sqlglot
 from duckdb import DuckDBPyConnection
+from snowflake.connector.errors import ProgrammingError
 from snowflake.connector.pandas_tools import build_location_helper
 from sqlglot import exp
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, TokenError
 
 from fakesnow.conn import FakeSnowflakeConnection
 from fakesnow.dialect import syntax_error
@@ -97,6 +99,7 @@ def write_pandas(
     # qualify the name as the installed connector does: connector 5 quotes each part, doubling any embedded quotes,
     # while connector 4 adds quotes to a part only where it doesn't already start or end with one
     name = build_location_helper(database, schema, table_name, quote_identifiers)
+    table = _parse_table(name)
 
     if auto_create_table:
         cols = [
@@ -113,7 +116,7 @@ def write_pandas(
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    count = _insert_df(conn._duck_conn, df, _duckdb_target(conn, name))  # noqa: SLF001
+    count = _insert_df(conn._duck_conn, df, _duckdb_target(conn, table))  # noqa: SLF001
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
@@ -122,12 +125,19 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
-def _duckdb_target(conn: FakeSnowflakeConnection, name: str) -> str:
-    """The DuckDB table an INSERT into name writes to, which is a temporary table if one shadows it."""
+def _parse_table(name: str) -> exp.Table:
+    """Parse a qualified name as Snowflake would, so a name that isn't valid unquoted, such as my-table, fails."""
     try:
-        table = exp.to_table(name, dialect="snowflake")
+        return sqlglot.parse_one(name, read="snowflake", into=exp.Table)
     except ParseError as error:
         raise syntax_error(error) from None
+    except TokenError as error:
+        # an unbalanced quote, such as connector 4 leaves in a"b
+        raise ProgrammingError(msg=str(error), errno=1003, sqlstate="42000") from None
+
+
+def _duckdb_target(conn: FakeSnowflakeConnection, table: exp.Table) -> str:
+    """The DuckDB table an INSERT into table writes to, which is a temporary table if one shadows it."""
     insert = exp.Insert(this=table.transform(upper_case_unquoted_identifiers))
     bound = conn.catalog.prepare(insert, conn.database, conn.schema)
     return bound.expression.this.sql(dialect="duckdb")

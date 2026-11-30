@@ -442,6 +442,15 @@ def test_write_pandas_already_quoted_table_name_connector_4(conn: snowflake.conn
         assert cur.fetchall() == [(1,)]
 
 
+@pytest.mark.skipif(not CONNECTOR_4, reason="connector 5 doubles a quote inside a name")
+def test_write_pandas_table_name_with_double_quote_connector_4(conn: snowflake.connector.SnowflakeConnection):
+    df = pd.DataFrame({"ID": [1]})
+    # connector 4 quotes a"b as "a"b", which isn't a valid name
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        snowflake.connector.pandas_tools.write_pandas(conn, df, 'a"b')
+    assert excinfo.value.errno == 1003
+
+
 @pytest.mark.skipif(CONNECTOR_4, reason="connector 4 doesn't double a quote inside a name")
 def test_write_pandas_table_name_with_double_quote(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
@@ -488,6 +497,25 @@ def test_write_pandas_unquoted_column_name_lands_in_upper_case_column(conn: snow
         cur.execute('select "ID" from example')
 
         assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize(
+    ("name", "quoted"),
+    [("my-table", '"my-table"'), ("my table", '"my table"'), ('my"table', '"my""table"'), ("qualify", '"QUALIFY"')],
+)
+def test_write_pandas_unquoted_table_name_must_be_valid(
+    conn: snowflake.connector.SnowflakeConnection, name: str, quoted: str
+):
+    with conn.cursor() as cur:
+        cur.execute(f"create table {quoted} (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, name, quote_identifiers=False)
+        assert excinfo.value.errno == 1003
+
+        cur.execute(f"select * from {quoted}")
+        assert cur.fetchall() == []
 
 
 def test_write_pandas_temporary_table(conn: snowflake.connector.SnowflakeConnection):
