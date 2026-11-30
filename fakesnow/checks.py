@@ -582,51 +582,79 @@ def _grouped_columns(query: Expr, columns_of: ColumnsOf) -> set[str]:
     group = query.args.get("group")
     if not isinstance(group, exp.Group) or not isinstance(query, exp.Select):
         return set()
-    names: set[str] = set()
     projection = _projection(query, columns_of)
-
-    def add(item: Expr | None, *, ordinal: bool = True) -> None:
-        while isinstance(item, exp.Paren) or (
-            isinstance(item, exp.Collate) and isinstance(item.expression, exp.Literal) and item.expression.name == ""
-        ):
-            item = item.this
-        if ordinal and isinstance(item, exp.Literal) and item.is_int:
-            # an ordinal names a select item once: a constant there isn't another ordinal
+    names: set[str] = set()
+    # the GROUP BY as written, walked without recursion: an item an ordinal selects is only looked at,
+    # never walked, so a constant in it isn't taken for another ordinal
+    pending: list[Expr] = [
+        item
+        for key in ("expressions", "rollup", "cube", "grouping_sets")
+        # eg: WITH ROLLUP is a flag rather than a list
+        if isinstance(items := group.args.get(key), list)
+        for item in items
+    ]
+    while pending:
+        item = _ungrouped(pending.pop())
+        if isinstance(item, (exp.Rollup, exp.Cube, exp.GroupingSets, exp.Tuple)):
+            pending += item.expressions
+            continue
+        if isinstance(item, exp.Literal) and item.is_int:
             position = int(item.name)
             selected = projection[position - 1] if 0 < position <= len(projection) else None
+            item = _ungrouped(selected.this if isinstance(selected, exp.Alias) else selected)
             if isinstance(selected, str):
                 names.add(selected.upper())
-            elif selected is not None:
-                add(selected.this if isinstance(selected, exp.Alias) else selected, ordinal=False)
-        elif isinstance(item, exp.Column):
+        if isinstance(item, exp.Column):
             names.add(item.name.upper())
-        elif isinstance(item, (exp.Rollup, exp.Cube, exp.GroupingSets, exp.Tuple)):
-            for inner in item.expressions:
-                add(inner)
-
-    for key in ("expressions", "rollup", "cube", "grouping_sets"):
-        # eg: WITH ROLLUP is a flag rather than a list
-        if isinstance(items := group.args.get(key), list):
-            for item in items:
-                add(item)
     return names
+
+
+def _ungrouped(item: Expr | str | None) -> Expr | None:
+    """A GROUP BY item without the parentheses and empty COLLATE that DuckDB looks through."""
+    while isinstance(item, exp.Paren) or (
+        isinstance(item, exp.Collate) and isinstance(item.expression, exp.Literal) and item.expression.name == ""
+    ):
+        item = item.this
+    return item if isinstance(item, Expr) else None
 
 
 def _projection(select: exp.Select, columns_of: ColumnsOf) -> list[Expr | str | None]:
     """A select list with its stars expanded into the column names they select, so that an ordinal can
-    be resolved. A column a star replaces is None, and so is everything from a star that can't be expanded."""
+    be resolved. A column a star replaces is None, and so is everything from a star that can't be expanded,
+    eg: one with ILIKE or LIKE."""
     projection: list[Expr | str | None] = []
     for item in select.expressions:
-        star = item if isinstance(item, exp.Star) else item.this if isinstance(item, exp.Column) else None
-        if not isinstance(star, exp.Star):
+        star = _plain_star(item, renames=True)
+        if star is None and not _has_star(item):
             projection.append(item)
             continue
-        if (expanded := _star_columns(select, item, columns_of, frozenset())) is None:
+        if star is None or (expanded := _star_columns(select, item, columns_of, frozenset(), renames=True)) is None:
             # the positions of whatever follows aren't known
             return projection + [None] * len(select.expressions)
         replaced = {alias.alias for alias in star.args.get("replace") or [] if isinstance(alias, exp.Alias)}
         projection += [None if name in replaced else name for name in expanded]
     return projection
+
+
+def _plain_star(item: Expr, *, renames: bool = False) -> exp.Star | None:
+    """The star a select item is, eg: * or t.*, with at most EXCLUDE and REPLACE, which are modelled, and
+    RENAME when `renames`, eg: for ordinals, which select a renamed column as it is."""
+    star = item if isinstance(item, exp.Star) else item.this if isinstance(item, exp.Column) else None
+    modelled = ("except_", "replace", "rename") if renames else ("except_", "replace")
+    if not isinstance(star, exp.Star) or any(value for key, value in star.args.items() if key not in modelled):
+        return None
+    return star
+
+
+def _has_star(item: Expr) -> bool:
+    """Whether a select item expands a star, eg: * LIKE 'v%', other than as a function's argument, eg: COUNT(*)."""
+    for star in item.find_all(exp.Star):
+        node: Expr | None = star
+        while node is not None and node is not item and not isinstance(node.parent, exp.Func):
+            node = node.parent
+        if node is item:
+            return True
+    return False
 
 
 def _star_sources(star: exp.Star, sources: Sources) -> Sources:
@@ -830,8 +858,8 @@ def _query_columns(
     elif isinstance(query, exp.Select):
         known = []
         for item in query.expressions:
-            if isinstance(item, exp.Star) or (isinstance(item, exp.Column) and isinstance(item.this, exp.Star)):
-                expanded = _star_columns(query, item, columns_of, visiting)
+            if _has_star(item):
+                expanded = _star_columns(query, item, columns_of, visiting) if _plain_star(item) is not None else None
                 if expanded is None:
                     known = None
                     break
@@ -843,10 +871,14 @@ def _query_columns(
     return _renamed(known, alias)
 
 
-def _star_columns(select: exp.Select, star: Expr, columns_of: ColumnsOf, visiting: frozenset[int]) -> list[str] | None:
-    """The columns a SELECT's * or qualified x.* expands to, or None when they aren't known."""
-    bare = star if isinstance(star, exp.Star) else star.this
-    if bare.args.get("rename"):
+def _star_columns(
+    select: exp.Select, star: Expr, columns_of: ColumnsOf, visiting: frozenset[int], *, renames: bool = False
+) -> list[str] | None:
+    """The columns a SELECT's * or qualified x.* expands to, or None when they aren't known. With
+    `renames`, a RENAME is allowed and the columns keep the names they're selected by."""
+    bare = _plain_star(star, renames=renames)
+    if bare is None:
+        # eg: ILIKE, LIKE, or RENAME but for ordinals, which aren't modelled
         return None
     entries = [from_.this] if isinstance(from_ := select.args.get("from_"), exp.From) else []
     entries += [join.this for join in select.args.get("joins") or []]

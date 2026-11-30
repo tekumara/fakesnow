@@ -2112,6 +2112,37 @@ def test_having_column_grouped_by_ordinal_of_a_star(cur: snowflake.connector.cur
     assert cur.fetchall() == [(2, -2), (3, -3)]
 
 
+def test_group_by_ordinal_of_a_tuple_with_a_constant(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int, v int)")
+    cur.execute("insert into customers values (1, 10), (2, 20), (3, 30)")
+
+    # the ordinal 3 selects the tuple, whose 3 isn't another ordinal
+    cur.execute("select *, (3, id) as pair from customers group by 1, 2, 3 having pair is not null order by 1")
+    assert [row[:2] for row in cur.fetchall()] == [(1, 10), (2, 20), (3, 30)]
+
+
+def test_having_column_grouped_by_ordinal_of_a_renaming_star(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table customers (id int, v int)")
+    cur.execute("insert into customers values (1, 10), (2, 20), (3, 30)")
+
+    cur.execute('select * rename (v as w), -id as "id" from customers group by 1, 2 having id > 1 order by 1')
+    assert cur.fetchall() == [(2, 20, -2), (3, 30, -3)]
+
+
+@pytest.mark.parametrize("star", ["* ilike 'v%'", "* like 'v%'"])
+def test_group_by_ordinal_of_a_filtered_star_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, star: str
+):
+    cur.execute("create table customers (id int, v int)")
+
+    # fakesnow-specific: which column the ordinal groups by isn't worked out, so whether DuckDB binds id to
+    # the column or the alias "id" isn't known. Snowflake fails with 000979, as V, not ID, is grouped by
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(f'select {star}, -max(id) as "id" from customers group by 1 having id > 1')
+
+    assert "not implemented" in str(excinfo.value)
+
+
 @pytest.mark.parametrize("group_by", ["id collate ''", "collate(id, '')"])
 def test_having_column_grouped_with_empty_collation(cur: snowflake.connector.cursor.SnowflakeCursor, group_by: str):
     cur.execute("create table customers (id varchar)")
