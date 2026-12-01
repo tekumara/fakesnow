@@ -7,8 +7,9 @@ from sqlglot.dialects.duckdb import DuckDB
 from sqlglot.errors import ParseError
 
 # Snowflake rejects these as unquoted table, column and alias names, and so does DuckDB unless they're quoted.
-# sqlglot quotes them for DuckDB, which would accept them, so never quote them. WINDOW isn't here: Snowflake accepts
-# it as a name although its documentation lists it as reserved.
+# sqlglot quotes them for DuckDB, which would accept them, so never quote them. Some other words Snowflake's
+# documentation lists as reserved, such as WINDOW, CASE and JOIN, aren't here: Snowflake accepts them as table and
+# column names in CREATE TABLE.
 SNOWFLAKE_REJECTED_UNQUOTED_NAMES = {
     "by",
     "check",
