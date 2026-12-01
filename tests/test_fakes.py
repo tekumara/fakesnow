@@ -815,20 +815,22 @@ def test_insert_target_name_is_case_sensitive(cur: snowflake.connector.cursor.Sn
     )
 
 
-def test_insert_target_does_not_fall_back_to_public(cur: snowflake.connector.cursor.SnowflakeCursor):
+@pytest.mark.xfail(
+    reason="Snowflake looks up an INSERT target along SEARCH_PATH and inserts into PUBLIC.CUSTOMERS, "
+    "fakesnow looks it up in the current schema only and fails with 002003 Table 'CUSTOMERS'",
+    raises=ProgrammingError,
+    strict=True,
+)
+def test_insert_target_falls_back_to_public(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create schema db1.public")
     cur.execute("create table db1.public.customers (id int)")
     cur.execute('create table db1.schema1."customers" (id int)')
     cur.execute("use schema db1.schema1")
 
-    # a DML target is qualified with the current schema, it isn't looked up along SEARCH_PATH
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("insert into customers values (42)")
+    cur.execute("insert into customers values (42)")
 
-    assert "002003 (42S02): SQL compilation error:\nTable 'CUSTOMERS' does not exist or not authorized." in str(
-        excinfo.value
-    )
-    assert cur.execute("select * from db1.public.customers").fetchall() == []
+    assert cur.execute("select * from db1.public.customers").fetchall() == [(42,)]
+    assert cur.execute('select * from db1.schema1."customers"').fetchall() == []
 
 
 def test_view_definition_does_not_fall_back_to_public(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -841,8 +843,9 @@ def test_view_definition_does_not_fall_back_to_public(cur: snowflake.connector.c
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute("create view customer_view as select * from customers")
 
-    assert "002003 (42S02): SQL compilation error:\nObject 'CUSTOMERS' does not exist or not authorized." in str(
-        excinfo.value
+    assert (
+        "002003 (42S02): SQL compilation error:\nObject 'DB1.SCHEMA1.CUSTOMERS' does not exist or not authorized."
+        in str(excinfo.value)
     )
 
 
@@ -887,32 +890,37 @@ def test_merge_is_unaffected_by_a_table_named_merge_candidates(cur: snowflake.co
     assert cur.execute("select * from customers").fetchall() == [(1, "new")]
 
 
-def test_truncate_target_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+@pytest.mark.parametrize("sql", ["truncate table customers", "truncate customers", "truncate table schema1.customers"])
+def test_truncate_target_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     cur.execute('create table "customers" (id int)')
     cur.execute('insert into "customers" values (1)')
 
+    # Snowflake names TRUNCATE's target with its database and schema, however it's written
     with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("truncate table customers")
+        cur.execute(sql)
 
-    assert "002003 (42S02): SQL compilation error:\nTable 'CUSTOMERS' does not exist or not authorized." in str(
-        excinfo.value
+    assert (
+        "002003 (42S02): SQL compilation error:\nTable 'DB1.SCHEMA1.CUSTOMERS' does not exist or not authorized."
+        in str(excinfo.value)
     )
     assert cur.execute('select * from "customers"').fetchall() == [(1,)]
 
 
-def test_copy_into_target_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path):
+@pytest.mark.parametrize("target", ["customers", "schema1.customers"])
+def test_copy_into_target_name_is_case_sensitive(
+    cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path, target: str
+):
     source = tmp_path / "customers.csv"
     source.write_text("1\n")
     cur.execute('create table "customers" (id int)')
     cur.execute("create stage customer_stage")
     cur.execute(f"put 'file://{source}' @customer_stage")
 
+    # COPY INTO has its own error, which names the target as written
     with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("copy into customers from @customer_stage")
+        cur.execute(f"copy into {target} from @customer_stage")
 
-    assert "002003 (42S02): SQL compilation error:\nTable 'CUSTOMERS' does not exist or not authorized." in str(
-        excinfo.value
-    )
+    assert f"001757 (42601): SQL compilation error:\nTable '{target.upper()}' does not exist" in str(excinfo.value)
     assert cur.execute('select * from "customers"').fetchall() == []
 
 
@@ -940,11 +948,13 @@ def test_view_definition_checks_case_in_the_view_schema(cur: snowflake.connector
     cur.execute("create table db1.schema1.customers (id int)")
     cur.execute("use schema db1.schema1")
 
+    # Snowflake names a table a view's definition names with its database and schema
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute("create view other.customer_view as select * from customers")
 
-    assert "002003 (42S02): SQL compilation error:\nObject 'CUSTOMERS' does not exist or not authorized." in str(
-        excinfo.value
+    assert (
+        "002003 (42S02): SQL compilation error:\nObject 'DB1.OTHER.CUSTOMERS' does not exist or not authorized."
+        in str(excinfo.value)
     )
 
 
@@ -1037,6 +1047,51 @@ def test_nested_cte_named_in_other_case_is_not_supported(cur: snowflake.connecto
     assert "not implemented" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "table,sql",
+    [
+        ("customers", "with customers as (select id from customers) select id from customers"),
+        ('"customers"', 'with "customers" as (select id from "customers") select id from "customers"'),
+        (
+            "customers",
+            "select * from (with customers as (select id from customers where id > 0) select id from customers)",
+        ),
+    ],
+)
+def test_cte_reading_its_own_name_is_an_invalid_recursive_cte(
+    cur: snowflake.connector.cursor.SnowflakeCursor, table: str, sql: str
+):
+    cur.execute(f"create table {table} (id int)")
+
+    # a CTE's definition sees the CTE itself, so Snowflake takes it for a recursive CTE, not the table
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    name = table.strip('"') if table.startswith('"') else table.upper()
+    assert f"001100 (42601): SQL compilation error:\n'{name}' is an invalid Recursive CTE" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("table", [None, "c", '"c"'])
+def test_recursive_cte_without_recursive_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor, table: str):
+    if table:
+        cur.execute(f"create table {table} (n int)")
+        cur.execute(f"insert into {table} values (7)")
+
+    # fakesnow-specific: Snowflake takes c for a recursive CTE and returns 1, 2, 3, but DuckDB, without
+    # RECURSIVE, would read the table C or fail
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("with c(n) as (select 1 union all select n + 1 from c where n < 3) select n from c order by n")
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_cte_reading_a_table_named_in_other_case_reads_it(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "c" (n int)')
+    cur.execute('insert into "c" values (7)')
+
+    assert cur.execute('with c as (select n from "c") select n from c').fetchall() == [(7,)]
+
+
 def test_view_with_column_list_resolves_in_the_view_schema(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create schema db1.other")
     cur.execute('create table db1.other."customers" (id int)')
@@ -1046,8 +1101,9 @@ def test_view_with_column_list_resolves_in_the_view_schema(cur: snowflake.connec
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute("create view other.customer_view(x) as select * from customers")
 
-    assert "002003 (42S02): SQL compilation error:\nObject 'CUSTOMERS' does not exist or not authorized." in str(
-        excinfo.value
+    assert (
+        "002003 (42S02): SQL compilation error:\nObject 'DB1.OTHER.CUSTOMERS' does not exist or not authorized."
+        in str(excinfo.value)
     )
 
 

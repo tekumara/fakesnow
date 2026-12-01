@@ -123,6 +123,8 @@ class SessionCatalog:
         current_schema: str | None,
         *,
         kind: str = "Object",
+        qualified: bool = False,
+        copy_target: bool = False,
         allow_public_fallback: bool = True,
     ) -> None:
         """Refuse a table a statement reads or writes that only matches a relation under another case.
@@ -130,9 +132,10 @@ class SessionCatalog:
         Snowflake looks up an unquoted name upper-cased and a quoted one exactly, so `foo` and `"foo"` name
         different relations, where DuckDB matches a permanent relation regardless of case. A name that
         resolves to a temporary relation has already matched exactly. `kind` is how Snowflake names the
-        missing relation, eg: "Table" for an INSERT target. A statement's target, and a name in a view's
-        definition, is looked up in the current schema only, without SEARCH_PATH's fallback to PUBLIC,
-        see https://docs.snowflake.com/en/sql-reference/name-resolution
+        missing relation, eg: "Table" for an INSERT target, `qualified` whether it names it with its
+        database and schema, and `copy_target` whether it's a COPY INTO target, which has its own error.
+        Without `allow_public_fallback`, an unqualified name is looked up without SEARCH_PATH's fallback
+        to PUBLIC, see https://docs.snowflake.com/en/sql-reference/name-resolution
         """
         live = self._store.live_temp_tables()
         resolved = self._resolve_table(
@@ -148,7 +151,9 @@ class SessionCatalog:
             # Snowflake's INFORMATION_SCHEMA and its views are named in upper case: fakesnow stands in for
             # them, so only one named in another case reaches here
             schema_exists = schema == "INFORMATION_SCHEMA"
-            self._raise_not_found(table, database, schema, kind, schema_exists=schema_exists)
+            self._raise_not_found(
+                table, database, schema, kind, schema_exists=schema_exists, qualified=qualified, copy_target=copy_target
+            )
 
         # where the name was looked up: an unqualified one along SEARCH_PATH, falling back to PUBLIC
         locations = [(database, schema)]
@@ -164,10 +169,26 @@ class SessionCatalog:
         if not found:
             return
 
-        self._raise_not_found(table, database, schema, kind, schema_exists=self._store.schema_exists(database, schema))
+        self._raise_not_found(
+            table,
+            database,
+            schema,
+            kind,
+            schema_exists=self._store.schema_exists(database, schema),
+            qualified=qualified,
+            copy_target=copy_target,
+        )
 
     def _raise_not_found(
-        self, table: exp.Table, database: str, schema: str, kind: str, *, schema_exists: bool
+        self,
+        table: exp.Table,
+        database: str,
+        schema: str,
+        kind: str,
+        *,
+        schema_exists: bool,
+        qualified: bool = False,
+        copy_target: bool = False,
     ) -> NoReturn:
         def name_sql(part: Expr | None, name: str) -> str:
             # a name written in the statement keeps its quoting, a current one is quoted unless upper case
@@ -175,14 +196,24 @@ class SessionCatalog:
                 part = exp.Identifier(this=name, quoted=not re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name))
             return part.sql(dialect="snowflake")
 
+        written = ".".join(part.sql(dialect="snowflake") for part in table.parts)
+        if copy_target:
+            # COPY INTO names its target as written, whichever part of it doesn't exist
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nTable '{written}' does not exist", errno=1757, sqlstate="42601"
+            )
+
         # like Snowflake, name the first part of the path that doesn't exist under its exact name
         database_sql = name_sql(table.args.get("catalog"), database)
+        schema_sql = f"{database_sql}.{name_sql(table.args.get('db'), schema)}"
         if not self._store.database_exists(database):
             kind, missing, sqlstate = "Database", database_sql, "02000"
         elif not schema_exists:
-            kind, missing, sqlstate = "Schema", f"{database_sql}.{name_sql(table.args.get('db'), schema)}", "02000"
+            kind, missing, sqlstate = "Schema", schema_sql, "02000"
+        elif qualified:
+            missing, sqlstate = f"{schema_sql}.{name_sql(table.this, table.name)}", "42S02"
         else:
-            missing, sqlstate = ".".join(part.sql(dialect="snowflake") for part in table.parts), "42S02"
+            missing, sqlstate = written, "42S02"
             if table.db and not table.catalog:
                 # Snowflake fills in the current database of a schema qualified name
                 missing = f"{database_sql}.{missing}"

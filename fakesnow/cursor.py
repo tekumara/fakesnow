@@ -393,15 +393,34 @@ class FakeSnowflakeCursor:
         if in_view and isinstance(view, exp.Table):
             database, schema = view.catalog or database, view.db or schema
 
+        if found_self := checks.self_referencing_cte(expression):
+            # Snowflake takes a CTE that reads itself for a recursive one, which DuckDB doesn't without RECURSIVE
+            table, cte = found_self
+            if not isinstance(cte.this, exp.Union):
+                # a recursive CTE is an anchor UNION ALL a recursive part
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=f"SQL compilation error:\n'{cte.alias}' is an invalid Recursive CTE",
+                    errno=1100,
+                    sqlstate="42601",
+                )
+            raise NotImplementedError(f"CTE {table.sql(dialect='snowflake')} that reads itself without RECURSIVE")
+
         for table in checks.referenced_tables(expression):
+            is_target = table is target
             self._conn.catalog.check_reference_case(
                 table,
                 database,
                 schema,
                 kind="Table"
-                if table is target and isinstance(expression, (exp.Insert, exp.Copy, exp.TruncateTable))
+                if is_target and isinstance(expression, (exp.Insert, exp.Copy, exp.TruncateTable))
                 else "Object",
-                allow_public_fallback=not (table is target or in_view),
+                # Snowflake names TRUNCATE's target, and a table a view's definition names, with its database and schema
+                qualified=in_view or (is_target and isinstance(expression, exp.TruncateTable)),
+                copy_target=is_target and isinstance(expression, exp.Copy),
+                # fakesnow looks up a statement's target in the current schema only, though Snowflake looks up
+                # an INSERT, UPDATE, DELETE, MERGE or COPY INTO target along SEARCH_PATH (not TRUNCATE's), as
+                # DuckDB would otherwise write a relation the current schema has in another case
+                allow_public_fallback=not (is_target or in_view),
             )
 
         if found := checks.miscased_cte_reference(expression):

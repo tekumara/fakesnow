@@ -185,17 +185,42 @@ def miscased_cte_reference(expression: Expr) -> tuple[exp.Table, bool] | None:
     whether Snowflake binds it to a CTE (rather than a table).
     """
     for table in expression.find_all(exp.Table):
-        if (snowflake_cte := cte_named(table)) is not cte_named(table, ignore_case=True):
+        if (snowflake_cte := cte_named(table)) is not cte_named(table, duckdb=True):
             return table, snowflake_cte is not None
     return None
 
 
-def cte_named(table: exp.Table, *, ignore_case: bool = False) -> exp.CTE | None:
-    """The CTE a table reference names, or None when it names a table.
+def self_referencing_cte(expression: Expr) -> tuple[exp.Table, exp.CTE] | None:
+    """A reference in a CTE's own definition to that CTE, in a WITH that isn't RECURSIVE.
+
+    Snowflake takes such a CTE for a recursive one, where DuckDB reads a table so named instead, or fails.
+    """
+    for table in expression.find_all(exp.Table):
+        if (
+            (cte := cte_named(table)) is not None
+            and isinstance(cte.parent, exp.With)
+            and not cte.parent.args.get("recursive")
+            and any(node is cte for node in _ancestors(table))
+        ):
+            return table, cte
+    return None
+
+
+def _ancestors(node: Expr) -> list[Expr]:
+    ancestors = []
+    while (parent := node.parent) is not None:
+        ancestors.append(parent)
+        node = parent
+    return ancestors
+
+
+def cte_named(table: exp.Table, *, duckdb: bool = False) -> exp.CTE | None:
+    """The CTE a table reference names in Snowflake, or with `duckdb` in DuckDB, or None when it names a table.
 
     It's the innermost CTE so named that the reference can see: a CTE's definition sees the CTEs
-    before it, and itself too when the WITH is RECURSIVE, and the query after the WITH sees them all.
-    A statement's target is never a CTE.
+    before it, and the query after the WITH sees them all. Snowflake matches the name exactly, and a CTE's
+    definition sees itself too, taking it for a recursive CTE. DuckDB matches the name in any case, and a
+    CTE's definition sees itself only when the WITH is RECURSIVE. A statement's target is never a CTE.
     """
     statement = table.parent.parent if isinstance(table.parent, exp.Schema) else table.parent
     if (
@@ -205,18 +230,19 @@ def cte_named(table: exp.Table, *, ignore_case: bool = False) -> exp.CTE | None:
         or (statement is not None and statement_target(statement) is table)
     ):
         return None
-    name = table.name.upper() if ignore_case else table.name
+    name = table.name.upper() if duckdb else table.name
     child: Expr = table
     node = table.parent
     while node is not None:
         if isinstance(node, exp.With) and isinstance(child, exp.CTE) and child.index is not None:
-            ctes = node.expressions[: child.index + (1 if node.args.get("recursive") else 0)]
+            sees_itself = not duckdb or node.args.get("recursive")
+            ctes = node.expressions[: child.index + (1 if sees_itself else 0)]
         elif isinstance(with_ := node.args.get("with_"), exp.With) and child is not with_:
             ctes = with_.expressions
         else:
             ctes = []
         for cte in ctes:
-            if (cte.alias.upper() if ignore_case else cte.alias) == name:
+            if (cte.alias.upper() if duckdb else cte.alias) == name:
                 return cte
         child, node = node, node.parent
     return None
