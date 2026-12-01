@@ -1895,7 +1895,8 @@ def test_subquery_column_does_not_bind_an_outer_alias(cur: snowflake.connector.c
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute(sql)
 
-    assert "000904 (42000): SQL compilation error:\ninvalid identifier 'ID'" in str(excinfo.value)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert "invalid identifier 'ID'" in str(excinfo.value)
 
 
 def test_column_name_is_case_sensitive_beside_a_lateral(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -2013,7 +2014,8 @@ def test_write_through_flatten_checks_column_case(cur: snowflake.connector.curso
             "(select 1 from table(flatten(input => parse_json('[1]'))) f where V = 10)"
         )
 
-    assert "000904 (42000): SQL compilation error:\ninvalid identifier 'V'" in str(excinfo.value)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert "invalid identifier 'V'" in str(excinfo.value)
     assert cur.execute("select * from customers").fetchall() == [(10,)]
 
 
@@ -2031,7 +2033,8 @@ def test_column_beside_flatten_is_case_sensitive(cur: snowflake.connector.cursor
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute(sql)
 
-    assert "000904 (42000): SQL compilation error:\ninvalid identifier 'X'" in str(excinfo.value)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert "invalid identifier 'X'" in str(excinfo.value)
 
 
 def test_write_through_a_source_of_unknown_columns_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
