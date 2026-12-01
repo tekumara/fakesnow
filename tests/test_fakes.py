@@ -1177,6 +1177,27 @@ def test_invalid_recursive_cte(cur: snowflake.connector.cursor.SnowflakeCursor, 
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        # Snowflake's anchor doesn't see S: 002003 (42S02) Object 'S' does not exist or not authorized.
+        "with c(n) as (with s as (select 1 as n) select n from s union all select n + 1 from c where n < 3) "
+        "select n from c order by n",
+        # Snowflake returns 1, 2, 3
+        "with c(n) as (select 1 union all (with t as (select 1 as k) select n + 1 from c, t where n < 3)) "
+        "select n from c order by n",
+    ],
+)
+def test_recursive_cte_with_a_with_of_its_own_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    # fakesnow-specific: whether DuckDB evaluates it as Snowflake does isn't worked out, so fakesnow refuses
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
     "sql,rows",
     [
         ("with c as (select 11 as n) select * from (with c as (select * from c) select * from c)", [(11,)]),

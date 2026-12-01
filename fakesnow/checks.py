@@ -220,6 +220,14 @@ def bind_ctes_as_snowflake(expression: Expr) -> tuple[int, str] | None:
             return 1102, "UNION not yet supported within a Recursive CTE"
         if isinstance(anchor, exp.Union) and not anchor.args.get("distinct"):
             return 1101, "Multiple set operators are not yet supported within a Recursive CTE"
+        recursive = _unparenthesised(body.expression)
+        if (
+            not isinstance(anchor, (exp.Select, exp.Union))
+            or not isinstance(recursive, exp.Select)
+            or any(node.args.get("with_") for node in (body, anchor, recursive))
+        ):
+            # eg: a WITH of the CTE's own, which Snowflake's anchor doesn't see
+            raise NotImplementedError(f"recursive CTE {cte.alias} of this form")
         cte.set("this", body)
         if isinstance(with_ := cte.parent, exp.With):
             with_.set("recursive", True)
