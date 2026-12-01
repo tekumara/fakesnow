@@ -101,6 +101,8 @@ def write_pandas(
     location = build_location_helper(database, schema, table_name, quote_identifiers)
     # fail on a name Snowflake can't resolve before changing anything
     parts = _resolve_table(location, creates=auto_create_table or overwrite)
+    if "" in parts:
+        raise _empty_name_error(conn, parts, auto_create_table=auto_create_table, overwrite=overwrite)
     this, db, catalog = [*reversed(parts), None, None][:3]
     table = exp.table_(this, db, catalog, quoted=True)
     name = table.sql(dialect="snowflake")
@@ -257,6 +259,33 @@ def _syntax_error(name: str, pos: int) -> ProgrammingError:
         line, position = _line_position(name, pos)
         msg = f"syntax error line {line} at position {position} unexpected '{token}'."
     return ProgrammingError(msg=f"SQL compilation error:\n{msg}", errno=1003, sqlstate="42000")
+
+
+def _empty_name_error(
+    conn: FakeSnowflakeConnection, parts: list[str], *, auto_create_table: bool, overwrite: bool
+) -> Exception:
+    """Snowflake's error for a name with an empty part, such as the "" connector 5 makes of schema=""."""
+    if not auto_create_table and not overwrite:
+        # as for the connector's COPY INTO a missing table
+        return _table_does_not_exist(parts)
+    # creating or truncating the table first needs its database and schema
+    database, schema = [None, None, *parts][-3:-1]
+    if database == "":
+        return _does_not_exist("Database", '""', sqlstate="02000")
+    if schema == "":
+        return _does_not_exist("Schema", f'{_display(database or conn.database or "")}.""', sqlstate="02000")
+    if auto_create_table:
+        # Snowflake creates a table named "", which DuckDB can't name
+        return NotImplementedError('write_pandas with auto_create_table into a table named ""')
+    # overwrite truncates the table, as connector 4 does
+    shown = ".".join(_display(part) for part in [database or conn.database or "", schema or conn.schema or "", ""])
+    return _does_not_exist("Table", shown, sqlstate="42S02")
+
+
+def _does_not_exist(kind: str, shown: str, *, sqlstate: str) -> ProgrammingError:
+    return ProgrammingError(
+        msg=f"SQL compilation error:\n{kind} '{shown}' does not exist or not authorized.", errno=2003, sqlstate=sqlstate
+    )
 
 
 def _table_does_not_exist(parts: list[str]) -> ProgrammingError:

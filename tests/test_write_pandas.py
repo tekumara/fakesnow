@@ -793,6 +793,114 @@ def test_write_pandas_missing_table(
     assert f"Table '{shown}' does not exist" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    ("table_name", "shown"),
+    [
+        ('""', '""'),
+        ('schema1.""', 'SCHEMA1.""'),
+        ('"".example', '"".EXAMPLE'),
+        ('"".schema1.example', '"".SCHEMA1.EXAMPLE'),
+    ],
+)
+def test_write_pandas_table_name_with_empty_part(
+    conn: snowflake.connector.SnowflakeConnection, table_name: str, shown: str
+):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        # an empty quoted part is a name too, of a missing object, so it doesn't fall back to the current schema
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, table_name, quote_identifiers=False)
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+        assert f"Table '{shown}' does not exist" in str(excinfo.value)
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == []
+
+
+@pytest.mark.parametrize(
+    ("table_name", "kwargs", "error"),
+    [
+        ('"".example', {"auto_create_table": True}, "Schema 'DB1.\"\"' does not exist or not authorized."),
+        ('"".example', {"overwrite": True}, "Schema 'DB1.\"\"' does not exist or not authorized."),
+        ('"".schema1.example', {"auto_create_table": True}, "Database '\"\"' does not exist or not authorized."),
+    ],
+)
+def test_write_pandas_create_or_truncate_in_empty_schema(
+    conn: snowflake.connector.SnowflakeConnection, table_name: str, kwargs: dict[str, Any], error: str
+):
+    df = pd.DataFrame({"ID": [1]})
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        snowflake.connector.pandas_tools.write_pandas(conn, df, table_name, quote_identifiers=False, **kwargs)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "02000")
+    assert error in str(excinfo.value)
+
+
+@pytest.mark.xfail(
+    raises=NotImplementedError,
+    reason='Snowflake creates a table named "", which DuckDB can\'t name, so fakesnow refuses',
+    strict=True,
+)
+def test_write_pandas_auto_create_empty_table_name(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        df = pd.DataFrame({"ID": [1]})
+        snowflake.connector.pandas_tools.write_pandas(conn, df, '""', quote_identifiers=False, auto_create_table=True)
+
+        cur.execute('select * from ""')
+        assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.skipif(not CONNECTOR_4, reason="connector 5 creates a missing table for overwrite")
+def test_write_pandas_overwrite_empty_table_name_connector_4(conn: snowflake.connector.SnowflakeConnection):
+    df = pd.DataFrame({"ID": [1]})
+    # connector 4 truncates the table, which doesn't exist
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        snowflake.connector.pandas_tools.write_pandas(conn, df, '""', quote_identifiers=False, overwrite=True)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "42S02")
+    assert "Table 'DB1.SCHEMA1.\"\"' does not exist or not authorized." in str(excinfo.value)
+
+
+@pytest.mark.skipif(CONNECTOR_4, reason="connector 4 leaves out an empty schema")
+@pytest.mark.parametrize(
+    ("table_name", "kwargs", "shown"),
+    [("EXAMPLE", {"schema": ""}, '"".EXAMPLE'), ("", {}, '""')],
+)
+def test_write_pandas_empty_name(
+    conn: snowflake.connector.SnowflakeConnection, table_name: str, kwargs: dict[str, Any], shown: str
+):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        # connector 5 quotes an empty name as "", which names a missing object
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, table_name, **kwargs)
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+        assert f"Table '{shown}' does not exist" in str(excinfo.value)
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == []
+
+
+@pytest.mark.skipif(not CONNECTOR_4, reason="connector 5 quotes an empty name as a name")
+def test_write_pandas_empty_name_connector_4(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        # connector 4 leaves out an empty schema
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", schema="")
+        cur.execute("select * from example")
+        assert cur.fetchall() == [(1,)]
+
+        # and quotes an empty table name as a lone ", which isn't a name
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "")
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+        assert "syntax error line 1 at position 0 unexpected '\"'." in str(excinfo.value)
+
+
 def test_write_pandas_temporary_table(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute("create temporary table example (ID int)")
