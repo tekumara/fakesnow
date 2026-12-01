@@ -393,6 +393,11 @@ class FakeSnowflakeCursor:
         if in_view and isinstance(view, exp.Table):
             database, schema = view.catalog or database, view.db or schema
 
+        for table, _ in checks.self_reading_ctes(expression):
+            # Snowflake takes the CTE for a recursive one, but DuckDB would read a table named like it
+            if self._conn.catalog.relation_exists_in_any_case(table, database, schema):
+                raise NotImplementedError(f"CTE {table.sql(dialect='snowflake')} that reads itself without RECURSIVE")
+
         for table in checks.referenced_tables(expression):
             is_target = table is target
             self._conn.catalog.check_reference_case(
@@ -435,11 +440,6 @@ class FakeSnowflakeCursor:
             # USE without an object type names a database, or a schema when qualified,
             # see https://docs.snowflake.com/en/sql-reference/sql/use
             expression.set("kind", exp.Var(this="SCHEMA" if expression.this.db else "DATABASE"))
-        if recursive_cte_error := checks.bind_ctes_as_snowflake(expression):
-            errno, msg = recursive_cte_error
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=f"SQL compilation error:\n{msg}", errno=errno, sqlstate="42601"
-            )
         self._unchecked_case = None
         try:
             self.check_identifier_case(expression)

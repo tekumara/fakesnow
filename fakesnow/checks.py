@@ -168,7 +168,11 @@ def referenced_tables(expression: Expr) -> list[exp.Table]:
             joined = [entry, *(join.this for join in entry.args.get("joins") or [])]
             tables += [t for t in joined if isinstance(t, exp.Table) and id(t) not in seen and not cte_named(t)]
 
-    return [t for t in tables if isinstance(t.this, exp.Identifier) and not _is_information_schema_view(t)]
+    return [
+        t
+        for t in tables
+        if isinstance(t.this, exp.Identifier) and not _is_information_schema_view(t) and cte_named(t) is None
+    ]
 
 
 def _is_information_schema_view(table: exp.Table) -> bool:
@@ -182,66 +186,64 @@ def miscased_cte_reference(expression: Expr) -> tuple[exp.Table, bool] | None:
 
     Snowflake binds a name to the CTE named exactly like it in the innermost WITH that has one, or else
     to a table; DuckDB to the innermost CTE named like it in any case. Returns the reference, and
-    whether Snowflake binds it to a CTE (rather than a table).
+    whether Snowflake binds it to a CTE (rather than a table). A CTE's reference to itself is left to
+    self_reading_ctes.
     """
     for table in expression.find_all(exp.Table):
-        if (snowflake_cte := cte_named(table)) is not cte_named(table, duckdb=True):
+        if self_reference(table) is None and (snowflake_cte := cte_named(table)) is not cte_named(table, duckdb=True):
             return table, snowflake_cte is not None
     return None
 
 
-def bind_ctes_as_snowflake(expression: Expr) -> tuple[int, str] | None:
-    """Make a statement's CTEs bind as Snowflake binds them, or return Snowflake's (errno, message) for a
-    recursive CTE it rejects.
+def self_reference(table: exp.Table) -> exp.CTE | None:
+    """The CTE a reference in its own definition names, where DuckDB doesn't take it for a recursive CTE.
 
-    Snowflake ignores a nested CTE named exactly like one an enclosing WITH has, so a reference to the name
-    reads the enclosing one, where DuckDB reads the nearest: the nested one is dropped. A CTE whose definition
-    reads itself is a recursive CTE, with or without RECURSIVE, which DuckDB evaluates only with RECURSIVE:
-    its WITH is made RECURSIVE when Snowflake accepts it, an anchor UNION ALL a recursive part.
+    Snowflake takes such a CTE for a recursive one, where DuckDB binds the reference to another CTE so
+    named in any case, or to a table.
     """
-    for with_ in list(expression.find_all(exp.With)):
-        owner = with_.parent
-        for cte in list(with_.expressions):
-            if owner is not None and _visible_cte(owner, owner.parent, cte.alias) is not None:
-                cte.pop()
-        if not with_.expressions:
-            with_.pop()
-
-    seen: set[int] = set()
-    for table in list(expression.find_all(exp.Table)):
-        cte = cte_named(table)
-        if cte is None or id(cte) in seen or not any(node is cte for node in _ancestors(table)):
-            continue
-        seen.add(id(cte))
-        body = _unparenthesised(cte.this)
-        if not isinstance(body, exp.Union) or _reads(anchor := _unparenthesised(body.this), cte):
-            return 1100, f"'{cte.alias}' is an invalid Recursive CTE"
-        if body.args.get("distinct"):
-            return 1102, "UNION not yet supported within a Recursive CTE"
-        if isinstance(anchor, exp.Union) and not anchor.args.get("distinct"):
-            return 1101, "Multiple set operators are not yet supported within a Recursive CTE"
-        recursive = _unparenthesised(body.expression)
-        if (
-            not isinstance(anchor, (exp.Select, exp.Union))
-            or not isinstance(recursive, exp.Select)
-            or any(node.args.get("with_") for node in (body, anchor, recursive))
-        ):
-            # eg: a WITH of the CTE's own, which Snowflake's anchor doesn't see
-            raise NotImplementedError(f"recursive CTE {cte.alias} of this form")
-        cte.set("this", body)
-        if isinstance(with_ := cte.parent, exp.With):
-            with_.set("recursive", True)
-    return None
+    cte = cte_named(table)
+    if cte is None or _recursive_in_duckdb(cte) or not any(node is cte for node in _ancestors(table)):
+        return None
+    return cte
 
 
-def _unparenthesised(node: Expr) -> Expr:
-    while isinstance(node, exp.Subquery) and not node.alias and isinstance(node.this, Expr):
-        node = node.this
-    return node
+def _recursive_in_duckdb(cte: exp.CTE) -> bool:
+    """Whether DuckDB lets a CTE's definition see the CTE itself: in a RECURSIVE WITH, when it's a UNION."""
+    body = cte.this
+    while isinstance(body, exp.Subquery) and isinstance(body.this, Expr):
+        body = body.this
+    return isinstance(cte.parent, exp.With) and bool(cte.parent.args.get("recursive")) and isinstance(body, exp.Union)
 
 
-def _reads(node: Expr, cte: exp.CTE) -> bool:
-    return any(cte_named(table) is cte for table in node.find_all(exp.Table))
+def self_reading_ctes(expression: Expr) -> list[tuple[exp.Table, exp.CTE]]:
+    """Each reference a CTE that DuckDB evaluates makes to itself, see self_reference, that DuckDB binds to
+    no CTE, so to a table if one is named like it in any case."""
+    used: dict[int, bool] = {}
+    return [
+        (table, cte)
+        for table in expression.find_all(exp.Table)
+        if (cte := self_reference(table)) is not None
+        and cte_named(table, duckdb=True) is None
+        # the CTE the reference is in, eg: one nested in the self-reading CTE's definition, is evaluated
+        and _evaluated_by_duckdb(next(a for a in _ancestors(table) if isinstance(a, exp.CTE)), expression, used)
+    ]
+
+
+def _evaluated_by_duckdb(cte: exp.CTE, expression: Expr, used: dict[int, bool]) -> bool:
+    """Whether DuckDB evaluates a CTE: one that nothing it evaluates reads, eg: in SELECT 42, isn't bound."""
+    if id(cte) not in used:
+        used[id(cte)] = False  # until shown otherwise, which also ends a cycle
+        used[id(cte)] = any(
+            cte_named(table, duckdb=True) is cte
+            and all(
+                _evaluated_by_duckdb(outer, expression, used)
+                for outer in _ancestors(table)
+                if isinstance(outer, exp.CTE)
+            )
+            for table in expression.find_all(exp.Table)
+            if not any(node is cte for node in _ancestors(table))
+        )
+    return used[id(cte)]
 
 
 def _ancestors(node: Expr) -> list[Expr]:
@@ -258,9 +260,8 @@ def cte_named(table: exp.Table, *, duckdb: bool = False) -> exp.CTE | None:
     It's the innermost CTE so named that the reference can see: a CTE's definition sees the CTEs
     before it, and the query after the WITH sees them all. Snowflake matches the name exactly, and a CTE's
     definition sees itself too, taking it for a recursive CTE. DuckDB matches the name in any case, and a
-    CTE's definition sees itself only when the WITH is RECURSIVE. A statement's target is never a CTE.
-    Snowflake binds the outermost CTE so named, so call it after bind_ctes_as_snowflake, which drops
-    the nested ones.
+    CTE's definition sees itself only when the WITH is RECURSIVE and it's a UNION. A statement's target is
+    never a CTE.
     """
     statement = table.parent.parent if isinstance(table.parent, exp.Schema) else table.parent
     if (
@@ -270,16 +271,12 @@ def cte_named(table: exp.Table, *, duckdb: bool = False) -> exp.CTE | None:
         or (statement is not None and statement_target(statement) is table)
     ):
         return None
-    return _visible_cte(table, table.parent, table.name, duckdb=duckdb)
-
-
-def _visible_cte(child: Expr, node: Expr | None, name: str, *, duckdb: bool = False) -> exp.CTE | None:
-    """The innermost CTE named `name` that `child`, a child of `node`, can see, as cte_named."""
-    if duckdb:
-        name = name.upper()
+    name = table.name.upper() if duckdb else table.name
+    child: Expr = table
+    node = table.parent
     while node is not None:
         if isinstance(node, exp.With) and isinstance(child, exp.CTE) and child.index is not None:
-            sees_itself = not duckdb or node.args.get("recursive")
+            sees_itself = not duckdb or _recursive_in_duckdb(child)
             ctes = node.expressions[: child.index + (1 if sees_itself else 0)]
         elif isinstance(with_ := node.args.get("with_"), exp.With) and child is not with_:
             ctes = with_.expressions

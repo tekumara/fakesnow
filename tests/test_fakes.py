@@ -1047,154 +1047,60 @@ def test_nested_cte_named_in_other_case_is_not_supported(cur: snowflake.connecto
     assert "not implemented" in str(excinfo.value)
 
 
-@pytest.mark.parametrize(
-    "table,sql",
-    [
-        ("customers", "with customers as (select id from customers) select id from customers"),
-        ('"customers"', 'with "customers" as (select id from "customers") select id from "customers"'),
-        (
-            "customers",
-            "select * from (with customers as (select id from customers where id > 0) select id from customers)",
-        ),
-    ],
-)
-def test_cte_reading_its_own_name_is_an_invalid_recursive_cte(
-    cur: snowflake.connector.cursor.SnowflakeCursor, table: str, sql: str
-):
-    cur.execute(f"create table {table} (id int)")
-
-    # a CTE's definition sees the CTE itself, so Snowflake takes it for a recursive CTE, not the table
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    name = table.strip('"') if table.startswith('"') else table.upper()
-    assert f"001100 (42601): SQL compilation error:\n'{name}' is an invalid Recursive CTE" in str(excinfo.value)
-
-
-@pytest.mark.parametrize("table", [None, "c", '"c"'])
+@pytest.mark.parametrize("table", ["c", '"c"'])
 @pytest.mark.parametrize(
     "sql",
     [
+        # Snowflake returns 1, 2, 3
         "with c(n) as (select 1 union all select n + 1 from c where n < 3) select n from c order by n",
-        "with c(n) as ((select 1 union all select n + 1 from c where n < 3)) select n from c order by n",
-        "with c(n) as (select 1 union all (select n + 1 from c where n < 3)) select n from c order by n",
-        "with c as (select 1 as n union all select n + 1 from c where n < 3) select n from c order by n",
+        # Snowflake fails with 001100 (42601) 'C' is an invalid Recursive CTE
+        "with c as (select n from c) select n from c",
+        "select * from (with c as (select n from c where n > 0) select n from c)",
     ],
 )
-def test_cte_reading_itself_is_recursive(cur: snowflake.connector.cursor.SnowflakeCursor, table: str, sql: str):
-    if table:
-        cur.execute(f"create table {table} (n int)")
-        cur.execute(f"insert into {table} values (7)")
+def test_cte_reading_itself_beside_a_table_named_like_it_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, table: str, sql: str
+):
+    cur.execute(f"create table {table} (n int)")
+    cur.execute(f"insert into {table} values (7)")
 
-    # a CTE's definition sees the CTE itself, so Snowflake takes it for a recursive CTE without RECURSIVE
-    assert cur.execute(sql).fetchall() == [(1,), (2,), (3,)]
+    # fakesnow-specific: a CTE's definition sees the CTE itself, so Snowflake takes C for a recursive CTE,
+    # but DuckDB, without RECURSIVE, would read the table
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
     "sql,rows",
     [
+        # C isn't used, so DuckDB doesn't read the table
         ("with c(n) as (select 1 union all select n + 1 from c where n < 3) select 42", [(42,)]),
         (
-            "with c(n) as (select 1 union select 2 union all select n + 2 from c where n < 4) select n from c order by n",
-            [(1,), (2,), (3,), (4,), (5,)],
+            "with c(n) as (select 1 union all select n + 1 from c where n < 3), d as (select n from c) select 42",
+            [(42,)],
         ),
         (
-            "with c(n) as (select 1 union all select n + 1 from c where n < 3), d as (select n * 10 as m from c) "
-            "select m from d order by m",
-            [(10,), (20,), (30,)],
-        ),
-        # a CTE doesn't see the CTEs after it, RECURSIVE or not, so A reads the table B
-        (
-            "with a as (select x from b), c(n) as (select 1 union all select n + 1 from c where n < 3), "
-            "b as (select 1 as x) select x from a",
+            'with c(n) as (select 1 union all select n + 1 from c where n < 3), d as (select n from "d") select n from d',
             [(77,)],
         ),
+        # RECURSIVE: both see C itself
+        (
+            "with recursive c(n) as (select 1 union all select n + 1 from c where n < 3) select n from c order by n",
+            [(1,), (2,), (3,)],
+        ),
     ],
 )
-def test_recursive_cte_beside_other_ctes(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list):
-    cur.execute("create table b (x int)")
-    cur.execute("insert into b values (77)")
+def test_cte_reading_itself_beside_a_table_named_like_it(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute("create table c (n int)")
+    cur.execute("insert into c values (7)")
+    cur.execute('create table "d" (n int)')
+    cur.execute('insert into "d" values (77)')
 
     assert cur.execute(sql).fetchall() == rows
-
-
-@pytest.mark.parametrize(
-    "sql,errno,message",
-    [
-        ("with c as (select n from c) select 42", 1100, "'C' is an invalid Recursive CTE"),
-        (
-            "with c(n) as (select n from c union all select 1) select n from c order by n",
-            1100,
-            "'C' is an invalid Recursive CTE",
-        ),
-        (
-            "with c(n) as (select 1 union all select n + 1 from c where n < 3 union select 7) select n from c",
-            1100,
-            "'C' is an invalid Recursive CTE",
-        ),
-        (
-            "with c(n) as (select 1 intersect select n + 1 from c where n < 3) select n from c",
-            1100,
-            "'C' is an invalid Recursive CTE",
-        ),
-        ("with recursive c as (select n from c) select n from c", 1100, "'C' is an invalid Recursive CTE"),
-        (
-            "with c(n) as (select 1 union select n + 1 from c where n < 3) select n from c order by n",
-            1102,
-            "UNION not yet supported within a Recursive CTE",
-        ),
-        (
-            "with recursive c(n) as (select 1 union select n + 1 from c where n < 3) select n from c order by n",
-            1102,
-            "UNION not yet supported within a Recursive CTE",
-        ),
-        (
-            "with c(n) as (select 1 union all select 2 union all select n + 2 from c where n < 4) select n from c",
-            1101,
-            "Multiple set operators are not yet supported within a Recursive CTE",
-        ),
-        # the nested C is ignored, as an enclosing CTE is named exactly like it, so C reads itself
-        (
-            "with c as (with c as (select 7 as n) select * from c) select * from c",
-            1100,
-            "'C' is an invalid Recursive CTE",
-        ),
-        ("with c as (with d as (select * from c) select 42) select * from c", 1100, "'C' is an invalid Recursive CTE"),
-        # an enclosing CTE named in another case doesn't stand in for it
-        (
-            'with "c" as (select 10 as id) select * from (with c as (select id from c) select id from c)',
-            1100,
-            "'C' is an invalid Recursive CTE",
-        ),
-    ],
-)
-def test_invalid_recursive_cte(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, errno: int, message: str):
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (errno, "42601")
-    assert f"SQL compilation error:\n{message}" in str(excinfo.value)
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        # Snowflake's anchor doesn't see S: 002003 (42S02) Object 'S' does not exist or not authorized.
-        "with c(n) as (with s as (select 1 as n) select n from s union all select n + 1 from c where n < 3) "
-        "select n from c order by n",
-        # Snowflake returns 1, 2, 3
-        "with c(n) as (select 1 union all (with t as (select 1 as k) select n + 1 from c, t where n < 3)) "
-        "select n from c order by n",
-    ],
-)
-def test_recursive_cte_with_a_with_of_its_own_is_not_supported(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
-):
-    # fakesnow-specific: whether DuckDB evaluates it as Snowflake does isn't worked out, so fakesnow refuses
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert "not implemented" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -1208,38 +1114,28 @@ def test_recursive_cte_with_a_with_of_its_own_is_not_supported(
             "(with c as (select id from c) select 1 from c where id = 10)",
             [(99,)],
         ),
-        ("with a as (select 10 as id) select * from (with a as (select 20 as id) select id from a)", [(10,)]),
-        (
-            "with c as (select 10 as id) select * from (with c as (select id + 1 as id from c) select id from c)",
-            [(10,)],
-        ),
-        (
-            "with c as (select 10 as id) select * from "
-            "(with c as (select 5 as id), d as (select id from c) select id from d)",
-            [(10,)],
-        ),
-        (
-            "with c as (select 1 as id) select id from c union all "
-            "select * from (with c as (select 2 as id) select id from c)",
-            [(1,), (1,)],
-        ),
-        (
-            "with c(n) as (select 10) select * from "
-            "(with recursive c(n) as (select 1 union all select n + 1 from c where n < 3) select n from c)",
-            [(10,)],
-        ),
-        # an enclosing CTE named in another case is another name
-        ('with "a" as (select 10 as id) select * from (with a as (select 20 as id) select id from a)', [(20,)]),
     ],
 )
-def test_nested_cte_named_like_an_enclosing_cte_reads_the_enclosing_one(
+def test_nested_cte_reading_an_enclosing_cte_of_its_name(
     cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
 ):
     cur.execute("create table t_same (id int)")
     cur.execute("insert into t_same values (99)")
+    cur.execute("create table c (id int)")
 
-    # Snowflake ignores a nested CTE named exactly like one an enclosing WITH has
+    # the nested C's definition reads the enclosing C, not the table C
     assert cur.execute(sql).fetchall() == rows
+
+
+@pytest.mark.xfail(
+    reason="Snowflake ignores a nested CTE named exactly like an enclosing one and returns 10, "
+    "DuckDB reads the nested one and returns 20",
+    strict=True,
+)
+def test_nested_cte_named_like_an_enclosing_cte_is_ignored(cur: snowflake.connector.cursor.SnowflakeCursor):
+    sql = "with a as (select 10 as id) select * from (with a as (select 20 as id) select id from a)"
+
+    assert cur.execute(sql).fetchall() == [(10,)]
 
 
 def test_cte_reading_a_table_named_in_other_case_reads_it(cur: snowflake.connector.cursor.SnowflakeCursor):
