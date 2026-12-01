@@ -132,7 +132,8 @@ def write_pandas(
             conn.cursor().execute(f"ALTER TABLE {target} RENAME TO {name}")
     except Exception:
         if target != name:
-            # as in the connector, a failure to clean up doesn't hide the original error
+            # as in connector 5, a failure to clean up doesn't hide the original error. Connector 4 doesn't guard
+            # its drop, so there a failed drop's error replaces the original.
             with contextlib.suppress(Exception):
                 conn.cursor().execute(f"DROP TABLE IF EXISTS {target}")
         raise
