@@ -2346,6 +2346,18 @@ def test_cte_chain_reads_the_catalog_a_few_times(
     assert reads < 20
 
 
+@pytest.mark.parametrize("lower,upper", [("é", "É"), ("ß", "SS")])
+def test_column_names_differing_in_non_ascii_case_are_distinct(
+    cur: snowflake.connector.cursor.SnowflakeCursor, lower: str, upper: str
+):
+    # DuckDB, as Snowflake, matches only ASCII letters regardless of case
+    cur.execute(f'create table customers ("{lower}" int, "{upper}" int)')
+    cur.execute("insert into customers values (1, 2)")
+
+    assert cur.execute(f'select "{lower}", "{upper}" from customers').fetchall() == [(1, 2)]
+    assert cur.execute(f'select c."{upper}" from customers c where c."{lower}" = 1').fetchall() == [(2,)]
+
+
 def test_column_names_match_their_own_case_and_aliases(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table customers ("id" int, name varchar)')
     cur.execute("insert into customers (\"id\", NAME) values (1, 'a')")

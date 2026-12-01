@@ -318,7 +318,7 @@ class SessionCatalog:
         None when that relation doesn't exist under its exact name, or is one of fakesnow's own views.
         """
         resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())
-        if resolved is None or resolved.schema.upper() == "_FS_INFORMATION_SCHEMA":
+        if resolved is None or fold_case(resolved.schema) == "_FS_INFORMATION_SCHEMA":
             return None
         return self._store.column_names(resolved) or None
 

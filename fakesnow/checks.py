@@ -486,7 +486,7 @@ def _judge(
         sources, aliases = level
         if qualifier:
             exact = [qualifier] if qualifier in sources else []
-            similar = [key for key in sources if key.upper() == qualifier.upper()]
+            similar = [key for key in sources if fold_case(key) == fold_case(qualifier)]
             alias_exact, alias_similar = False, []
         else:
             if any(names is None for names in sources.values()):
@@ -499,7 +499,7 @@ def _judge(
             exact = [key for key, names in sources.items() if name in (names or ())]
             similar = [key for key, names in sources.items() if _has_in_any_case(name, names or ())]
             alias_exact = name in aliases
-            alias_similar = [alias for alias in aliases if alias.upper() == name.upper()]
+            alias_similar = [alias for alias in aliases if fold_case(alias) == fold_case(name)]
             if i > 0:
                 # Snowflake doesn't bind a subquery's column to the select alias of a query it's in. DuckDB
                 # does, in any case, when no column of that query has the name in any case
@@ -584,11 +584,11 @@ def _alias_fallback(column: exp.Column, query: Expr, columns_of: ColumnsOf) -> b
     aggregate = column.find_ancestor(exp.AggFunc, exp.WithinGroup, exp.Filter, exp.Select)
     if clause.arg_key != "having" or not isinstance(aggregate, exp.Select):
         return False
-    return column.name.upper() not in _grouped_columns(query, columns_of)
+    return fold_case(column.name) not in _grouped_columns(query, columns_of)
 
 
 def _grouped_columns(query: Expr, columns_of: ColumnsOf) -> set[str]:
-    """The names, upper-cased, of the bare columns a query groups by: directly, by ordinal (into the select
+    """The names, folded as fold_case does, of the bare columns a query groups by: directly, by ordinal (into the select
     list, with its stars expanded), in ROLLUP, CUBE or GROUPING SETS, or with an empty COLLATE. Not GROUP
     BY ALL, an expression, eg: id + 0, or another collation, which DuckDB doesn't treat as grouping it."""
     group = query.args.get("group")
@@ -615,9 +615,9 @@ def _grouped_columns(query: Expr, columns_of: ColumnsOf) -> set[str]:
             selected = projection[position - 1] if 0 < position <= len(projection) else None
             item = _ungrouped(selected.this if isinstance(selected, exp.Alias) else selected)
             if isinstance(selected, str):
-                names.add(selected.upper())
+                names.add(fold_case(selected))
         if isinstance(item, exp.Column):
-            names.add(item.name.upper())
+            names.add(fold_case(item.name))
     return names
 
 
@@ -683,11 +683,11 @@ def _star_sources(star: exp.Star, sources: Sources) -> Sources:
 
 
 def _has_in_any_case(name: str, names: Iterable[str]) -> bool:
-    return name.upper() in {n.upper() for n in names}
+    return fold_case(name) in {fold_case(n) for n in names}
 
 
 def _count_in_any_case(name: str, names: Iterable[str]) -> int:
-    return len({n for n in names if n.upper() == name.upper()})
+    return len({n for n in names if fold_case(n) == fold_case(name)})
 
 
 def _in_other_case_anywhere(name: str, levels: list[_Level]) -> bool:
