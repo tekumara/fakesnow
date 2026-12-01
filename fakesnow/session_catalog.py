@@ -370,6 +370,8 @@ class SessionCatalog:
                 # DuckDB treats CREATE TABLE IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
                 return resolved
 
+        _check_select_columns_named(expression)
+
         # Capture LIKE source before rewriting references so we can propagate its column metadata.
         like_source = (
             self._resolve_table(like_prop.this, current_database, current_schema, live)
@@ -409,6 +411,7 @@ class SessionCatalog:
         if expression.args.get("exists") and self._store.permanent_relation_exists(*logical_name):
             # CREATE VIEW IF NOT EXISTS <existing> is a no-op; preserve existing metadata.
             return
+        _check_select_columns_named(expression)
         effects.create_table = _PendingCreateTable(target=view)
         if column_metadata := _extract_column_metadata(expression):
             effects.column_metadata = _PendingColumnMetadata(target=view, columns=column_metadata)
@@ -936,6 +939,33 @@ def _pop_create_comment(expression: exp.Create) -> str | None:
     return comment
 
 
+def _check_select_columns_named(expression: exp.Create) -> None:
+    """Reject a CTAS or view selecting an expression without a name for its column, as Snowflake does.
+
+    Snowflake names a column after its alias or the column it selects, or takes its name from a column list. A
+    UNION is the exception: its columns are named after its first query's expressions.
+    """
+    if isinstance(expression.this, exp.Schema) and expression.this.expressions:
+        return
+    query = expression.expression
+    while isinstance(query, exp.Subquery):
+        query = query.this
+    if not isinstance(query, exp.Select):
+        return
+    for projection in query.expressions:
+        inner = projection
+        while isinstance(inner, exp.Paren):
+            inner = inner.this
+        if not isinstance(projection, exp.Alias) and not isinstance(
+            inner, (exp.Column, exp.DynamicIdentifier, exp.Star, exp.Parameter)
+        ):
+            raise snowflake.connector.errors.ProgrammingError(
+                msg="SQL compilation error:\nMissing column specification",
+                errno=2022,
+                sqlstate="42601",
+            )
+
+
 def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnMetadata]:
     """Extract the VARCHAR/TEXT lengths and declared semi-structured types of the columns a statement defines."""
     # an explicit column list, eg: CREATE VIEW v (a, b) AS ..., names the query's columns by position
@@ -981,7 +1011,7 @@ def _extract_column_metadata(expression: exp.Create | exp.Alter) -> list[ColumnM
         elif isinstance(e, (exp.ColumnDef, exp.AlterColumn, exp.Column)):
             col_name = e.name
         else:
-            # DuckDB names an unaliased expression after its SQL, which isn't known here
+            # Snowflake and DuckDB each name an unaliased expression, which a UNION may select, after its SQL
             continue
         if not col_name:
             continue

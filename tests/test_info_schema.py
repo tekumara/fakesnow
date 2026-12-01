@@ -540,14 +540,6 @@ def test_info_schema_columns_semi_structured_named_output(
     assert cur.fetchall() == [("A", "ARRAY")]
 
 
-def test_info_schema_columns_semi_structured_unaliased_cast(cur: snowflake.connector.cursor.SnowflakeCursor):
-    # an unaliased cast's column isn't named after the column it casts
-    cur.execute("create table source (x variant)")
-    cur.execute("create table example as select x, x::array from source")
-    cur.execute("select data_type from information_schema.columns where table_name = 'EXAMPLE' and column_name = 'X'")
-    assert cur.fetchall() == [("VARIANT",)]
-
-
 def test_info_schema_columns_text(cur: snowflake.connector.cursor.SnowflakeCursor):
     # see https://docs.snowflake.com/en/sql-reference/data-types-text
     cur.execute(
