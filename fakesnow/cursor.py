@@ -393,18 +393,6 @@ class FakeSnowflakeCursor:
         if in_view and isinstance(view, exp.Table):
             database, schema = view.catalog or database, view.db or schema
 
-        if found_self := checks.self_referencing_cte(expression):
-            # Snowflake takes a CTE that reads itself for a recursive one, which DuckDB doesn't without RECURSIVE
-            table, cte = found_self
-            if not isinstance(cte.this, exp.Union):
-                # a recursive CTE is an anchor UNION ALL a recursive part
-                raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"SQL compilation error:\n'{cte.alias}' is an invalid Recursive CTE",
-                    errno=1100,
-                    sqlstate="42601",
-                )
-            raise NotImplementedError(f"CTE {table.sql(dialect='snowflake')} that reads itself without RECURSIVE")
-
         for table in checks.referenced_tables(expression):
             is_target = table is target
             self._conn.catalog.check_reference_case(
@@ -447,6 +435,11 @@ class FakeSnowflakeCursor:
             # USE without an object type names a database, or a schema when qualified,
             # see https://docs.snowflake.com/en/sql-reference/sql/use
             expression.set("kind", exp.Var(this="SCHEMA" if expression.this.db else "DATABASE"))
+        if recursive_cte_error := checks.bind_ctes_as_snowflake(expression):
+            errno, msg = recursive_cte_error
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\n{msg}", errno=errno, sqlstate="42601"
+            )
         self._unchecked_case = None
         try:
             self.check_identifier_case(expression)
