@@ -100,7 +100,9 @@ def write_pandas(
     # while connector 4 adds quotes to a part only where it doesn't already start or end with one
     location = build_location_helper(database, schema, table_name, quote_identifiers)
     # fail on a name Snowflake can't resolve before changing anything
-    table = _resolve_table(location, auto_create_table=auto_create_table)
+    parts = _resolve_table(location, creates=auto_create_table or overwrite)
+    this, db, catalog = [*reversed(parts), None, None][:3]
+    table = exp.table_(this, db, catalog, quoted=True)
     name = table.sql(dialect="snowflake")
 
     target_table, target = table, name
@@ -145,24 +147,44 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
-# the connector binds a table name to IDENTIFIER(?), which takes unquoted and quoted names
+# the connector binds a table name to IDENTIFIER(?), which takes unquoted and quoted names separated by dots, with
+# whitespace and comments around them
 _UNQUOTED = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _QUOTED = re.compile(r'"((?:[^"]|"")*)"')
 _UPPER_CASE = re.compile(r"[A-Z_][A-Z0-9_$]*")
-_TOKEN = re.compile(r"\w+|\S")
-# connector 5 binds identifier('x') unchanged, and IDENTIFIER() resolves it to x
-_IDENTIFIER_CALL = re.compile(r"\s*identifier\s*\(\s*'((?:[^']|'')*)'\s*\)\s*", re.IGNORECASE)
+_SPACE = re.compile(r"(?:\s|/\*.*?\*/|(?:--|//)[^\n]*)*", re.DOTALL)
+_TOKEN = re.compile(r'"(?:[^"]|"")*"|\d+|\w+|\S')
+# the name may itself be identifier('x') or identifier($$x$$), which IDENTIFIER() resolves to x
+_STRING = re.compile(r"'((?:[^']|'')*)'|\$\$(.*?)\$\$", re.DOTALL)
 
 
-def _resolve_table(name: str, *, auto_create_table: bool) -> exp.Table:
-    """Resolve a table name as Snowflake's IDENTIFIER() does, so an unquoted name may be a word Snowflake reserves
-    in SQL, such as qualify, while a name that isn't one to three unquoted or quoted parts, such as my-table, fails.
+def _resolve_table(name: str, *, creates: bool) -> list[str]:
+    """Resolve a table name to its parts as Snowflake's IDENTIFIER() does, so an unquoted name may be a word
+    Snowflake reserves in SQL, such as qualify, while a name that isn't unquoted or quoted parts, such as my-table,
+    fails. creates is whether the connector creates or truncates the table, which changes the error for too many parts.
     """
-    if call := _IDENTIFIER_CALL.fullmatch(name):
-        return _resolve_table(call.group(1).replace("''", "'"), auto_create_table=auto_create_table)
+    pos = _skip_space(name, 0)
+    if pos == len(name):
+        raise ProgrammingError(
+            msg=f"SQL compilation error: error line 0 at position -1\ninvalid identifier '{name}'",
+            errno=904,
+            sqlstate="42000",
+        )
+    if call := _identifier_call(name, pos):
+        literal_pos, literal, inner = call
+        try:
+            return _resolve_table(inner, creates=creates)
+        except ProgrammingError as error:
+            if error.errno not in (904, 1003):
+                raise
+            line, position = _line_position(name, literal_pos)
+            raise ProgrammingError(
+                msg=f"SQL compilation error: error line {line} at position {position}\ninvalid identifier '{literal}'",
+                errno=904,
+                sqlstate="42000",
+            ) from None
 
     parts: list[str] = []
-    pos = 0
     while True:
         pos = _skip_space(name, pos)
         if quoted := _QUOTED.match(name, pos):
@@ -181,31 +203,59 @@ def _resolve_table(name: str, *, auto_create_table: bool) -> exp.Table:
         pos += 1
 
     if len(parts) > 3:
-        if auto_create_table:
-            # as Snowflake reports for the connector's CREATE TABLE IF NOT EXISTS
+        if creates:
+            # as Snowflake reports for the connector's CREATE TABLE IF NOT EXISTS or TRUNCATE TABLE
             raise ProgrammingError(
                 msg="SQL compilation error:\nObject does not exist, or operation cannot be performed.",
                 errno=2043,
                 sqlstate="02000",
             )
         raise _table_does_not_exist(parts)
-    this, db, catalog = [*reversed(parts), None, None][:3]
-    return exp.table_(this, db, catalog, quoted=True)
+    return parts
+
+
+def _identifier_call(name: str, pos: int) -> tuple[int, str, str] | None:
+    """If name is identifier('x') from pos, the position and text of its string literal, and x."""
+    word = _UNQUOTED.match(name, pos)
+    if not word or word.group().lower() != "identifier":
+        return None
+    pos = _skip_space(name, word.end())
+    if not name.startswith("(", pos):
+        return None
+    literal_pos = _skip_space(name, pos + 1)
+    if not (literal := _STRING.match(name, literal_pos)):
+        raise _syntax_error(name, literal_pos)
+    pos = _skip_space(name, literal.end())
+    if not name.startswith(")", pos):
+        raise _syntax_error(name, pos)
+    pos = _skip_space(name, pos + 1)
+    if pos != len(name):
+        raise _syntax_error(name, pos)
+    single, dollar = literal.groups()
+    return literal_pos, literal.group(), single.replace("''", "'") if single is not None else dollar
 
 
 def _skip_space(name: str, pos: int) -> int:
-    while pos < len(name) and name[pos].isspace():
-        pos += 1
-    return pos
+    """The position after any whitespace and comments at pos."""
+    space = _SPACE.match(name, pos)
+    return space.end() if space else pos
+
+
+def _line_position(name: str, pos: int) -> tuple[int, int]:
+    """Snowflake's line number and position within that line, for an offset into name."""
+    return name.count("\n", 0, pos) + 1, pos - (name.rfind("\n", 0, pos) + 1)
 
 
 def _syntax_error(name: str, pos: int) -> ProgrammingError:
-    """Snowflake's error for the token at pos, or for an unterminated quoted name."""
-    if pos < len(name) and name[pos] == '"' and not _QUOTED.match(name, pos):
-        msg = f"parse error line 1 at position {len(name)} near '<EOF>'."
+    """Snowflake's error for the token at pos, or for an unterminated comment or quoted name."""
+    unterminated_quote = name.startswith('"', pos) and not _QUOTED.match(name, pos) and pos + 1 < len(name)
+    if name.startswith("/*", pos) or unterminated_quote:
+        line, position = _line_position(name, len(name))
+        msg = f"parse error line {line} at position {position} near '<EOF>'."
     else:
         token = token_match.group() if (token_match := _TOKEN.match(name, pos)) else "<EOF>"
-        msg = f"syntax error line 1 at position {pos} unexpected '{token}'."
+        line, position = _line_position(name, pos)
+        msg = f"syntax error line {line} at position {position} unexpected '{token}'."
     return ProgrammingError(msg=f"SQL compilation error:\n{msg}", errno=1003, sqlstate="42000")
 
 
@@ -216,8 +266,8 @@ def _table_does_not_exist(parts: list[str]) -> ProgrammingError:
 
 
 def _display(name: str) -> str:
-    """A name as Snowflake shows it in an error message."""
-    return name if _UPPER_CASE.fullmatch(name) else _quote(name)
+    """A name as Snowflake shows it in an error message, which doesn't double a double quote inside it."""
+    return name if _UPPER_CASE.fullmatch(name) else f'"{name}"'
 
 
 def _duckdb_target(conn: FakeSnowflakeConnection, table: exp.Table) -> str:
