@@ -547,21 +547,30 @@ class SessionCatalog:
             return None, None
 
         alter_kind: RelationKind = "VIEW" if str(expression.args.get("kind") or "").upper() == "VIEW" else "TABLE"
-        # Snowflake checks the kind of the object the name resolves to, a temporary one first, where DuckDB
-        # would let ALTER TABLE rename a view.
+        # Snowflake checks the kind of the object the name resolves to, a temporary one first.
         found_kind = (
             resolved.kind
             if isinstance(resolved, TempTable)
             else self._store.permanent_relation_kind(*resolved.logical_name)
         )
         if found_kind is not None and found_kind != alter_kind:
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=(
-                    f"SQL compilation error: Object found is of type '{found_kind}', not specified type '{alter_kind}'."
-                ),
-                errno=2203,
-                sqlstate="02000",
-            )
+            if alter_kind == "VIEW":
+                # ALTER VIEW only gets here to RENAME, which Snowflake rejects on a table this way.
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="SQL compilation error:\nEmpty SQL statement.",
+                    errno=900,
+                    sqlstate="42601",
+                )
+            if not _is_rename(expression):
+                # ALTER TABLE renames a view, but changes nothing else of one.
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=(
+                        "SQL compilation error: "
+                        f"Object found is of type '{found_kind}', not specified type '{alter_kind}'."
+                    ),
+                    errno=2203,
+                    sqlstate="02000",
+                )
 
         actions = expression.args.get("actions") or []
         if isinstance(resolved, PermanentTable):

@@ -467,32 +467,30 @@ def test_info_schema_columns_rename_of_missing_source(cur: snowflake.connector.c
 
 
 @pytest.mark.parametrize("if_exists", ["", "if exists "])
-@pytest.mark.parametrize(
-    ("create", "alter", "message"),
-    [
-        (
-            "create view example as select parse_json('[]')::array x",
-            "alter table {if_exists}example rename to renamed",
-            "Object found is of type 'VIEW', not specified type 'TABLE'.",
-        ),
-        (
-            "create table example (x array)",
-            "alter view {if_exists}example rename to renamed",
-            "Object found is of type 'TABLE', not specified type 'VIEW'.",
-        ),
-    ],
-    ids=["alter-table-on-view", "alter-view-on-table"],
-)
-def test_info_schema_columns_rename_of_the_other_kind(
-    cur: snowflake.connector.cursor.SnowflakeCursor, create: str, alter: str, message: str, if_exists: str
+def test_info_schema_columns_view_renamed_by_alter_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor, if_exists: str
 ):
-    cur.execute(create)
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute(alter.format(if_exists=if_exists))
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2203, "02000")
-    assert message in excinfo.value.msg
+    # ALTER TABLE renames a view too
+    cur.execute("create view example as select parse_json('[]')::array x, 'a'::varchar(5) s")
+    cur.execute(f"alter table {if_exists}example rename to renamed")
+    cur.execute(
+        "select table_name, column_name, data_type, character_maximum_length from information_schema.columns "
+        "where table_name in ('EXAMPLE', 'RENAMED') order by ordinal_position"
+    )
+    assert cur.fetchall() == [("RENAMED", "X", "ARRAY", None), ("RENAMED", "S", "TEXT", 5)]
 
-    # nothing was renamed, so the metadata stays with its relation
+
+@pytest.mark.parametrize("if_exists", ["", "if exists "])
+def test_info_schema_columns_alter_view_rename_of_a_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor, if_exists: str
+):
+    cur.execute("create table example (x array)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"alter view {if_exists}example rename to renamed")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (900, "42601")
+    assert excinfo.value.raw_msg == "SQL compilation error:\nEmpty SQL statement."
+
+    # nothing was renamed, so the metadata stays with its table
     cur.execute(
         "select table_name, data_type from information_schema.columns where table_name in ('EXAMPLE', 'RENAMED')"
     )

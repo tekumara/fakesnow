@@ -653,31 +653,26 @@ def test_drop_schema_prunes_orphaned_temporary_view(cur: snowflake.connector.cur
 
 @pytest.mark.parametrize("shadowed", [False, True])
 @pytest.mark.parametrize(
-    ("create", "alter", "message"),
+    ("create", "alter", "error"),
     [
         (
             "CREATE TEMP TABLE kind_t (t INT)",
             "ALTER VIEW kind_t RENAME TO renamed_t",
-            "Object found is of type 'TABLE', not specified type 'VIEW'.",
-        ),
-        (
-            "CREATE TEMPORARY VIEW kind_t AS SELECT 1 AS t",
-            "ALTER TABLE kind_t RENAME TO renamed_t",
-            "Object found is of type 'VIEW', not specified type 'TABLE'.",
+            (900, "42601", "SQL compilation error:\nEmpty SQL statement."),
         ),
         (
             "CREATE TEMPORARY VIEW kind_t AS SELECT 1 AS t",
             "ALTER TABLE kind_t ADD COLUMN u INT",
-            "Object found is of type 'VIEW', not specified type 'TABLE'.",
+            (2203, "02000", "SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'."),
         ),
     ],
-    ids=["alter-view-on-table", "rename-table-on-view", "add-column-on-view"],
+    ids=["alter-view-on-table", "add-column-on-view"],
 )
 def test_alter_of_the_other_kind_on_temporary_relation_errors(
-    cur: snowflake.connector.cursor.SnowflakeCursor, create: str, alter: str, message: str, shadowed: bool
+    cur: snowflake.connector.cursor.SnowflakeCursor, create: str, alter: str, error: tuple, shadowed: bool
 ) -> None:
-    # The temporary relation takes precedence over a permanent one of its name, so ALTER finds it and,
-    # as DROP does, rejects the other kind.
+    # The temporary relation takes precedence over a permanent one of its name, so ALTER finds it and rejects
+    # the other kind.
     if shadowed:
         # a permanent relation of the kind the ALTER names
         cur.execute("CREATE VIEW kind_t AS SELECT 1 AS p" if "ALTER VIEW" in alter else "CREATE TABLE kind_t (p INT)")
@@ -685,8 +680,24 @@ def test_alter_of_the_other_kind_on_temporary_relation_errors(
 
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute(alter)
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2203, "02000")
-    assert message in excinfo.value.msg
+    assert (excinfo.value.errno, excinfo.value.sqlstate, excinfo.value.raw_msg) == error
+
+
+@pytest.mark.parametrize("shadowed", [False, True])
+def test_alter_table_renames_temporary_view(cur: snowflake.connector.cursor.SnowflakeCursor, shadowed: bool) -> None:
+    # ALTER TABLE renames a view, the temporary one first
+    if shadowed:
+        cur.execute("CREATE TABLE kind_t (p INT)")
+    cur.execute("CREATE TEMPORARY VIEW kind_t AS SELECT 1 AS t")
+
+    cur.execute("ALTER TABLE kind_t RENAME TO renamed_t")
+    assert cur.fetchall() == [("Statement executed successfully.",)]
+
+    cur.execute("SELECT t FROM renamed_t")
+    assert cur.fetchall() == [(1,)]
+    if shadowed:
+        cur.execute("SELECT p FROM kind_t")
+        assert cur.fetchall() == []
 
 
 def test_alter_temporary_view_rename_keeps_column_metadata(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
