@@ -1121,7 +1121,14 @@ def test_write_pandas_overwrite_auto_create_cleanup_keeps_original_error(
 @pytest.mark.parametrize(
     ("target_column", "dataframe_column", "quote_identifiers", "identifier"),
     # Snowflake leaves the quotes off a name that is valid unquoted, as "ID" is
-    [("ID", "id", True, '"id"'), ("id", "ID", True, "ID"), ("id", "id", False, "ID")],
+    [
+        ("ID", "id", True, '"id"'),
+        ("id", "ID", True, "ID"),
+        ("id", "id", False, "ID"),
+        ("ID", "SELECT", True, "SELECT"),
+        # nor does it double a quote inside a name
+        ("ID", 'a"b', True, '"a"b"'),
+    ],
 )
 def test_write_pandas_column_case_mismatch(
     conn: snowflake.connector.SnowflakeConnection,
@@ -1179,20 +1186,59 @@ def test_write_pandas_unquoted_column_names_reserved_by_duckdb(conn: snowflake.c
         assert cur.fetchall() == [(1, 2)]
 
 
-@pytest.mark.xfail(
-    reason="fakesnow shares the rule rejecting unquoted names Snowflake reserves only from #482", strict=True
+@pytest.mark.parametrize(
+    "name",
+    [
+        "when",
+        "default",
+        "join",
+        pytest.param(
+            "case",
+            marks=pytest.mark.xfail(
+                reason="fakesnow puts the unquoted column into its own CREATE TABLE, where case can't be parsed",
+                strict=True,
+            ),
+        ),
+    ],
 )
-@pytest.mark.parametrize("name", ["group", "order", "qualify", "null"])
-def test_write_pandas_unquoted_column_name_reserved_by_snowflake(
+def test_write_pandas_auto_create_unquoted_column_name_snowflake_accepts(
     conn: snowflake.connector.SnowflakeConnection, name: str
 ):
     with conn.cursor() as cur:
-        cur.execute(f'create table example ("{name.upper()}" int)')
+        df = pd.DataFrame({name: [7]})
+        snowflake.connector.pandas_tools.write_pandas(
+            conn, df, "EXAMPLE", auto_create_table=True, quote_identifiers=False
+        )
+
+        cur.execute(f'select "{name.upper()}" from example')
+        assert cur.fetchall() == [(7,)]
+
+
+@pytest.mark.xfail(
+    reason=(
+        "write_pandas doesn't check an unquoted column name against the words Snowflake reserves, so it accepts it "
+        "or, with auto_create_table, fails with another error. #482's check covers only some of these words, not "
+        "select, from, where, values or not, and doesn't run on write_pandas's columns"
+    ),
+    strict=True,
+)
+@pytest.mark.parametrize("auto_create_table", [False, True])
+@pytest.mark.parametrize("name", ["group", "order", "qualify", "null", "select", "from", "where", "values", "not"])
+def test_write_pandas_unquoted_column_name_reserved_by_snowflake(
+    conn: snowflake.connector.SnowflakeConnection, name: str, auto_create_table: bool
+):
+    with conn.cursor() as cur:
+        if not auto_create_table:
+            cur.execute(f'create table example ("{name.upper()}" int)')
 
         df = pd.DataFrame({name: [7]})
+        # the connector puts the column unquoted into its COPY INTO, or CREATE TABLE, which Snowflake can't parse
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-            snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", quote_identifiers=False)
-        assert excinfo.value.errno == 1003
+            snowflake.connector.pandas_tools.write_pandas(
+                conn, df, "EXAMPLE", quote_identifiers=False, auto_create_table=auto_create_table
+            )
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+        assert f"unexpected '{name}'." in str(excinfo.value)
 
 
 def test_write_pandas_overwrite_quoted_table_name(conn: snowflake.connector.SnowflakeConnection):
