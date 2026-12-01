@@ -564,6 +564,15 @@ def test_write_pandas_table_name_reserved_by_snowflake(
         ("example /* unterminated", "parse error line 1 at position 23 near '<EOF>'."),
         ("example --c\nx", "syntax error line 2 at position 0 unexpected 'x'."),
         ('identifier("example")', "syntax error line 1 at position 11 unexpected '\"example\"'."),
+        # Snowflake's whitespace is space, tab, newline and carriage return, and it names a character it doesn't
+        # take with the one after it
+        ("\vexample", "syntax error line 1 at position 0 unexpected '\x0be'."),
+        ("\xa0example", "syntax error line 1 at position 0 unexpected '\xa0e'."),
+        ("example\u2003", "syntax error line 1 at position 7 unexpected '\u2003'."),
+        ("éxample", "syntax error line 1 at position 0 unexpected 'éx'."),
+        ("_", "syntax error line 1 at position 0 unexpected '_'."),
+        # a block comment doesn't nest
+        ("/* a /* b */ example */", "syntax error line 1 at position 21 unexpected '*'."),
         pytest.param(
             "identifier('example') x",
             "syntax error line 1 at position 22 unexpected 'x'.",
@@ -598,6 +607,10 @@ def test_write_pandas_table_name_must_be_a_name(conn: snowflake.connector.Snowfl
         "schema1 . example",
         "/*a*/ schema1 /*b*/ . /*c*/ example /*d*/",
         "schema1.--c\nexample",
+        "example --c\r",
+        "example //c\r\n",
+        "\rexample\r",
+        "/* /* */ example",
     ],
 )
 def test_write_pandas_table_name_with_comments(conn: snowflake.connector.SnowflakeConnection, name: str):
@@ -610,6 +623,42 @@ def test_write_pandas_table_name_with_comments(conn: snowflake.connector.Snowfla
 
         cur.execute("select * from example")
         assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("comment", ["--c\r", "//c\r", "--c\r\n", "--c\n"])
+def test_write_pandas_line_comment_ends_at_line_break(
+    conn: snowflake.connector.SnowflakeConnection, comment: str, overwrite: bool
+):
+    with conn.cursor() as cur:
+        cur.execute("create table schema1 (ID int)")
+        cur.execute("create table other (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        # the comment ends at the line break, so the name is schema1.other, not the table schema1
+        snowflake.connector.pandas_tools.write_pandas(
+            conn, df, f"schema1 {comment}.other", quote_identifiers=False, overwrite=overwrite
+        )
+
+        cur.execute("select * from other")
+        assert cur.fetchall() == [(1,)]
+        cur.execute("select * from schema1.schema1")
+        assert cur.fetchall() == []
+
+
+def test_write_pandas_line_comment_runs_past_vertical_tab(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create table schema1 (ID int)")
+        cur.execute("create table other (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        # only a newline or carriage return ends the comment, so the name is the table schema1
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "schema1 --c\v.other", quote_identifiers=False)
+
+        cur.execute("select * from schema1.schema1")
+        assert cur.fetchall() == [(1,)]
+        cur.execute("select * from other")
+        assert cur.fetchall() == []
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
@@ -723,6 +772,44 @@ def test_write_pandas_dollar_quoted_identifier_table_name(
 
         cur.execute("select * from example")
         assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.skipif(CONNECTOR_4, reason="connector 4 quotes a name containing a single quote")
+@pytest.mark.xfail(
+    raises=NotImplementedError,
+    reason="Snowflake decodes escapes in identifier('...'), such as \\x42, which fakesnow doesn't, so it refuses",
+    strict=True,
+)
+@pytest.mark.parametrize(
+    ("name", "table"), [("identifier('\"a\\x42b\"')", '"aBb"'), ("identifier('OTH\\ER')", "other")]
+)
+def test_write_pandas_identifier_table_name_with_escape(
+    conn: snowflake.connector.SnowflakeConnection, name: str, table: str
+):
+    with conn.cursor() as cur:
+        cur.execute(f"create table {table} (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        snowflake.connector.pandas_tools.write_pandas(conn, df, name, quote_identifiers=False)
+
+        cur.execute(f"select * from {table}")
+        assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize("name", ['identifier($$"a\\x42b"$$)', '"a\\x42b"'])
+def test_write_pandas_table_name_keeps_backslash(conn: snowflake.connector.SnowflakeConnection, name: str):
+    with conn.cursor() as cur:
+        cur.execute('create table "a\\x42b" (ID int)')
+        cur.execute('create table "aBb" (ID int)')
+
+        df = pd.DataFrame({"ID": [1]})
+        # a $$ string and a quoted name keep a backslash as it is
+        snowflake.connector.pandas_tools.write_pandas(conn, df, name, quote_identifiers=False)
+
+        cur.execute('select * from "a\\x42b"')
+        assert cur.fetchall() == [(1,)]
+        cur.execute('select * from "aBb"')
+        assert cur.fetchall() == []
 
 
 @pytest.mark.parametrize(

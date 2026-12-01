@@ -150,12 +150,14 @@ def write_pandas(
 
 
 # the connector binds a table name to IDENTIFIER(?), which takes unquoted and quoted names separated by dots, with
-# whitespace and comments around them
+# whitespace and comments around them. Only what Snowflake was seen to accept is accepted: its whitespace is space, tab,
+# newline and carriage return, and a -- or // comment ends at a newline or carriage return.
 _UNQUOTED = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _QUOTED = re.compile(r'"((?:[^"]|"")*)"')
 _UPPER_CASE = re.compile(r"[A-Z_][A-Z0-9_$]*")
-_SPACE = re.compile(r"(?:\s|/\*.*?\*/|(?:--|//)[^\n]*)*", re.DOTALL)
-_TOKEN = re.compile(r'"(?:[^"]|"")*"|\d+|\w+|\S')
+_SPACE = re.compile(r"(?:[ \t\n\r]|/\*.*?\*/|(?:--|//)[^\n\r]*)*", re.DOTALL)
+# Snowflake names a character it doesn't take, such as a vertical tab or é, with the character after it
+_TOKEN = re.compile(r'"(?:[^"]|"")*"|[0-9]+|[A-Za-z_$][A-Za-z0-9_$]*|#.?|[!-~]|..?', re.DOTALL)
 # the name may itself be identifier('x') or identifier($$x$$), which IDENTIFIER() resolves to x
 _STRING = re.compile(r"'((?:[^']|'')*)'|\$\$(.*?)\$\$", re.DOTALL)
 
@@ -192,7 +194,8 @@ def _resolve_table(name: str, *, creates: bool) -> list[str]:
         if quoted := _QUOTED.match(name, pos):
             parts.append(quoted.group(1).replace('""', '"'))
             pos = quoted.end()
-        elif unquoted := _UNQUOTED.match(name, pos):
+        elif (unquoted := _UNQUOTED.match(name, pos)) and unquoted.group() != "_":
+            # Snowflake takes _ only as part of a longer name
             parts.append(unquoted.group().upper())
             pos = unquoted.end()
         else:
@@ -227,13 +230,16 @@ def _identifier_call(name: str, pos: int) -> tuple[int, str, str] | None:
     literal_pos = _skip_space(name, pos + 1)
     if not (literal := _STRING.match(name, literal_pos)):
         raise _syntax_error(name, literal_pos)
+    single, dollar = literal.groups()
+    if single is not None and "\\" in single:
+        # Snowflake decodes escapes such as \x42 in the string, which fakesnow doesn't, so it can't tell the table
+        raise NotImplementedError("write_pandas with a backslash in identifier('...')")
     pos = _skip_space(name, literal.end())
     if not name.startswith(")", pos):
         raise _syntax_error(name, pos)
     pos = _skip_space(name, pos + 1)
     if pos != len(name):
         raise _syntax_error(name, pos)
-    single, dollar = literal.groups()
     return literal_pos, literal.group(), single.replace("''", "'") if single is not None else dollar
 
 
