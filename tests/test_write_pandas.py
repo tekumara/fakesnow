@@ -504,11 +504,15 @@ def test_write_pandas_unquoted_column_name_lands_in_upper_case_column(conn: snow
 
 
 @pytest.mark.parametrize(
-    ("name", "quoted"),
-    [("my-table", '"my-table"'), ("my table", '"my table"'), ('my"table', '"my""table"'), ("qualify", '"QUALIFY"')],
+    ("name", "quoted", "error"),
+    [
+        ("my-table", '"my-table"', "syntax error line 1 at position 2 unexpected '-'."),
+        ("my table", '"my table"', "syntax error line 1 at position 3 unexpected 'table'."),
+        ('my"table', '"my""table"', "parse error line 1 at position 8 near '<EOF>'."),
+    ],
 )
 def test_write_pandas_unquoted_table_name_must_be_valid(
-    conn: snowflake.connector.SnowflakeConnection, name: str, quoted: str
+    conn: snowflake.connector.SnowflakeConnection, name: str, quoted: str, error: str
 ):
     with conn.cursor() as cur:
         cur.execute(f"create table {quoted} (ID int)")
@@ -516,38 +520,46 @@ def test_write_pandas_unquoted_table_name_must_be_valid(
         df = pd.DataFrame({"ID": [1]})
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             snowflake.connector.pandas_tools.write_pandas(conn, df, name, quote_identifiers=False)
-        assert excinfo.value.errno == 1003
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+        assert error in str(excinfo.value)
 
         cur.execute(f"select * from {quoted}")
         assert cur.fetchall() == []
 
 
-@pytest.mark.xfail(
-    reason="fakesnow shares the rule rejecting unquoted names Snowflake reserves only from #482", strict=True
+@pytest.mark.parametrize(
+    ("name", "quote_identifiers", "quoted"),
+    [
+        ("group", False, '"GROUP"'),
+        ("qualify", False, '"QUALIFY"'),
+        ("select", False, '"SELECT"'),
+        ("group", True, '"group"'),
+        ("qualify", True, '"qualify"'),
+        ("select", True, '"select"'),
+    ],
 )
-def test_write_pandas_unquoted_table_name_reserved_by_snowflake(conn: snowflake.connector.SnowflakeConnection):
+def test_write_pandas_table_name_reserved_by_snowflake(
+    conn: snowflake.connector.SnowflakeConnection, name: str, quote_identifiers: bool, quoted: str
+):
     with conn.cursor() as cur:
-        cur.execute('create table "GROUP" (ID int)')
+        cur.execute(f"create table {quoted} (ID int)")
 
         df = pd.DataFrame({"ID": [1]})
-        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-            snowflake.connector.pandas_tools.write_pandas(conn, df, "group", quote_identifiers=False)
-        assert excinfo.value.errno == 1003
+        # the connector binds the name to IDENTIFIER(?), which takes a word Snowflake reserves in SQL
+        snowflake.connector.pandas_tools.write_pandas(conn, df, name, quote_identifiers=quote_identifiers)
+
+        cur.execute(f"select * from {quoted}")
+        assert cur.fetchall() == [(1,)]
 
 
 @pytest.mark.parametrize(
-    "name",
+    ("name", "error"),
     [
-        "table(1)",
-        "db1.schema1.example.x",
-        "example at(offset => -60)",
-        pytest.param(
-            "identifier('example')",
-            marks=pytest.mark.skipif(CONNECTOR_4, reason="connector 4 quotes a name containing a single quote"),
-        ),
+        ("table(1)", "syntax error line 1 at position 5 unexpected '('."),
+        ("example at(offset => -60)", "syntax error line 1 at position 8 unexpected 'at'."),
     ],
 )
-def test_write_pandas_table_name_must_be_a_name(conn: snowflake.connector.SnowflakeConnection, name: str):
+def test_write_pandas_table_name_must_be_a_name(conn: snowflake.connector.SnowflakeConnection, name: str, error: str):
     with conn.cursor() as cur:
         cur.execute("create table example (ID int)")
 
@@ -555,10 +567,56 @@ def test_write_pandas_table_name_must_be_a_name(conn: snowflake.connector.Snowfl
         # the connector binds the name to IDENTIFIER(?), so it can't be a table expression
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             snowflake.connector.pandas_tools.write_pandas(conn, df, name, quote_identifiers=False)
-        assert excinfo.value.errno == 1003
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+        assert error in str(excinfo.value)
 
         cur.execute("select * from example")
         assert cur.fetchall() == []
+
+
+@pytest.mark.parametrize(("quote_identifiers", "shown"), [(False, "DB1.SCHEMA1.EXAMPLE.X")])
+def test_write_pandas_table_name_with_four_parts(
+    conn: snowflake.connector.SnowflakeConnection, quote_identifiers: bool, shown: str
+):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        # unquoted, the name has a part too many; quoted, the connector makes it one name, of a missing table
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(
+                conn, df, "db1.schema1.example.x", quote_identifiers=quote_identifiers
+            )
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+        assert f"Table '{shown}' does not exist" in str(excinfo.value)
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == []
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_write_pandas_auto_create_table_name_with_four_parts(
+    conn: snowflake.connector.SnowflakeConnection, overwrite: bool
+):
+    df = pd.DataFrame({"ID": [1]})
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        snowflake.connector.pandas_tools.write_pandas(
+            conn, df, "db1.schema1.example.x", quote_identifiers=False, auto_create_table=True, overwrite=overwrite
+        )
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2043, "02000")
+
+
+@pytest.mark.skipif(CONNECTOR_4, reason="connector 4 quotes a name containing a single quote")
+def test_write_pandas_identifier_table_name(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        # connector 5 binds the name unchanged, and IDENTIFIER() resolves identifier('example') to example
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "identifier('example')", quote_identifiers=False)
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == [(1,)]
 
 
 def test_write_pandas_temporary_table(conn: snowflake.connector.SnowflakeConnection):

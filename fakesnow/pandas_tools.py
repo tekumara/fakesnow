@@ -2,21 +2,18 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import struct
 import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-import sqlglot
 from duckdb import DuckDBPyConnection
 from snowflake.connector.errors import ProgrammingError
 from snowflake.connector.pandas_tools import build_location_helper
 from sqlglot import exp
-from sqlglot.errors import ParseError, TokenError
 
 from fakesnow.conn import FakeSnowflakeConnection
-from fakesnow.dialect import syntax_error
-from fakesnow.transforms import upper_case_unquoted_identifiers
 
 if TYPE_CHECKING:
     # don't require pandas or numpy at import time
@@ -100,11 +97,12 @@ def write_pandas(
 ) -> WritePandasResult:
     # qualify the name as the installed connector does: connector 5 quotes each part, doubling any embedded quotes,
     # while connector 4 adds quotes to a part only where it doesn't already start or end with one
-    name = build_location_helper(database, schema, table_name, quote_identifiers)
-    # fail on a name Snowflake can't parse before changing anything
-    table = _parse_table(name)
+    location = build_location_helper(database, schema, table_name, quote_identifiers)
+    # fail on a name Snowflake can't resolve before changing anything
+    table = _resolve_table(location, auto_create_table=auto_create_table)
+    name = table.sql(dialect="snowflake")
 
-    target = name
+    target_table, target = table, name
     if auto_create_table:
         cols = [
             f"{_quote(c) if quote_identifiers else c} {sql_type(t, use_logical_type=bool(use_logical_type))}"
@@ -115,9 +113,11 @@ def write_pandas(
             # like the connector, load a new table and then swap it in for the one it replaces, so its schema
             # matches the dataframe. Create it beside that table: on Snowflake the connector's rename can move a
             # table into another schema, but DuckDB's rename can't.
-            staging = table.copy()
-            staging.set("this", exp.to_identifier(f"__WRITE_PANDAS_TABLE_{uuid.uuid4().hex[:16].upper()}", quoted=True))
-            target = staging.sql(dialect="snowflake")
+            target_table = table.copy()
+            target_table.set(
+                "this", exp.to_identifier(f"__WRITE_PANDAS_TABLE_{uuid.uuid4().hex[:16].upper()}", quoted=True)
+            )
+            target = target_table.sql(dialect="snowflake")
 
         conn.cursor().execute(f"CREATE TABLE IF NOT EXISTS {target} ({','.join(cols)})")
     elif overwrite:
@@ -125,7 +125,7 @@ def write_pandas(
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
     try:
-        count = _insert_df(conn._duck_conn, df, _duckdb_target(conn, _parse_table(target)))  # noqa: SLF001
+        count = _insert_df(conn._duck_conn, df, _duckdb_target(conn, target_table))  # noqa: SLF001
         if target != name:
             conn.cursor().execute(f"DROP TABLE IF EXISTS {name}")
             conn.cursor().execute(f"ALTER TABLE {target} RENAME TO {name}")
@@ -143,26 +143,84 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
-def _parse_table(name: str) -> exp.Table:
-    """Parse a qualified name as Snowflake would, so a name that isn't valid unquoted, such as my-table, fails."""
-    try:
-        table = sqlglot.parse_one(name, read="snowflake", into=exp.Table)
-    except ParseError as error:
-        raise syntax_error(error) from None
-    except TokenError as error:
-        # an unbalanced quote, such as connector 4 leaves in a"b
-        raise ProgrammingError(msg=str(error), errno=1003, sqlstate="42000") from None
-    # the connector binds the name to IDENTIFIER(?), so only a plain (database.)(schema.)table name resolves
-    parts = {key: value for key, value in table.args.items() if value}
-    if parts.keys() - {"this", "db", "catalog"} or not all(isinstance(part, exp.Identifier) for part in parts.values()):
-        raise ProgrammingError(msg=f"SQL compilation error:\ninvalid table name {name}", errno=1003, sqlstate="42000")
-    return table
+# the connector binds a table name to IDENTIFIER(?), which takes unquoted and quoted names
+_UNQUOTED = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_QUOTED = re.compile(r'"((?:[^"]|"")*)"')
+_UPPER_CASE = re.compile(r"[A-Z_][A-Z0-9_$]*")
+_TOKEN = re.compile(r"\w+|\S")
+# connector 5 binds identifier('x') unchanged, and IDENTIFIER() resolves it to x
+_IDENTIFIER_CALL = re.compile(r"\s*identifier\s*\(\s*'((?:[^']|'')*)'\s*\)\s*", re.IGNORECASE)
+
+
+def _resolve_table(name: str, *, auto_create_table: bool) -> exp.Table:
+    """Resolve a table name as Snowflake's IDENTIFIER() does, so an unquoted name may be a word Snowflake reserves
+    in SQL, such as qualify, while a name that isn't one to three unquoted or quoted parts, such as my-table, fails.
+    """
+    if call := _IDENTIFIER_CALL.fullmatch(name):
+        return _resolve_table(call.group(1).replace("''", "'"), auto_create_table=auto_create_table)
+
+    parts: list[str] = []
+    pos = 0
+    while True:
+        pos = _skip_space(name, pos)
+        if quoted := _QUOTED.match(name, pos):
+            parts.append(quoted.group(1).replace('""', '"'))
+            pos = quoted.end()
+        elif unquoted := _UNQUOTED.match(name, pos):
+            parts.append(unquoted.group().upper())
+            pos = unquoted.end()
+        else:
+            raise _syntax_error(name, pos)
+        pos = _skip_space(name, pos)
+        if pos == len(name):
+            break
+        if name[pos] != ".":
+            raise _syntax_error(name, pos)
+        pos += 1
+
+    if len(parts) > 3:
+        if auto_create_table:
+            # as Snowflake reports for the connector's CREATE TABLE IF NOT EXISTS
+            raise ProgrammingError(
+                msg="SQL compilation error:\nObject does not exist, or operation cannot be performed.",
+                errno=2043,
+                sqlstate="02000",
+            )
+        raise _table_does_not_exist(parts)
+    this, db, catalog = [*reversed(parts), None, None][:3]
+    return exp.table_(this, db, catalog, quoted=True)
+
+
+def _skip_space(name: str, pos: int) -> int:
+    while pos < len(name) and name[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _syntax_error(name: str, pos: int) -> ProgrammingError:
+    """Snowflake's error for the token at pos, or for an unterminated quoted name."""
+    if pos < len(name) and name[pos] == '"' and not _QUOTED.match(name, pos):
+        msg = f"parse error line 1 at position {len(name)} near '<EOF>'."
+    else:
+        token = token_match.group() if (token_match := _TOKEN.match(name, pos)) else "<EOF>"
+        msg = f"syntax error line 1 at position {pos} unexpected '{token}'."
+    return ProgrammingError(msg=f"SQL compilation error:\n{msg}", errno=1003, sqlstate="42000")
+
+
+def _table_does_not_exist(parts: list[str]) -> ProgrammingError:
+    # Snowflake names the table as given, quoting a part only where it isn't a valid upper-case unquoted name
+    shown = ".".join(_display(part) for part in parts)
+    return ProgrammingError(msg=f"SQL compilation error:\nTable '{shown}' does not exist", errno=1757, sqlstate="42601")
+
+
+def _display(name: str) -> str:
+    """A name as Snowflake shows it in an error message."""
+    return name if _UPPER_CASE.fullmatch(name) else _quote(name)
 
 
 def _duckdb_target(conn: FakeSnowflakeConnection, table: exp.Table) -> str:
     """The DuckDB table an INSERT into table writes to, which is a temporary table if one shadows it."""
-    insert = exp.Insert(this=table.transform(upper_case_unquoted_identifiers))
-    bound = conn.catalog.prepare(insert, conn.database, conn.schema)
+    bound = conn.catalog.prepare(exp.Insert(this=table), conn.database, conn.schema)
     return bound.expression.this.sql(dialect="duckdb")
 
 
