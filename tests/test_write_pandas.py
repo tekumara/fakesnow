@@ -1120,7 +1120,8 @@ def test_write_pandas_overwrite_auto_create_cleanup_keeps_original_error(
 
 @pytest.mark.parametrize(
     ("target_column", "dataframe_column", "quote_identifiers", "identifier"),
-    [("ID", "id", True, '"id"'), ("id", "ID", True, '"ID"'), ("id", "id", False, "ID")],
+    # Snowflake leaves the quotes off a name that is valid unquoted, as "ID" is
+    [("ID", "id", True, '"id"'), ("id", "ID", True, "ID"), ("id", "id", False, "ID")],
 )
 def test_write_pandas_column_case_mismatch(
     conn: snowflake.connector.SnowflakeConnection,
@@ -1136,6 +1137,7 @@ def test_write_pandas_column_case_mismatch(
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", quote_identifiers=quote_identifiers)
 
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
         assert f"invalid identifier '{identifier}'" in str(excinfo.value)
 
 
