@@ -320,6 +320,9 @@ class ColumnCase(NamedTuple):
     # binds it to a column or alias that matches exactly, but DuckDB, which matches regardless of case,
     # could bind it to a different one.
     invalid: bool
+    # where an invalid column is, which decides Snowflake's error: "column", "star" for one a star's EXCLUDE,
+    # REPLACE or RENAME names, "using" for a JOIN's USING column, or "qualifier" for the qualifier of a t.*
+    kind: str = "column"
 
 
 class ColumnsOf:
@@ -394,12 +397,16 @@ def miscased_column(expression: Expr, table_columns: Callable[[exp.Table], Seque
             level = level.parent
         return result
 
+    def star_judged(column: Expr, star: exp.Star, scope: Scope) -> ColumnCase | None:
+        # EXCLUDE, REPLACE and RENAME name a column of the star's sources, never a select alias
+        judged = _judge(column, [_Level(_star_sources(star, scope_sources(scope)), set())], writes=writes)
+        return judged._replace(kind="star") if judged and judged.invalid else judged
+
     for scope in traverse_scope(expression):
         # scope.columns leaves out unqualified HAVING, QUALIFY and EXCLUDE columns
         for node in scope.walk():
-            if isinstance(node, exp.Column) and isinstance(star := node.parent, exp.Star) and node.arg_key == "except_":
-                # EXCLUDE names a column of the star's sources, never a select alias
-                if judged := _judge(node, [_Level(_star_sources(star, scope_sources(scope)), set())], writes=writes):
+            if isinstance(node, exp.Column) and (star := _modifying_star(node)):
+                if judged := star_judged(node, star, scope):
                     return judged
             elif isinstance(node, exp.Column):
                 judged = _judge(
@@ -414,13 +421,7 @@ def miscased_column(expression: Expr, table_columns: Callable[[exp.Table], Seque
             elif isinstance(node, exp.Star):
                 # SELECT * REPLACE (... AS col) names a column of the star's sources
                 for alias in node.args.get("replace") or []:
-                    if isinstance(alias, exp.Alias) and (
-                        judged := _judge(
-                            alias.args["alias"],
-                            [_Level(_star_sources(node, scope_sources(scope)), set())],
-                            writes=writes,
-                        )
-                    ):
+                    if isinstance(alias, exp.Alias) and (judged := star_judged(alias.args["alias"], node, scope)):
                         return judged
         if isinstance(select := scope.expression, exp.Select) and (
             found := _miscased_joins(select.args.get("from_"), select.args.get("joins"), scope_sources(scope))
@@ -499,19 +500,21 @@ def _judge(
             similar = [key for key, names in sources.items() if _has_in_any_case(name, names or ())]
             alias_exact = name in aliases
             alias_similar = [alias for alias in aliases if alias.upper() == name.upper()]
-            if i > 0 and alias_similar:
-                # DuckDB binds a subquery's column to the query's column of that name, in any case, before
-                # its select alias. Whether Snowflake binds the alias isn't known, so refuse where it could
-                # matter: an alias matching exactly beside a column in another case, or with no column
-                if (alias_exact and not exact) or not similar:
-                    return ColumnCase(column, invalid=False)
+            if i > 0:
+                # Snowflake doesn't bind a subquery's column to the select alias of a query it's in. DuckDB
+                # does, in any case, when no column of that query has the name in any case
+                if alias_similar and not similar and duckdb_level is None:
+                    duckdb_level = i
                 alias_exact, alias_similar = False, []
         if duckdb_level is None and (similar or alias_similar):
             duckdb_level = i
         if exact or alias_exact:
             break
     else:
-        return ColumnCase(column, invalid=True) if duckdb_level is not None else None
+        if duckdb_level is None:
+            return None
+        # a t.* whose qualifier names no source is an unknown object rather than an invalid identifier
+        return ColumnCase(column, invalid=True, kind="qualifier" if not name else "column")
 
     if duckdb_level is not None and duckdb_level < i:
         # DuckDB binds it in an inner query, to a column named in another case
@@ -540,6 +543,15 @@ def _judge(
         return ColumnCase(column, invalid=False) if alias_fallback and any(a != name for a in alias_similar) else None
     # bound to an alias, where DuckDB would prefer a column in another case
     return ColumnCase(column, invalid=False) if similar or len(alias_similar) > 1 else None
+
+
+def _modifying_star(column: exp.Column) -> exp.Star | None:
+    """The star whose EXCLUDE, or the old name in whose RENAME, a column is."""
+    if isinstance(star := column.parent, exp.Star) and column.arg_key == "except_":
+        return star
+    if isinstance(renamed := column.parent, exp.Alias) and renamed.arg_key == "rename" and renamed.this is column:
+        return renamed.parent if isinstance(renamed.parent, exp.Star) else None
+    return None
 
 
 def _bare_order_column(column: exp.Column, query: Expr) -> bool:
@@ -715,7 +727,7 @@ def _miscased_joins(from_: Expr | None, joins: list[exp.Join] | None, sources: S
                 continue
             for side in (left, [right]):
                 if side and (judged := _judge(identifier, [_Level({key: sources.get(key) for key in side}, set())])):
-                    return judged
+                    return judged._replace(kind="using") if judged.invalid else judged
         if str(join.args.get("method") or "").upper() == "NATURAL":
             left_names = [sources.get(key) for key in left]
             if all(names is not None for names in left_names) and (
@@ -809,7 +821,7 @@ def _source_columns(source: exp.Table | Scope | Expr | None, columns_of: Columns
     if not isinstance(source, Scope):
         return _relation_columns(source, columns_of)
     node = source.expression
-    if isinstance(node, exp.Lateral):
+    if isinstance(node, (exp.Lateral, exp.TableFromRows)):
         return _relation_columns(node, columns_of)
     if not isinstance(node, (exp.Query, exp.Values)):
         return None
@@ -848,7 +860,13 @@ def _relation_columns(
         return _query_columns(node, alias, columns_of, visiting)
     if isinstance(node, exp.Lateral) and isinstance(node.this, exp.Subquery) and isinstance(node.this.this, exp.Query):
         return _query_columns(node.this.this, alias, columns_of, visiting)
+    if isinstance(node, (exp.Lateral, exp.TableFromRows)) and isinstance(node.this, exp.Explode):
+        # FLATTEN, see https://docs.snowflake.com/en/sql-reference/functions/flatten#output
+        return _renamed(list(FLATTEN_COLUMNS), alias)
     return None
+
+
+FLATTEN_COLUMNS = ("SEQ", "KEY", "PATH", "INDEX", "VALUE", "THIS")
 
 
 def _query_columns(

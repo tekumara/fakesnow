@@ -464,10 +464,22 @@ class FakeSnowflakeCursor:
                 raise NotImplementedError(
                     f"binding column {name} as Snowflake does where a column or alias differs from it only in case"
                 )
+            column = found.column
+            raw = column.name if isinstance(column, (exp.Column, exp.Identifier)) else name
+            if found.kind == "star":
+                msg, errno, sqlstate = f"column '{raw}' does not exist", 1431, "42601"
+            elif found.kind == "using":
+                msg, errno, sqlstate = f"Invalid identifier {raw}", 2004, "42601"
+            elif found.kind == "qualifier" and isinstance(qualifier := column.args.get("table"), exp.Identifier):
+                msg, errno, sqlstate = (
+                    f"Object '{qualifier.sql(dialect='snowflake')}' does not exist or not authorized.",
+                    2001,
+                    "02000",
+                )
+            else:
+                msg, errno, sqlstate = f"invalid identifier '{name}'", 904, "42000"
             raise snowflake.connector.errors.ProgrammingError(
-                msg=f"SQL compilation error:\ninvalid identifier '{name}'",
-                errno=904,
-                sqlstate="42000",
+                msg=f"SQL compilation error:\n{msg}", errno=errno, sqlstate=sqlstate
             )
 
     def _resolve_identifiers(self, expression: Expr, params: MutableParams | None) -> Expr:

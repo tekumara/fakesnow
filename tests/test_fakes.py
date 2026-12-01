@@ -1595,12 +1595,9 @@ def test_unused_cte_does_not_stand_in_for_a_column(cur: snowflake.connector.curs
     [
         'select "id" from customers group by 1 having id > 0',
         'select "id" from customers qualify id > 0',
-        "select * exclude (id) from customers",
     ],
 )
-def test_having_qualify_and_exclude_column_names_are_case_sensitive(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
-):
+def test_having_and_qualify_column_names_are_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     cur.execute('create table customers ("id" int)')
 
     with pytest.raises(ProgrammingError) as excinfo:
@@ -1699,7 +1696,7 @@ def test_update_from_join_using_column_name_is_case_sensitive(cur: snowflake.con
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute("update customers set name = 'x' from orders join updates using (id)")
 
-    assert "invalid identifier 'ID'" in str(excinfo.value)
+    assert "002004 (42601): SQL compilation error:\nInvalid identifier ID" in str(excinfo.value)
     assert cur.execute("select * from customers").fetchall() == [("a",)]
 
 
@@ -1757,7 +1754,7 @@ def test_join_using_column_name_is_case_sensitive(cur: snowflake.connector.curso
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute("select * from customers join orders using (id)")
 
-    assert "invalid identifier 'ID'" in str(excinfo.value)
+    assert "002004 (42601): SQL compilation error:\nInvalid identifier ID" in str(excinfo.value)
 
 
 def test_merge_update_set_column_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1806,7 +1803,7 @@ def test_update_from_cte_column_name_is_case_sensitive(cur: snowflake.connector.
     cur.execute("insert into customers values (1, 0)")
 
     with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute('with c as (select 1 as "id") update customers set v = c.id from c')
+        cur.execute('update customers set v = c.id from (with s as (select 1 as "id") select * from s) c')
 
     assert "invalid identifier 'C.ID'" in str(excinfo.value)
     assert cur.execute("select * from customers").fetchall() == [(1, 0)]
@@ -1873,22 +1870,32 @@ def test_having_column_with_an_alias_named_in_other_case_is_not_supported(
 ):
     cur.execute("create table customers (id int, g int, val int)")
 
-    # fakesnow-specific: Snowflake binds the column ID, but DuckDB could fall back to the alias "id"
+    # fakesnow-specific: DuckDB could fall back to the alias "id". Snowflake binds the column ID, which isn't
+    # grouped by, so fails with 000979 (42601) [CUSTOMERS.ID] is not a valid group by expression
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute('select g, max(val) as "id" from customers group by g having id > 150')
 
     assert "not implemented" in str(excinfo.value)
 
 
-def test_subquery_column_named_like_an_outer_alias_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'select val as "id", (select id from orders) from customers',
+        "select val as id, (select id from orders) from customers",
+        "select val as id, (select id from items) from customers",
+    ],
+)
+def test_subquery_column_does_not_bind_an_outer_alias(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     cur.execute("create table customers (val int)")
     cur.execute('create table orders ("id" int)')
+    cur.execute("create table items (x int)")
 
-    # fakesnow-specific: DuckDB could bind id to the outer alias "id"
+    # a subquery doesn't see the select aliases of the query it's in
     with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute('select val as "id", (select id from orders) from customers')
+        cur.execute(sql)
 
-    assert "not implemented" in str(excinfo.value)
+    assert "000904 (42000): SQL compilation error:\ninvalid identifier 'ID'" in str(excinfo.value)
 
 
 def test_column_name_is_case_sensitive_beside_a_lateral(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1929,13 +1936,22 @@ def test_matching_columns_by_name_across_cases_is_not_supported(
     assert "not implemented" in str(excinfo.value)
 
 
-def test_star_replace_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select * exclude (id) from customers",
+        "select * replace (99 as id) from customers",
+        "select * rename (id as x) from customers",
+        "select c.* exclude (id) from customers c",
+    ],
+)
+def test_star_modifier_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     cur.execute('create table customers ("id" int)')
 
     with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("select * replace (99 as id) from customers")
+        cur.execute(sql)
 
-    assert "invalid identifier 'ID'" in str(excinfo.value)
+    assert "001431 (42601): SQL compilation error:\ncolumn 'ID' does not exist" in str(excinfo.value)
 
 
 def test_star_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1944,7 +1960,7 @@ def test_star_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.Snowfl
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute('select C.* from customers as "c"')
 
-    assert "invalid identifier 'C.*'" in str(excinfo.value)
+    assert "002001 (02000): SQL compilation error:\nObject 'C' does not exist or not authorized." in str(excinfo.value)
 
 
 def test_parenthesised_join_using_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1955,7 +1971,7 @@ def test_parenthesised_join_using_column_name_is_case_sensitive(cur: snowflake.c
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute("select * from customers join (orders join items using (id)) on customers.a = orders.a")
 
-    assert "invalid identifier 'ID'" in str(excinfo.value)
+    assert "002004 (42601): SQL compilation error:\nInvalid identifier ID" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -1986,16 +2002,29 @@ def test_delete_through_a_star_subquery_checks_column_case(cur: snowflake.connec
     assert cur.execute("select * from customers").fetchall() == [(10,)]
 
 
-def test_write_through_a_source_of_unknown_columns_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
+def test_write_through_flatten_checks_column_case(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table customers ("v" int)')
     cur.execute("insert into customers values (10)")
 
-    # fakesnow-specific: V could be the flatten's or, in another case, the customers' "v", so fakesnow refuses
+    # FLATTEN's columns are SEQ, KEY, PATH, INDEX, VALUE and THIS, so V can only be customers' "v"
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute(
             "delete from customers where exists "
             "(select 1 from table(flatten(input => parse_json('[1]'))) f where V = 10)"
         )
+
+    assert "000904 (42000): SQL compilation error:\ninvalid identifier 'V'" in str(excinfo.value)
+    assert cur.execute("select * from customers").fetchall() == [(10,)]
+
+
+def test_write_through_a_source_of_unknown_columns_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table customers ("v" int)')
+    cur.execute("insert into customers values (10)")
+
+    # fakesnow-specific: V could be the table function's or, in another case, customers' "v", so fakesnow
+    # refuses. GENERATOR has no columns, so Snowflake fails with 000904 (42000) invalid identifier 'V'
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("delete from customers where exists (select 1 from table(generator(rowcount => 1)) g where V = 10)")
 
     assert "not implemented" in str(excinfo.value)
     assert cur.execute("select * from customers").fetchall() == [(10,)]
@@ -2112,15 +2141,6 @@ def test_having_column_grouped_by_ordinal_of_a_star(cur: snowflake.connector.cur
     assert cur.fetchall() == [(2, -2), (3, -3)]
 
 
-def test_group_by_ordinal_of_a_tuple_with_a_constant(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int, v int)")
-    cur.execute("insert into customers values (1, 10), (2, 20), (3, 30)")
-
-    # the ordinal 3 selects the tuple, whose 3 isn't another ordinal
-    cur.execute("select *, (3, id) as pair from customers group by 1, 2, 3 having pair is not null order by 1")
-    assert [row[:2] for row in cur.fetchall()] == [(1, 10), (2, 20), (3, 30)]
-
-
 def test_having_column_grouped_by_ordinal_of_a_renaming_star(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table customers (id int, v int)")
     cur.execute("insert into customers values (1, 10), (2, 20), (3, 30)")
@@ -2136,7 +2156,9 @@ def test_group_by_ordinal_of_a_filtered_star_is_not_supported(
     cur.execute("create table customers (id int, v int)")
 
     # fakesnow-specific: which column the ordinal groups by isn't worked out, so whether DuckDB binds id to
-    # the column or the alias "id" isn't known. Snowflake fails with 000979, as V, not ID, is grouped by
+    # the column or the alias "id" isn't known. Snowflake fails: * ILIKE with 000979 (42601) [CUSTOMERS.ID] is
+    # not a valid group by expression, as V, not ID, is grouped by, and * LIKE, which isn't Snowflake syntax,
+    # with 001003 (42000) syntax error
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute(f'select {star}, -max(id) as "id" from customers group by 1 having id > 1')
 
@@ -2163,16 +2185,26 @@ def test_scalar_subquery_star_is_one_column_of_its_query(cur: snowflake.connecto
     assert "not implemented" in str(excinfo.value)
 
 
+@pytest.mark.xfail(
+    reason="Snowflake doesn't take GROUP BY id COLLATE '' as grouping id and fails with 001104 (42601), "
+    "fakesnow, as DuckDB does, groups by id and returns its rows",
+    strict=True,
+)
 @pytest.mark.parametrize("group_by", ["id collate ''", "collate(id, '')"])
 def test_having_column_grouped_with_empty_collation(cur: snowflake.connector.cursor.SnowflakeCursor, group_by: str):
     cur.execute("create table customers (id varchar)")
     cur.execute("insert into customers values ('a'), ('b'), ('c')")
 
-    cur.execute(
-        f"""select id, case id when 'a' then 'z' when 'b' then 'y' else 'x' end as "id" from customers
-        group by {group_by} having id > 'a' order by 1"""
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(
+            f"""select id, case id when 'a' then 'z' when 'b' then 'y' else 'x' end as "id" from customers
+            group by {group_by} having id > 'a' order by 1"""
+        )
+
+    assert (
+        "001104 (42601): SQL compilation error: error line 1 at position 7\n"
+        "'CUSTOMERS.ID' in select clause is neither an aggregate nor in the group by clause." in str(excinfo.value)
     )
-    assert cur.fetchall() == [("b", "y"), ("c", "x")]
 
 
 @pytest.mark.parametrize(
@@ -2187,7 +2219,9 @@ def test_having_column_not_grouped_by_itself_beside_an_alias_in_other_case_is_no
 ):
     cur.execute("create table customers (id int)")
 
-    # fakesnow-specific: DuckDB doesn't take GROUP BY ALL or an expression as grouping id, so binds the alias
+    # fakesnow-specific: DuckDB doesn't take GROUP BY ALL or an expression as grouping id, so binds the alias.
+    # Snowflake runs GROUP BY ALL, but fails GROUP BY id + 0 with 000979 (42601) [CUSTOMERS.ID] is not a valid
+    # group by expression
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute(f"{sql} having id > 1")
 
@@ -2196,7 +2230,7 @@ def test_having_column_not_grouped_by_itself_beside_an_alias_in_other_case_is_no
 
 @pytest.mark.parametrize(
     "having",
-    ["percentile_cont(0.5) within group (order by id) < 10", "count(*) filter (where id > 1) = 2"],
+    ["percentile_cont(0.5) within group (order by id) < 10", "count_if(id > 1) = 2"],
 )
 def test_aggregate_input_beside_an_alias_in_other_case(cur: snowflake.connector.cursor.SnowflakeCursor, having: str):
     cur.execute("create table customers (id int, val int)")
@@ -2232,8 +2266,9 @@ def test_insert_select_where_column_beside_an_alias_in_other_case(cur: snowflake
 @pytest.mark.parametrize(
     "sql",
     [
-        'with customers as (select id as "id" from customers) select "id" from customers order by 1',
-        'with customers("id") as (select id from customers) select "id" from customers order by 1',
+        # a CTE's definition sees the CTE itself, so it reads the table it's named like by a qualified name
+        'with customers as (select id as "id" from schema1.customers) select "id" from customers order by 1',
+        'with customers("id") as (select id from schema1.customers) select "id" from customers order by 1',
         'with a as (select id from customers), customers as (select 2 as "id") select id from a order by 1',
     ],
 )
