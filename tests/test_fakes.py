@@ -1056,6 +1056,8 @@ def test_nested_cte_named_in_other_case_is_not_supported(cur: snowflake.connecto
         # Snowflake fails with 001100 (42601) 'C' is an invalid Recursive CTE
         "with c as (select n from c) select n from c",
         "select * from (with c as (select n from c where n > 0) select n from c)",
+        # Snowflake returns [(1,)]: the self-reference produces no rows, but fakesnow refuses it all the same
+        "with c(n) as (select 1 union all select n + 1 from c where false) select n from c",
     ],
 )
 def test_cte_reading_itself_beside_a_table_named_like_it_is_not_supported(
@@ -1101,6 +1103,77 @@ def test_cte_reading_itself_beside_a_table_named_like_it(
     cur.execute('insert into "d" values (77)')
 
     assert cur.execute(sql).fetchall() == rows
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "create view aux.out_v as with c(n) as (select 1 union all select n + 1 from c where n < 3) select n from c",
+        "create temporary view aux.out_v as "
+        "with c(n) as (select 1 union all select n + 1 from c where n < 3) select n from c",
+        "create table aux.out_t as with c(n) as (select 1 union all select n + 1 from c where n < 3) select n from c",
+    ],
+)
+def test_cte_reading_itself_created_in_another_schema_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    cur.execute("create schema db1.aux")
+    cur.execute("use schema db1.schema1")
+    cur.execute("create table c (n int)")
+    cur.execute("insert into c values (7)")
+
+    # fakesnow-specific: Snowflake takes C for a recursive CTE, and the view or table has 1, 2, 3, but DuckDB
+    # would read the table C in the current schema
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "setup,sql,rows",
+    [
+        # DuckDB, as Snowflake, matches only ASCII letters regardless of case
+        ([], 'with "é" as (select 1 as n), "É" as (select 2 as n) select * from "É"', [(2,)]),
+        ([], 'with "ß" as (select 1 as n), "SS" as (select 2 as n) select * from "SS"', [(2,)]),
+        (
+            ['create table "É" (n int)', 'insert into "É" values (7)'],
+            'with "é" as (select 1 as n) select * from "É"',
+            [(7,)],
+        ),
+        (
+            ['create table "SS" (n int)', 'insert into "SS" values (7)'],
+            'with "ß" as (select 1 as n) select * from "SS"',
+            [(7,)],
+        ),
+        ([], 'with "É" as (select 1 as n) select * from (with "é" as (select 2 as n) select * from "É")', [(1,)]),
+    ],
+)
+def test_cte_names_differing_in_non_ascii_case_are_distinct(
+    cur: snowflake.connector.cursor.SnowflakeCursor, setup: list, sql: str, rows: list
+):
+    for statement in setup:
+        cur.execute(statement)
+
+    assert cur.execute(sql).fetchall() == rows
+
+
+@pytest.mark.parametrize("outer,name", [("é", "É"), ("ß", "SS")])
+def test_cte_reading_itself_beside_a_cte_differing_in_non_ascii_case_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, outer: str, name: str
+):
+    cur.execute(f'create table "{name}" (n int)')
+    cur.execute(f'insert into "{name}" values (7)')
+
+    # fakesnow-specific: the enclosing CTE isn't named like it, so Snowflake takes the inner one for a recursive
+    # CTE (and returns 1, 2, 3 for SS, or fails with 001100 for É), but DuckDB would read the table
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(
+            f'with "{outer}" as (select 7 as n) select * from '
+            f'(with "{name}"(n) as (select 1 union all select n + 1 from "{name}" where n < 3) select * from "{name}")'
+        )
+
+    assert "not implemented" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(

@@ -27,7 +27,7 @@ import fakesnow.info_schema as info_schema
 import fakesnow.macros as macros
 import fakesnow.transforms as transforms
 from fakesnow import logger
-from fakesnow.catalog_store import SCHEMA_NAME
+from fakesnow.catalog_store import SCHEMA_NAME, fold_case_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, syntax_error
 from fakesnow.params import MutableParams
@@ -363,7 +363,8 @@ class FakeSnowflakeCursor:
         ):
             if kind.name.upper() == "DATABASE":
                 found = self._duck_conn.execute(
-                    "select database_name from duckdb_databases() where lower(database_name) = lower(?)",
+                    "select database_name from duckdb_databases() "
+                    f"where {fold_case_sql('database_name')} = {fold_case_sql('?')}",
                     [target.name],
                 ).fetchall()
                 wanted: tuple = (target.name,)
@@ -371,7 +372,8 @@ class FakeSnowflakeCursor:
                 database = target.catalog or target.db or self._conn.database
                 found = self._duck_conn.execute(
                     f"""select database_name, {SCHEMA_NAME} from duckdb_schemas()
-                    where lower(database_name) = lower(?) and lower(schema_name) = lower(?)""",
+                    where {fold_case_sql("database_name")} = {fold_case_sql("?")}
+                    and {fold_case_sql("schema_name")} = {fold_case_sql("?")}""",
                     [database, target.name],
                 ).fetchall()
                 wanted = (database, target.name)
@@ -394,8 +396,12 @@ class FakeSnowflakeCursor:
             database, schema = view.catalog or database, view.db or schema
 
         for table, _ in checks.self_reading_ctes(expression):
-            # Snowflake takes the CTE for a recursive one, but DuckDB would read a table named like it
-            if self._conn.catalog.relation_exists_in_any_case(table, database, schema):
+            # Snowflake takes the CTE for a recursive one, but DuckDB would read a table named like it, which it
+            # may look up in the current schema, or a view's
+            if any(
+                self._conn.catalog.relation_exists_in_any_case(table, *location)
+                for location in {(self._conn.database, self._conn._schema), (database, schema)}
+            ):
                 raise NotImplementedError(f"CTE {table.sql(dialect='snowflake')} that reads itself without RECURSIVE")
 
         for table in checks.referenced_tables(expression):

@@ -29,6 +29,7 @@ from fakesnow.catalog_store import (
     TableMetadataStore,
     TempTable,
 )
+from fakesnow.expr import fold_case
 from fakesnow.transforms.transforms import SUCCESS_NOP, describe_table, describe_table_sql
 
 __all__ = [
@@ -144,10 +145,10 @@ class SessionCatalog:
         if not isinstance(resolved, PermanentTable):
             return
         database, schema, name = resolved.logical_name
-        if schema.upper() == "_FS_INFORMATION_SCHEMA":
+        if fold_case(schema) == "_FS_INFORMATION_SCHEMA":
             # fakesnow's own views, named in lower case, stand in for Snowflake's upper case ones
             return
-        if schema.upper() == "INFORMATION_SCHEMA":
+        if fold_case(schema) == "INFORMATION_SCHEMA":
             # Snowflake's INFORMATION_SCHEMA and its views are named in upper case: fakesnow stands in for
             # them, so only one named in another case reaches here
             schema_exists = schema == "INFORMATION_SCHEMA"
@@ -161,8 +162,8 @@ class SessionCatalog:
             locations.append((database, "PUBLIC"))
         found: list[LogicalName] = []
         for location in locations:
-            folded = (location[0].upper(), location[1].upper(), name.upper())
-            found += [logical for logical in live if tuple(part.upper() for part in logical) == folded]
+            folded = (fold_case(location[0]), fold_case(location[1]), fold_case(name))
+            found += [logical for logical in live if tuple(fold_case(part) for part in logical) == folded]
             found += self._store.permanent_relations_ignoring_case(*location, name)
             if resolved.logical_name in found:
                 return
@@ -228,8 +229,8 @@ class SessionCatalog:
     ) -> bool:
         """Whether DuckDB, matching names regardless of case, could read a relation for an unqualified `table`:
         a temporary one named like it in any case, or a permanent one in a schema on SEARCH_PATH."""
-        name = table.name.upper()
-        if any(logical[2].upper() == name for logical in self._store.live_temp_tables()):
+        name = fold_case(table.name)
+        if any(fold_case(logical[2]) == name for logical in self._store.live_temp_tables()):
             return True
         return bool(
             current_database

@@ -14,7 +14,7 @@ from sqlglot import exp
 
 import fakesnow.info_schema as info_schema
 import fakesnow.macros as macros
-from fakesnow.catalog_store import SCHEMA_NAME
+from fakesnow.catalog_store import SCHEMA_NAME, fold_case_sql
 from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor
 from fakesnow.dialect import parse
 from fakesnow.expr import normalise_ident
@@ -109,10 +109,13 @@ class FakeSnowflakeConnection:
         """Whether a database, or a schema in it, exists under exactly this name, or any case if ignore_case."""
         # fakesnow's information schema is stored in lower case, and stands in for Snowflake's upper case one
         ignore_case = ignore_case or schema == "_FS_INFORMATION_SCHEMA"
-        compare = "upper({}) = upper(?)" if ignore_case else "{} = ?"
-        sql = f"select 1 from duckdb_schemas() where {compare.format('database_name')}"
+
+        def compare(column: str) -> str:
+            return f"{fold_case_sql(column)} = {fold_case_sql('?')}" if ignore_case else f"{column} = ?"
+
+        sql = f"select 1 from duckdb_schemas() where {compare('database_name')}"
         if schema is not None:
-            sql += f" and {compare.format(SCHEMA_NAME)}"
+            sql += f" and {compare(SCHEMA_NAME)}"
         return bool(self._duck_conn.execute(sql, [database] if schema is None else [database, schema]).fetchall())
 
     def __enter__(self) -> Self:

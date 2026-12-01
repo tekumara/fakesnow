@@ -4,6 +4,8 @@ from sqlglot import Expr, exp
 from sqlglot.helper import seq_get
 from sqlglot.optimizer.scope import traverse_scope
 
+from fakesnow.expr import fold_case
+
 
 def is_unqualified_table_expression(expression: Expr) -> tuple[bool, bool]:
     """Check whether any real table reference is missing a database or schema qualifier.
@@ -178,7 +180,7 @@ def referenced_tables(expression: Expr) -> list[exp.Table]:
 def _is_information_schema_view(table: exp.Table) -> bool:
     """Whether a table is one of INFORMATION_SCHEMA's views, named in their case, which fakesnow provides."""
     db = table.args.get("db")
-    return isinstance(db, exp.Identifier) and db.name == "INFORMATION_SCHEMA" and table.name == table.name.upper()
+    return isinstance(db, exp.Identifier) and db.name == "INFORMATION_SCHEMA" and table.name == fold_case(table.name)
 
 
 def miscased_cte_reference(expression: Expr) -> tuple[exp.Table, bool] | None:
@@ -271,7 +273,7 @@ def cte_named(table: exp.Table, *, duckdb: bool = False) -> exp.CTE | None:
         or (statement is not None and statement_target(statement) is table)
     ):
         return None
-    name = table.name.upper() if duckdb else table.name
+    name = fold_case(table.name) if duckdb else table.name
     child: Expr = table
     node = table.parent
     while node is not None:
@@ -283,7 +285,7 @@ def cte_named(table: exp.Table, *, duckdb: bool = False) -> exp.CTE | None:
         else:
             ctes = []
         for cte in ctes:
-            if (cte.alias.upper() if duckdb else cte.alias) == name:
+            if (fold_case(cte.alias) if duckdb else cte.alias) == name:
                 return cte
         child, node = node, node.parent
     return None

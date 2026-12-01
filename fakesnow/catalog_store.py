@@ -28,6 +28,13 @@ LogicalName = tuple[str, str, str]
 
 # DuckDB creates a lower case `main` schema in every database, which stands in for Snowflake's MAIN
 SCHEMA_NAME = "(CASE WHEN schema_name = 'main' THEN 'MAIN' ELSE schema_name END)"
+
+
+def fold_case_sql(sql: str) -> str:
+    """SQL upper-casing `sql`'s ASCII letters only, see fakesnow.expr.fold_case, where DuckDB's upper() is Unicode's."""
+    return f"translate({sql}, 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')"
+
+
 RelationKind = Literal["TABLE", "VIEW"]
 
 # The session's temporary relations in DuckDB: its temporary tables, and its temporary views, which are kept
@@ -295,19 +302,20 @@ class TableMetadataStore:
 
     def permanent_relations_ignoring_case(self, database: str, schema: str, table: str) -> list[LogicalName]:
         """Permanent tables and views named (database, schema, table) under any case, as they are stored."""
+        fold = fold_case_sql
         rows = self._duck_conn.execute(
             f"""
             SELECT database_name, {SCHEMA_NAME}, table_name FROM duckdb_tables()
             WHERE NOT temporary
-              AND upper(database_name) = upper($1)
-              AND upper(schema_name) = upper($2)
-              AND upper(table_name) = upper($3)
+              AND {fold("database_name")} = {fold("$1")}
+              AND {fold("schema_name")} = {fold("$2")}
+              AND {fold("table_name")} = {fold("$3")}
             UNION ALL
             SELECT database_name, {SCHEMA_NAME}, view_name FROM duckdb_views()
             WHERE NOT temporary
-              AND upper(database_name) = upper($1)
-              AND upper(schema_name) = upper($2)
-              AND upper(view_name) = upper($3)
+              AND {fold("database_name")} = {fold("$1")}
+              AND {fold("schema_name")} = {fold("$2")}
+              AND {fold("view_name")} = {fold("$3")}
             """,
             [database, schema, table],
         ).fetchall()
