@@ -1955,13 +1955,19 @@ def test_star_modifier_column_name_is_case_sensitive(cur: snowflake.connector.cu
     assert "001431 (42601): SQL compilation error:\ncolumn 'ID' does not exist" in str(excinfo.value)
 
 
-def test_star_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+@pytest.mark.parametrize(
+    "sql,qualifier",
+    [('select C.* from customers as "c"', "C"), ('select schema1."customers".* from customers', 'SCHEMA1."customers"')],
+)
+def test_star_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, qualifier: str):
     cur.execute("create table customers (id int)")
 
     with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute('select C.* from customers as "c"')
+        cur.execute(sql)
 
-    assert "002001 (02000): SQL compilation error:\nObject 'C' does not exist or not authorized." in str(excinfo.value)
+    assert f"002001 (02000): SQL compilation error:\nObject '{qualifier}' does not exist or not authorized." in str(
+        excinfo.value
+    )
 
 
 def test_parenthesised_join_using_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
