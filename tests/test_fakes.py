@@ -2017,6 +2017,23 @@ def test_write_through_flatten_checks_column_case(cur: snowflake.connector.curso
     assert cur.execute("select * from customers").fetchall() == [(10,)]
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select x from customers, table(flatten(input => parse_json('[1]'))) f",
+        "select x from customers, lateral flatten(input => parse_json('[1]')) f",
+        "create table t2 as select x from customers, table(flatten(input => parse_json('[1]'))) f",
+    ],
+)
+def test_column_beside_flatten_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    cur.execute('create table customers ("x" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "000904 (42000): SQL compilation error:\ninvalid identifier 'X'" in str(excinfo.value)
+
+
 def test_write_through_a_source_of_unknown_columns_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table customers ("v" int)')
     cur.execute("insert into customers values (10)")
