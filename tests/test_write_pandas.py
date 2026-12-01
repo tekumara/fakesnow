@@ -574,7 +574,9 @@ def test_write_pandas_table_name_must_be_a_name(conn: snowflake.connector.Snowfl
         assert cur.fetchall() == []
 
 
-@pytest.mark.parametrize(("quote_identifiers", "shown"), [(False, "DB1.SCHEMA1.EXAMPLE.X")])
+@pytest.mark.parametrize(
+    ("quote_identifiers", "shown"), [(False, "DB1.SCHEMA1.EXAMPLE.X"), (True, '"db1.schema1.example.x"')]
+)
 def test_write_pandas_table_name_with_four_parts(
     conn: snowflake.connector.SnowflakeConnection, quote_identifiers: bool, shown: str
 ):
@@ -617,6 +619,40 @@ def test_write_pandas_identifier_table_name(conn: snowflake.connector.SnowflakeC
 
         cur.execute("select * from example")
         assert cur.fetchall() == [(1,)]
+
+
+@pytest.mark.skipif(not CONNECTOR_4, reason="connector 5 binds the name unchanged")
+def test_write_pandas_identifier_table_name_connector_4(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+
+        df = pd.DataFrame({"ID": [1]})
+        # connector 4 quotes a name containing a single quote, so this is a table named "identifier('example')"
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "identifier('example')", quote_identifiers=False)
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+        assert "Table '\"identifier('example')\"' does not exist" in str(excinfo.value)
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == []
+
+
+@pytest.mark.parametrize(
+    ("table_name", "kwargs", "shown"),
+    [
+        ("missing_t", {}, '"missing_t"'),
+        ("missing_t", {"quote_identifiers": False}, "MISSING_T"),
+        ("T1", {"schema": "MISSING_S"}, "MISSING_S.T1"),
+    ],
+)
+def test_write_pandas_missing_table(
+    conn: snowflake.connector.SnowflakeConnection, table_name: str, kwargs: dict[str, Any], shown: str
+):
+    df = pd.DataFrame({"ID": [1]})
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        snowflake.connector.pandas_tools.write_pandas(conn, df, table_name, **kwargs)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+    assert f"Table '{shown}' does not exist" in str(excinfo.value)
 
 
 def test_write_pandas_temporary_table(conn: snowflake.connector.SnowflakeConnection):

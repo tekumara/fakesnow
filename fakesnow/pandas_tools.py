@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+import duckdb
 from duckdb import DuckDBPyConnection
 from snowflake.connector.errors import ProgrammingError
 from snowflake.connector.pandas_tools import build_location_helper
@@ -221,7 +222,14 @@ def _display(name: str) -> str:
 def _duckdb_target(conn: FakeSnowflakeConnection, table: exp.Table) -> str:
     """The DuckDB table an INSERT into table writes to, which is a temporary table if one shadows it."""
     bound = conn.catalog.prepare(exp.Insert(this=table), conn.database, conn.schema)
-    return bound.expression.this.sql(dialect="duckdb")
+    target = bound.expression.this.sql(dialect="duckdb")
+    try:
+        conn._duck_conn.execute(f"SELECT 1 FROM {target} LIMIT 0")  # noqa: SLF001
+    except duckdb.CatalogException:
+        # as Snowflake reports for the connector's COPY INTO a missing table or schema
+        parts = [part.name for part in (table.args.get("catalog"), table.args.get("db"), table.this) if part]
+        raise _table_does_not_exist(parts) from None
+    return target
 
 
 def _quote(name: object) -> str:
