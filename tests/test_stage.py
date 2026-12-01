@@ -373,7 +373,7 @@ def test_put_quoted_stage_name_with_single_quote(dcur: snowflake.connector.curso
     path.write_text("1\n")
 
     # Snowflake rejects the bare @"o'brien" target with a syntax error; the stage location must be
-    # a string literal with the quote doubled.
+    # a string literal with the quote escaped, here by doubling it.
     dcur.execute(f"""PUT 'file://{path}' '@"o''brien"' """)
     assert [(r["source"], r["target"], r["status"]) for r in dcur.fetchall()] == [
         ("data.csv", "data.csv.gz", "UPLOADED")
