@@ -2438,6 +2438,109 @@ def test_union_by_name_with_a_parenthesised_branch_differing_in_case_is_not_supp
     assert "not implemented" in str(excinfo.value)
 
 
+@pytest.fixture
+def _parenthesised_tables(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table customers (a int)")
+    cur.execute("insert into customers values (1)")
+    cur.execute("create table orders (a int, id int)")
+    cur.execute("insert into orders values (1, 1)")
+    cur.execute('create table items ("id" int)')
+    cur.execute("insert into items values (1)")
+
+
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        # UNION BY NAME adds the right side's columns the left side doesn't have
+        ('select "b" as b from (select 1 as "a" union all by name select 2 as "b") where "b" > 0', [(2,)]),
+        (
+            'select "b" as b, * from (select 1 as "a" union all by name select 2 as "b") group by 2, 3 having "b" > 0',
+            [(2, None, 2)],
+        ),
+        # parentheses around a FROM entry, or joins, hold the columns a star expands to
+        ('select "id" as id, * from (items) group by 2 having "id" > 0', [(1, 1)]),
+        (
+            'select "id" as id, * from (customers join items on customers.a = items."id") group by 2, 3 having "id" > 0',
+            [(1, 1, 1)],
+        ),
+        ('select "n" as n, * from ((values (1))) v("n") group by 2 having "n" > 0', [(1, 1)]),
+        ('with c as (select ("id") from items) select "id" from c', [(1,)]),
+    ],
+)
+@pytest.mark.usefixtures("_parenthesised_tables")
+def test_union_by_name_and_parenthesised_source_columns(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    assert cur.execute(sql).fetchall() == rows
+
+
+@pytest.mark.parametrize(
+    "sql,error",
+    [
+        ('select m from (select 1 as "n" union all by name select 2 as "m")', (904, "invalid identifier 'M'")),
+        ('select 1 as "n" union all by name select 2 as "m" order by m', (904, "invalid identifier 'M'")),
+        (
+            'select * exclude (m) from (select 1 as "n" union all by name select 2 as "m")',
+            (1431, "column 'M' does not exist"),
+        ),
+        (
+            'select * from (select 1 as "n" union all by name select 2 as "m") u join (select 2 as m) v using (m)',
+            (2004, "Invalid identifier M"),
+        ),
+        (
+            'update customers set a = m from (select 1 as "n" union all by name select 2 as "m") u',
+            (904, "invalid identifier 'M'"),
+        ),
+        ("select * from (orders join items using (id))", (2004, "Invalid identifier ID")),
+        ("select * from orders join (items) using (id)", (2004, "Invalid identifier ID")),
+        ("select * from (items) t join orders using (id)", (2004, "Invalid identifier ID")),
+        ("with c as (select * from (items)) select id from c", (904, "invalid identifier 'ID'")),
+        ("with c as (select items.* from (items)) select id from c", (904, "invalid identifier 'ID'")),
+        ("select t.id from (items) t", (904, "invalid identifier 'T.ID'")),
+        ("update customers set a = id from (items)", (904, "invalid identifier 'ID'")),
+        ("delete from customers using (orders join items using (id))", (2004, "Invalid identifier ID")),
+        (
+            "merge into customers using (items) t on customers.a = t.id when matched then update set a = 2",
+            (904, "invalid identifier 'T.ID'"),
+        ),
+        ('with c as (select ("id") from items) select id from c', (904, "invalid identifier 'ID'")),
+    ],
+)
+@pytest.mark.usefixtures("_parenthesised_tables")
+def test_union_by_name_and_parenthesised_source_column_names_are_case_sensitive(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, error: tuple
+):
+    errno, message = error
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert excinfo.value.errno == errno
+    assert message in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Snowflake keeps "m" and M apart, and returns three columns
+        '(select 1 as "n" union all by name select 2 as "m") union all by name select 3 as m',
+        # Snowflake matches no column by name, so cross joins: [(1, 1, 1)]
+        "select * from (orders natural join items)",
+        "select * from orders natural join (items)",
+        # Snowflake joins on N alone: [(2, 1)]
+        'select * from (select 1 as "n", 2 as n) a natural join (select 2 as n) b',
+    ],
+)
+@pytest.mark.usefixtures("_parenthesised_tables")
+def test_matching_parenthesised_columns_by_name_across_cases_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    # fakesnow-specific: DuckDB matches columns differing only in case by name
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
 def test_column_names_match_their_own_case_and_aliases(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table customers ("id" int, name varchar)')
     cur.execute("insert into customers (\"id\", NAME) values (1, 'a')")

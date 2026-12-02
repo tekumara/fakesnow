@@ -424,7 +424,11 @@ def miscased_column(expression: Expr, table_columns: Callable[[exp.Table], Seque
                     if isinstance(alias, exp.Alias) and (judged := star_judged(alias.args["alias"], node, scope)):
                         return judged
         if isinstance(select := scope.expression, exp.Select) and (
-            found := _miscased_joins(select.args.get("from_"), select.args.get("joins"), scope_sources(scope))
+            found := _miscased_joins(
+                from_.this if isinstance(from_ := select.args.get("from_"), exp.From) else None,
+                select.args.get("joins"),
+                scope_sources(scope),
+            )
         ):
             return found
         if (
@@ -708,34 +712,55 @@ def _select_aliases(column: Expr, select: exp.Select) -> set[str]:
     return {e.alias for e in (select.expressions if items is None else items) if isinstance(e, exp.Alias)}
 
 
-def _miscased_joins(from_: Expr | None, joins: list[exp.Join] | None, sources: Sources) -> ColumnCase | None:
+def _miscased_joins(first: Expr | None, joins: list[exp.Join] | None, sources: Sources) -> ColumnCase | None:
     """A JOIN ... USING column that either side has only in another case, or a NATURAL JOIN's columns
     that differ only in case, which DuckDB would match. Parenthesised joins are followed too."""
-    first = from_.this if isinstance(from_, exp.From) else None
-    left = [first.alias_or_name] if first is not None else []
-    for join in joins or []:
-        inner = _unparenthesised(join.this)
+    for entry in [first, *(join.this for join in joins or [])]:
         if (
-            isinstance(inner, exp.Table)
-            and inner.args.get("joins")
-            and (found := _miscased_joins(exp.From(this=inner), inner.args.get("joins"), sources))
+            entry is not None
+            and (inner := _parenthesised_joins(entry)) is not None
+            and (found := _miscased_joins(inner, inner.args.get("joins"), sources))
         ):
             return found
-        right = join.this.alias_or_name
+    left = _entry_keys(first) if first is not None else []
+    for join in joins or []:
+        right = _entry_keys(join.this)
         for identifier in join.args.get("using") or []:
             if not isinstance(identifier, exp.Identifier):
                 continue
-            for side in (left, [right]):
+            for side in (left, right):
                 if side and (judged := _judge(identifier, [_Level({key: sources.get(key) for key in side}, set())])):
                     return judged._replace(kind="using") if judged.invalid else judged
         if str(join.args.get("method") or "").upper() == "NATURAL":
             left_names = [sources.get(key) for key in left]
-            if all(names is not None for names in left_names) and (
-                found := _miscased_pair([n for names in left_names for n in names or ()], sources.get(right))
+            right_names = [sources.get(key) for key in right]
+            if all(names is not None for names in [*left_names, *right_names]) and (
+                found := _miscased_pair(
+                    [n for names in left_names for n in names or ()], [n for names in right_names for n in names or ()]
+                )
             ):
                 return found
-        left.append(right)
+        left += right
     return None
+
+
+def _parenthesised_joins(entry: Expr) -> exp.Table | None:
+    """The table, with the joins to it, that parentheses around a FROM or JOIN entry hold, eg: (t JOIN u)."""
+    inner = _unparenthesised(entry)
+    return inner if inner is not entry and isinstance(inner, exp.Table) and inner.args.get("joins") else None
+
+
+def _flattened(entry: Expr) -> list[Expr]:
+    """A FROM or JOIN entry, with parentheses around it, or around joins, eg: (t) or (t JOIN u), taken off."""
+    inner = _unparenthesised(entry)
+    if inner is entry or not isinstance(inner, (exp.Table, exp.Subquery)):
+        return [entry]
+    return [inner, *(e for join in inner.args.get("joins") or [] for e in _flattened(join.this))]
+
+
+def _entry_keys(entry: Expr) -> list[str]:
+    """The names a FROM or JOIN entry's sources go by: those of each of the tables parentheses hold."""
+    return [e.alias_or_name for e in _flattened(entry)]
 
 
 def _miscased_pair(left: list[str] | None, right: list[str] | None) -> ColumnCase | None:
@@ -743,7 +768,8 @@ def _miscased_pair(left: list[str] | None, right: list[str] | None) -> ColumnCas
     if left is None or right is None:
         return None
     for name in right:
-        if name not in left and _has_in_any_case(name, left):
+        # eg: "n" on the right, with "n" and N on the left, which DuckDB can't tell apart either
+        if any(other != name and fold_case(other) == fold_case(name) for other in left):
             return ColumnCase(exp.to_identifier(name, quoted=True), invalid=False)
     return None
 
@@ -769,9 +795,7 @@ def _miscased_dml(expression: exp.Update | exp.Delete | exp.Merge, columns_of: C
             return judged
 
     for table in _dml_tables(expression):
-        if isinstance(table, Expr) and (
-            found := _miscased_joins(exp.From(this=table), table.args.get("joins"), sources)
-        ):
+        if isinstance(table, Expr) and (found := _miscased_joins(table, table.args.get("joins"), sources)):
             return found
     return None
 
@@ -787,10 +811,13 @@ def _dml_tables(expression: exp.Update | exp.Delete | exp.Merge) -> list[Expr]:
 
 
 def _dml_sources(expression: exp.Update | exp.Delete | exp.Merge, columns_of: ColumnsOf) -> Sources:
-    tables = _dml_tables(expression)
+    tables = [flat for table in _dml_tables(expression) for flat in _flattened(table)]
     # a comma separated list of sources is parsed as joins
-    tables += [join.this for table in list(tables) for join in table.args.get("joins") or []]
-    return {table.alias_or_name: _relation_columns(table, columns_of) for table in tables}
+    tables += [
+        flat for table in list(tables) for join in table.args.get("joins") or [] for flat in _flattened(join.this)
+    ]
+    unique = list({id(table): table for table in tables}.values())
+    return {table.alias_or_name: _relation_columns(table, columns_of) for table in unique}
 
 
 def _assigned_columns(expression: exp.Update | exp.Delete | exp.Merge) -> tuple[set[int], set[int]]:
@@ -824,7 +851,11 @@ def _source_columns(source: exp.Table | Scope | Expr | None, columns_of: Columns
     if isinstance(node, (exp.Lateral, exp.TableFromRows)):
         return _relation_columns(node, columns_of)
     if not isinstance(node, (exp.Query, exp.Values)):
-        return None
+        # eg: (t) AS x, a table in parentheses with an alias, whose columns are the table's
+        wrapper = node
+        while isinstance(wrapper.parent, exp.Subquery) and (wrapper is node or not wrapper.args.get("alias")):
+            wrapper = wrapper.parent
+        return _relation_columns(wrapper, columns_of) if isinstance(wrapper, exp.Subquery) else None
     # a recursive CTE's reference to itself is its first branch: its column list is the CTE's. Parentheses
     # around a branch, or the whole, are an unaliased subquery
     while isinstance(node.parent, exp.SetOperation) or (
@@ -857,8 +888,19 @@ def _relation_columns(
         else:
             known = _list(columns_of(node))
         return _renamed(known, alias)
-    if isinstance(node, exp.Subquery) and isinstance(node.this, exp.Query):
-        return _query_columns(node.this, alias, columns_of, visiting)
+    if isinstance(node, exp.Subquery) and isinstance(node.this, Expr):
+        inner = _unparenthesised(node.this)
+        if isinstance(inner, (exp.Select, exp.SetOperation, exp.Values)):
+            return _query_columns(inner, alias, columns_of, visiting)
+        if isinstance(inner, exp.Subquery):
+            # a derived table, with an alias, in parentheses
+            return _renamed(_relation_columns(inner, columns_of, visiting), alias)
+        # a table, table function or lateral, and the joins to it, in parentheses, eg: (t JOIN u)
+        names = _relation_columns(inner, columns_of, visiting)
+        for join in inner.args.get("joins") or []:
+            joined = _relation_columns(join.this, columns_of, visiting)
+            names = None if names is None or joined is None else names + joined
+        return _renamed(names, alias)
     if isinstance(node, exp.Values):
         return _query_columns(node, alias, columns_of, visiting)
     if isinstance(node, exp.Lateral) and isinstance(node.this, exp.Subquery) and isinstance(node.this.this, exp.Query):
@@ -878,7 +920,16 @@ def _query_columns(
     """A query's output column names, renamed by its alias's column list, or None when they aren't known."""
     known: list[str] | None
     query = _unparenthesised(query)
-    if isinstance(query, exp.SetOperation):
+    if isinstance(query, exp.SetOperation) and query.args.get("by_name"):
+        # the left side's columns, then those of the right side's not already there; where they match only in
+        # another case, which a column could name isn't worked out
+        left = _query_columns(query.this, None, columns_of, visiting)
+        right = _query_columns(query.expression, None, columns_of, visiting)
+        if left is None or right is None or any(name not in left and _has_in_any_case(name, left) for name in right):
+            known = None
+        else:
+            known = left + [name for name in right if name not in left]
+    elif isinstance(query, exp.SetOperation):
         known = _query_columns(query.this, None, columns_of, visiting)
     elif isinstance(query, exp.Values):
         width = len(first.expressions) if isinstance(first := seq_get(query.expressions, 0), exp.Tuple) else 0
@@ -893,6 +944,9 @@ def _query_columns(
                     break
                 known += expanded
             else:
+                # a parenthesised column, eg: ("n"), is named as the column
+                while isinstance(item, exp.Paren):
+                    item = item.this
                 known.append(item.alias_or_name)
     else:
         known = None
@@ -910,6 +964,8 @@ def _star_columns(
         return None
     entries = [from_.this] if isinstance(from_ := select.args.get("from_"), exp.From) else []
     entries += [join.this for join in select.args.get("joins") or []]
+    # parentheses around entries, or joins, eg: (t JOIN u), hold the tables the star expands
+    entries = [flat for entry in entries for flat in _flattened(entry)]
     if isinstance(star, exp.Column):
         entries = [entry for entry in entries if entry.alias_or_name == star.table]
     names: list[str] = []
