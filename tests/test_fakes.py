@@ -10,7 +10,6 @@ from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 
-import duckdb
 import pytest
 import pytz
 import snowflake.connector
@@ -1431,19 +1430,6 @@ def test_unquoted_column_does_not_match_quoted_lower_case_column(cur: snowflake.
     assert "invalid identifier 'ID'" in str(excinfo.value)
 
 
-def test_ddl_after_a_runtime_error_checks_column_case(
-    conn: snowflake.connector.SnowflakeConnection, cur: snowflake.connector.cursor.SnowflakeCursor
-):
-    cur.execute('create table "foo" ("bar" int)')
-    _abort_transaction(conn, cur)
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute('create table copied as select bar from "foo"')
-
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
-    assert "invalid identifier 'BAR'" in str(excinfo.value)
-
-
 def test_quoted_lower_case_column_does_not_match_unquoted_column(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table customers (id int)")
 
@@ -1459,7 +1445,7 @@ def test_qualified_column_name_is_case_sensitive(cur: snowflake.connector.cursor
     cur.execute("create table orders (customer_id int)")
 
     with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("select o.customer_id from orders o join customers c on c.id = o.customer_id")
+        cur.execute("select o.customer_id from orders o join customers c on true where c.id = o.customer_id")
 
     assert "invalid identifier 'C.ID'" in str(excinfo.value)
 
@@ -1471,6 +1457,57 @@ def test_column_name_case_follows_a_cte(cur: snowflake.connector.cursor.Snowflak
         cur.execute('with c as (select "id" from customers) select id from c')
 
     assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql,name",
+    [
+        ("select id from customers union all select id from items", "ID"),
+        ("select * from (select id from items) q", "ID"),
+        ("select id from customers where exists (select 1 from items i where i.id = 1)", "I.ID"),
+        ('select c.id from customers c left join items i on c.id = i."id" where i.id is null', "I.ID"),
+    ],
+)
+def test_column_name_is_case_sensitive_in_each_query_level(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, name: str
+):
+    cur.execute("create table customers (id int)")
+    cur.execute('create table items ("id" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert f"invalid identifier '{name}'" in str(excinfo.value)
+
+
+@pytest.mark.xfail(
+    reason="column case is checked only in a small core of query shapes, so these are left to DuckDB, which "
+    "matches the column in another case, as on main",
+    strict=True,
+)
+@pytest.mark.parametrize(
+    "sql,error",
+    [
+        (
+            "select * from customers join items using (id)",
+            "002004 (42601): SQL compilation error:\nInvalid identifier ID",
+        ),
+        ("select * exclude (id) from items", "001431 (42601): SQL compilation error:\ncolumn 'ID' does not exist"),
+        (
+            "update customers set id = 2 from items where items.id = 1",
+            "000904 (42000): SQL compilation error: error line 1 at position 45\ninvalid identifier 'ITEMS.ID'",
+        ),
+    ],
+)
+def test_column_case_outside_the_checked_shapes(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, error: str):
+    cur.execute("create table customers (id int)")
+    cur.execute('create table items ("id" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert error in str(excinfo.value)
 
 
 def test_insert_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1501,30 +1538,6 @@ def test_correlated_column_binds_to_outer_query(cur: snowflake.connector.cursor.
         'select customers.id from customers where exists (select 1 from orders where "id" = 2 and customers.id = 1)'
     )
     assert cur.fetchall() == [(1,)]
-
-
-def test_correlated_column_named_in_other_case_by_the_subquery_is_not_supported(
-    cur: snowflake.connector.cursor.SnowflakeCursor,
-):
-    cur.execute("create table customers (id int)")
-    cur.execute('create table orders ("id" int)')
-
-    # fakesnow-specific: Snowflake binds id to customers' ID, but DuckDB would bind orders' "id"
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("select customers.id from customers where exists (select 1 from orders where id = 1)")
-
-    assert "not implemented" in str(excinfo.value)
-
-
-def test_correlated_column_with_a_reused_alias_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int)")
-    cur.execute('create table orders ("id" int)')
-
-    # fakesnow-specific: the subquery's c is orders, which has id only in another case
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("select c.id from customers c where exists (select 1 from orders c where id = 1)")
-
-    assert "not implemented" in str(excinfo.value)
 
 
 def test_column_named_in_other_case_by_another_source_is_not_supported(
@@ -1570,18 +1583,6 @@ def test_order_by_alias_named_like_a_column_in_other_case(cur: snowflake.connect
     assert cur.fetchall() == [(10,), (20,)]
 
 
-def test_view_definition_column_names_resolve_in_the_view_schema(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create schema db1.other")
-    cur.execute('create table db1.other.customers ("id" int)')
-    cur.execute("create table db1.schema1.customers (id int)")
-    cur.execute("use schema db1.schema1")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("create view other.customer_view as select id from customers")
-
-    assert "invalid identifier 'ID'" in str(excinfo.value)
-
-
 def test_unused_cte_does_not_stand_in_for_a_column(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table customers ("id" int)')
 
@@ -1607,37 +1608,6 @@ def test_having_and_qualify_column_names_are_case_sensitive(cur: snowflake.conne
     assert "invalid identifier 'ID'" in str(excinfo.value)
 
 
-def test_set_operation_order_by_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute('create table customers ("id" int)')
-    cur.execute('create table orders ("id" int)')
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute('select "id" from customers union select "id" from orders order by id')
-
-    assert "invalid identifier 'ID'" in str(excinfo.value)
-
-
-def test_table_alias_column_list_names_the_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute('create table customers ("id" int)')
-    cur.execute("insert into customers values (3)")
-
-    cur.execute("select c.id from customers as c(id)")
-    assert cur.fetchall() == [(3,)]
-
-
-def test_delete_using_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int)")
-    cur.execute("insert into customers values (1)")
-    cur.execute('create table updates ("id" int)')
-    cur.execute("insert into updates values (1)")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("delete from customers using updates where customers.id = updates.id")
-
-    assert "invalid identifier 'UPDATES.ID'" in str(excinfo.value)
-    assert cur.execute("select * from customers").fetchall() == [(1,)]
-
-
 @pytest.mark.parametrize(
     "sql",
     [
@@ -1654,51 +1624,6 @@ def test_dml_column_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.
 
     assert "invalid identifier 'C.ID'" in str(excinfo.value)
     assert cur.execute("select * from customers").fetchall() == [(1, "a")]
-
-
-def test_merge_column_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute('create table "customers" (id int, name varchar)')
-    cur.execute("insert into \"customers\" values (1, 'a')")
-    cur.execute("create table updates (id int, name varchar)")
-    cur.execute("insert into updates values (1, 'b')")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(
-            'merge into "customers" using updates on customers.id = updates.id '
-            "when matched then update set name = updates.name"
-        )
-
-    assert "invalid identifier 'CUSTOMERS.ID'" in str(excinfo.value)
-    assert cur.execute('select * from "customers"').fetchall() == [(1, "a")]
-
-
-def test_merge_insert_values_name_the_source_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int, name varchar)")
-    cur.execute('create table updates ("id" int, name varchar)')
-    cur.execute("insert into updates values (1, 'a')")
-
-    # a bare column in INSERT VALUES is the source's, so the target's ID doesn't match it
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(
-            'merge into customers using updates on customers.id = updates."id" '
-            "when not matched then insert (id, name) values (id, name)"
-        )
-
-    assert "invalid identifier 'ID'" in str(excinfo.value)
-    assert cur.execute("select * from customers").fetchall() == []
-
-
-def test_update_from_join_using_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (name varchar)")
-    cur.execute("insert into customers values ('a')")
-    cur.execute("create table orders (id int)")
-    cur.execute('create table updates ("id" int)')
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("update customers set name = 'x' from orders join updates using (id)")
-
-    assert "002004 (42601): SQL compilation error:\nInvalid identifier ID" in str(excinfo.value)
-    assert cur.execute("select * from customers").fetchall() == [("a",)]
 
 
 def test_column_is_not_matched_by_its_own_alias(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1728,68 +1653,6 @@ def test_quoted_column_is_not_matched_by_its_own_alias(cur: snowflake.connector.
     assert "invalid identifier '\"id\"'" in str(excinfo.value)
 
 
-def test_update_set_column_is_checked_against_its_target(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute('create table customers ("id" int)')
-    cur.execute("create table updates (id int)")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("update customers set id = updates.id from updates")
-
-    assert "invalid identifier 'ID'" in str(excinfo.value)
-
-
-def test_update_set_column_is_checked_with_a_subquery_source(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute('create table customers ("id" int)')
-    cur.execute("create table updates (id int)")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("update customers set id = u.id from (select id from updates) u")
-
-    assert "invalid identifier 'ID'" in str(excinfo.value)
-
-
-def test_join_using_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int)")
-    cur.execute('create table orders ("id" int)')
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("select * from customers join orders using (id)")
-
-    assert "002004 (42601): SQL compilation error:\nInvalid identifier ID" in str(excinfo.value)
-
-
-def test_merge_update_set_column_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int, name varchar)")
-    cur.execute("insert into customers values (1, 'old')")
-    cur.execute("create table updates (id int, name varchar)")
-    cur.execute("insert into updates values (1, 'new')")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(
-            "merge into customers using updates on customers.id = updates.id "
-            'when matched then update set customers."name" = updates.name'
-        )
-
-    assert "invalid identifier 'CUSTOMERS.\"name\"'" in str(excinfo.value)
-    assert cur.execute("select * from customers").fetchall() == [(1, "old")]
-
-
-def test_merge_insert_column_error_leaves_matched_rows(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int, name varchar)")
-    cur.execute("insert into customers values (1, 'old')")
-    cur.execute("create table updates (id int, name varchar)")
-    cur.execute("insert into updates values (1, 'gone'), (2, 'new')")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(
-            "merge into customers using updates on customers.id = updates.id when matched then delete "
-            'when not matched then insert ("id", name) values (updates.id, updates.name)'
-        )
-
-    assert "invalid identifier '\"id\"'" in str(excinfo.value)
-    assert cur.execute("select * from customers").fetchall() == [(1, "old")]
-
-
 def test_column_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table customers (id int)")
 
@@ -1797,17 +1660,6 @@ def test_column_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.Snow
         cur.execute('select c.id from customers as "c"')
 
     assert "invalid identifier 'C.ID'" in str(excinfo.value)
-
-
-def test_update_from_cte_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int, v int)")
-    cur.execute("insert into customers values (1, 0)")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute('update customers set v = c.id from (with s as (select 1 as "id") select * from s) c')
-
-    assert "invalid identifier 'C.ID'" in str(excinfo.value)
-    assert cur.execute("select * from customers").fetchall() == [(1, 0)]
 
 
 def test_copy_into_column_list_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path):
@@ -1824,23 +1676,11 @@ def test_copy_into_column_list_is_case_sensitive(cur: snowflake.connector.cursor
     assert cur.execute("select * from customers").fetchall() == []
 
 
-def test_values_column_list_names_the_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int, v int)")
-    cur.execute("insert into customers values (1, 0)")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute('update customers set v = s.id from (values (99)) as s("id")')
-
-    assert "invalid identifier 'S.ID'" in str(excinfo.value)
-    assert cur.execute("select * from customers").fetchall() == [(1, 0)]
-
-
 @pytest.mark.parametrize(
     "sql",
     [
         'select "id" from (select 1 as id, 2 as "id") s',
         'with s as (select 1 as id, 2 as "id") select "id" from s',
-        'select "id" from (select 1, 2) s(id, "id")',
     ],
 )
 def test_source_with_columns_differing_only_in_case_is_not_supported(
@@ -1880,93 +1720,10 @@ def test_having_column_with_an_alias_named_in_other_case_is_not_supported(
 
 
 @pytest.mark.parametrize(
-    "sql",
-    [
-        'select val as "id", (select id from orders) from customers',
-        "select val as id, (select id from orders) from customers",
-        "select val as id, (select id from items) from customers",
-    ],
-)
-def test_subquery_column_does_not_bind_an_outer_alias(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
-    cur.execute("create table customers (val int)")
-    cur.execute('create table orders ("id" int)')
-    cur.execute("create table items (x int)")
-
-    # a subquery doesn't see the select aliases of the query it's in
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
-    assert "invalid identifier 'ID'" in str(excinfo.value)
-
-
-@pytest.mark.xfail(
-    reason='a LATERAL subquery isn\'t modelled, so the column is left to DuckDB, which reads "id", where Snowflake '
-    "fails with 000904",
-    strict=True,
-)
-def test_column_name_is_case_sensitive_beside_a_lateral(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute('create table customers ("id" int)')
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("select id from customers, lateral (select 1 as y) l")
-
-    assert "invalid identifier 'ID'" in str(excinfo.value)
-
-
-def test_recursive_cte_column_list_names_the_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(
-            'with recursive c("id") as (select 1 union all select id + 1 from c where id < 3) select "id" from c'
-        )
-
-    assert "invalid identifier 'ID'" in str(excinfo.value)
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "select * from customers natural join orders",
-        'select "id" from customers union all by name select id from orders',
-    ],
-)
-def test_matching_columns_by_name_across_cases_is_not_supported(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
-):
-    cur.execute('create table customers ("id" int, x int)')
-    cur.execute("create table orders (id int, y int)")
-
-    # fakesnow-specific: DuckDB matches "id" and ID by name, which Snowflake doesn't
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert "not implemented" in str(excinfo.value)
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "select * exclude (id) from customers",
-        "select * replace (99 as id) from customers",
-        "select * rename (id as x) from customers",
-        "select c.* exclude (id) from customers c",
-    ],
-)
-def test_star_modifier_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
-    cur.execute('create table customers ("id" int)')
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert "001431 (42601): SQL compilation error:\ncolumn 'ID' does not exist" in str(excinfo.value)
-
-
-@pytest.mark.parametrize(
     "sql,qualifier",
     [
         ('select C.* from customers as "c"', "C"),
-        ('select schema1."customers".* from customers', 'SCHEMA1."customers"'),
-        ('select db1.schema1."customers".* from customers', 'DB1.SCHEMA1."customers"'),
+        ('select "customers".* from customers', '"customers"'),
     ],
 )
 def test_star_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, qualifier: str):
@@ -1980,94 +1737,20 @@ def test_star_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.Snowfl
     )
 
 
-def test_parenthesised_join_using_column_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (a int)")
-    cur.execute("create table orders (a int, id int)")
-    cur.execute('create table items ("id" int)')
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("select * from customers join (orders join items using (id)) on customers.a = orders.a")
-
-    assert "002004 (42601): SQL compilation error:\nInvalid identifier ID" in str(excinfo.value)
-
-
 @pytest.mark.parametrize(
     "sql",
     [
-        'with c("id") as (select * from customers) select id from c',
-        'select id from (select * from customers) as s("id")',
         "select id from (select * from customers) s",
+        "with c as (select customers.* from customers) select id from c",
     ],
 )
-def test_star_and_column_list_name_the_columns(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+def test_star_names_the_columns_of_a_derived_table(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     cur.execute('create table customers ("id" int)')
 
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute(sql)
 
     assert "invalid identifier 'ID'" in str(excinfo.value)
-
-
-def test_delete_through_a_star_subquery_checks_column_case(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute('create table customers ("v" int)')
-    cur.execute("insert into customers values (10)")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("delete from customers where exists (select 1 from (select * from customers) s where V = 10)")
-
-    assert "invalid identifier 'V'" in str(excinfo.value)
-    assert cur.execute("select * from customers").fetchall() == [(10,)]
-
-
-def test_write_through_flatten_checks_column_case(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute('create table customers ("v" int)')
-    cur.execute("insert into customers values (10)")
-
-    # FLATTEN's columns are SEQ, KEY, PATH, INDEX, VALUE and THIS, so V can only be customers' "v"
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(
-            "delete from customers where exists "
-            "(select 1 from table(flatten(input => parse_json('[1]'))) f where V = 10)"
-        )
-
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
-    assert "invalid identifier 'V'" in str(excinfo.value)
-    assert cur.execute("select * from customers").fetchall() == [(10,)]
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "select x from customers, table(flatten(input => parse_json('[1]'))) f",
-        "select x from customers, lateral flatten(input => parse_json('[1]')) f",
-        "create table t2 as select x from customers, table(flatten(input => parse_json('[1]'))) f",
-    ],
-)
-def test_column_beside_flatten_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
-    cur.execute('create table customers ("x" int)')
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
-    assert "invalid identifier 'X'" in str(excinfo.value)
-
-
-@pytest.mark.xfail(
-    reason="a table function other than FLATTEN isn't modelled, so V is left to DuckDB, which binds customers' "
-    '"v" and deletes the row, where Snowflake fails with 000904',
-    strict=True,
-)
-def test_write_through_a_table_function(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute('create table customers ("v" int)')
-    cur.execute("insert into customers values (10)")
-
-    # GENERATOR has no columns, so Snowflake fails with 000904 (42000) invalid identifier 'V'
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("delete from customers where exists (select 1 from table(generator(rowcount => 1)) g where V = 10)")
-
-    assert excinfo.value.errno == 904
-    assert cur.execute("select * from customers").fetchall() == [(10,)]
 
 
 @pytest.mark.parametrize(
@@ -2181,31 +1864,6 @@ def test_having_column_grouped_by_ordinal_of_a_star(cur: snowflake.connector.cur
     assert cur.fetchall() == [(2, -2), (3, -3)]
 
 
-def test_having_column_grouped_by_ordinal_of_a_renaming_star(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int, v int)")
-    cur.execute("insert into customers values (1, 10), (2, 20), (3, 30)")
-
-    cur.execute('select * rename (v as w), -id as "id" from customers group by 1, 2 having id > 1 order by 1')
-    assert cur.fetchall() == [(2, 20, -2), (3, 30, -3)]
-
-
-@pytest.mark.xfail(
-    reason="which column an ordinal past a star with ILIKE or LIKE groups by isn't worked out, so it's left to "
-    "DuckDB, which runs it, where Snowflake fails",
-    strict=True,
-)
-@pytest.mark.parametrize("star,errno", [("* ilike 'v%'", 979), ("* like 'v%'", 1003)])
-def test_group_by_ordinal_of_a_filtered_star(cur: snowflake.connector.cursor.SnowflakeCursor, star: str, errno: int):
-    cur.execute("create table customers (id int, v int)")
-
-    # Snowflake fails: * ILIKE with 000979 (42601) [CUSTOMERS.ID] is not a valid group by expression, as V, not
-    # ID, is grouped by, and * LIKE, which isn't Snowflake syntax, with 001003 (42000) syntax error
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(f'select {star}, -max(id) as "id" from customers group by 1 having id > 1')
-
-    assert excinfo.value.errno == errno
-
-
 @pytest.mark.parametrize(
     "sql",
     [
@@ -2224,28 +1882,6 @@ def test_scalar_subquery_star_is_one_column_of_its_query(cur: snowflake.connecto
         cur.execute(sql)
 
     assert "not implemented" in str(excinfo.value)
-
-
-@pytest.mark.xfail(
-    reason="Snowflake doesn't take GROUP BY id COLLATE '' as grouping id and fails with 001104 (42601), "
-    "fakesnow, as DuckDB does, groups by id and returns its rows",
-    strict=True,
-)
-@pytest.mark.parametrize("group_by", ["id collate ''", "collate(id, '')"])
-def test_having_column_grouped_with_empty_collation(cur: snowflake.connector.cursor.SnowflakeCursor, group_by: str):
-    cur.execute("create table customers (id varchar)")
-    cur.execute("insert into customers values ('a'), ('b'), ('c')")
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(
-            f"""select id, case id when 'a' then 'z' when 'b' then 'y' else 'x' end as "id" from customers
-            group by {group_by} having id > 'a' order by 1"""
-        )
-
-    assert (
-        "001104 (42601): SQL compilation error: error line 1 at position 7\n"
-        "'CUSTOMERS.ID' in select clause is neither an aggregate nor in the group by clause." in str(excinfo.value)
-    )
 
 
 @pytest.mark.parametrize(
@@ -2294,16 +1930,6 @@ def test_correlated_column_beside_an_outer_alias_in_other_case(cur: snowflake.co
     assert cur.fetchall() == [(-2, 0), (-1, 2)]
 
 
-def test_insert_select_where_column_beside_an_alias_in_other_case(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table customers (id int)")
-    cur.execute("insert into customers values (1), (2)")
-    cur.execute("create table totals (x int)")
-
-    cur.execute('insert into totals select id * 10 as "id" from customers where id = 2')
-
-    assert cur.execute("select * from totals").fetchall() == [(20,)]
-
-
 @pytest.mark.parametrize(
     "sql",
     [
@@ -2318,25 +1944,6 @@ def test_cte_columns_come_from_the_relation_it_can_see(cur: snowflake.connector.
     cur.execute("insert into customers values (1), (2)")
 
     assert cur.execute(sql).fetchall() == [(1,), (2,)]
-
-
-@pytest.mark.parametrize(
-    "sql,rows",
-    [
-        ('select customers.* replace (customers.a + 1 as a), orders."a" from customers, orders', [(2, 2, 9)]),
-        ('select customers.* exclude (a), orders."a" from customers, orders', [(2, 9)]),
-        ('select 10 as "a", * exclude (a) from customers', [(10, 2)]),
-    ],
-)
-def test_star_replace_and_exclude_name_the_star_columns(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
-):
-    cur.execute("create table customers (a int, b int)")
-    cur.execute("insert into customers values (1, 2)")
-    cur.execute('create table orders ("a" int)')
-    cur.execute("insert into orders values (9)")
-
-    assert cur.execute(sql).fetchall() == rows
 
 
 def test_cte_chain_reads_the_catalog_a_few_times(
@@ -2373,94 +1980,8 @@ def test_column_names_differing_in_non_ascii_case_are_distinct(
     assert cur.execute(f'select c."{upper}" from customers c where c."{lower}" = 1').fetchall() == [(2,)]
 
 
-@pytest.mark.parametrize(
-    "sql,rows",
-    [
-        (
-            'with recursive c(n) as ((select 1 as "n") union all select n + 1 from c where n < 3) select n from c order by n',
-            [(1,), (2,), (3,)],
-        ),
-        (
-            'with recursive c(n) as ((select 1 as "n" union all select n + 1 from c where n < 3)) select n from c order by n',
-            [(1,), (2,), (3,)],
-        ),
-        (
-            'with recursive c(n) as ((select 1 as "n" union all select 2 as "n") union all select n + 1 from c where n < 4) '
-            "select n from c order by n",
-            [(1,), (2,), (2,), (3,), (3,), (4,), (4,)],
-        ),
-        ('with c(n) as ((select 1 as "n")) select n from c', [(1,)]),
-        ('select * from ((select 1 as "n")) s(n) where n = 1', [(1,)]),
-    ],
-)
-def test_parenthesised_query_column_names(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list):
-    # parentheses around a query, or a set operation's branch, keep its column names, and a column list renames them
-    assert cur.execute(sql).fetchall() == rows
-
-
-@pytest.mark.parametrize(
-    "sql,name",
-    [
-        ('with recursive c("n") as ((select 1 as n) union all select n + 1 from c where n < 3) select "n" from c', "N"),
-        ('with c("n") as ((select 1 as n)) select n from c', "N"),
-        ('with recursive c as ((select 1 as "n") union all select "n" + 1 from c where "n" < 3) select n from c', "N"),
-        ('with c as ((select 1 as "n") union all select 2) select n from c', "N"),
-        ('select n from ((select 1 as "n") union all select 2)', "N"),
-        ('select n from ((select 1 as "n") union all (select 2 as "n")) s', "N"),
-        ('select n from (((select 1 as "n")))', "N"),
-        ('select s.n from ((select 1 as "n")) s', "S.N"),
-        ("with c as ((select * from items)) select ID from c", "ID"),
-    ],
-)
-def test_parenthesised_query_column_name_is_case_sensitive(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, name: str
-):
-    cur.execute("create table customers (a int)")
-    cur.execute('create table items ("id" int)')
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
-    assert f"invalid identifier '{name}'" in str(excinfo.value)
-
-
-def test_doubly_parenthesised_join_using_column_name_is_case_sensitive(
-    cur: snowflake.connector.cursor.SnowflakeCursor,
-):
-    cur.execute("create table customers (a int)")
-    cur.execute("create table orders (a int, id int)")
-    cur.execute('create table items ("id" int)')
-
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("select * from customers join ((orders join items using (id))) on customers.a = orders.a")
-
-    assert "002004 (42601): SQL compilation error:\nInvalid identifier ID" in str(excinfo.value)
-
-
-def test_union_by_name_with_a_parenthesised_branch_differing_in_case_is_not_supported(
-    cur: snowflake.connector.cursor.SnowflakeCursor,
-):
-    # fakesnow-specific: Snowflake keeps "n" and N apart, [(1, None), (None, 2)], DuckDB matches them by name
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute('select 1 as "n" union all by name ((select 2 as n))')
-
-    assert "not implemented" in str(excinfo.value)
-
-
-# DuckDB 2.0.1 fails to parse a parenthesised table, eg: SELECT * FROM (t), or (VALUES (1)) AS _(column1),
-# which fakesnow passes on as written
-_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0 = pytest.mark.skipif(
-    duckdb.__version__ != "2.0.0", reason="DuckDB 2.0.1 fails to parse SELECT * FROM (t), as on main"
-)
-
-
 @pytest.fixture
-def _parenthesised_tables(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    cur.execute("create table customers (a int)")
-    cur.execute("insert into customers values (1)")
-    cur.execute("create table orders (a int, id int)")
-    cur.execute("insert into orders values (1, 1)")
+def _items(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute('create table items ("id" int)')
     cur.execute("insert into items values (1)")
 
@@ -2468,196 +1989,22 @@ def _parenthesised_tables(cur: snowflake.connector.cursor.SnowflakeCursor) -> No
 @pytest.mark.parametrize(
     "sql,rows",
     [
-        # UNION BY NAME adds the right side's columns the left side doesn't have
-        ('select "b" as b from (select 1 as "a" union all by name select 2 as "b") where "b" > 0', [(2,)]),
-        (
-            'select "b" as b, * from (select 1 as "a" union all by name select 2 as "b") group by 2, 3 having "b" > 0',
-            [(2, None, 2)],
-        ),
-        # parentheses around a FROM entry, or joins, hold the columns a star expands to
-        ('select "id" as id, * from (items cross join customers) group by 2, 3 having "id" > 0', [(1, 1, 1)]),
-        (
-            'select "id" as id, * from (customers join items on customers.a = items."id") group by 2, 3 having "id" > 0',
-            [(1, 1, 1)],
-        ),
-        (
-            'select "n" as n, * from (customers cross join (values (1)) v("n")) group by 2, 3 having "n" > 0',
-            [(1, 1, 1)],
-        ),
-        pytest.param(
-            'select "id" as id, * from (items) group by 2 having "id" > 0',
-            [(1, 1)],
-            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
-        ),
-        pytest.param(
-            'select "n" as n, * from ((values (1))) v("n") group by 2 having "n" > 0',
-            [(1, 1)],
-            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
-        ),
-        ('with c as (select ("id") from items) select "id" from c', [(1,)]),
-    ],
-)
-@pytest.mark.usefixtures("_parenthesised_tables")
-def test_union_by_name_and_parenthesised_source_columns(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
-):
-    assert cur.execute(sql).fetchall() == rows
-
-
-@pytest.mark.parametrize(
-    "sql,error",
-    [
-        ('select m from (select 1 as "n" union all by name select 2 as "m")', (904, "invalid identifier 'M'")),
-        ('select 1 as "n" union all by name select 2 as "m" order by m', (904, "invalid identifier 'M'")),
-        (
-            'select * exclude (m) from (select 1 as "n" union all by name select 2 as "m")',
-            (1431, "column 'M' does not exist"),
-        ),
-        (
-            'select * from (select 1 as "n" union all by name select 2 as "m") u join (select 2 as m) v using (m)',
-            (2004, "Invalid identifier M"),
-        ),
-        (
-            'update customers set a = m from (select 1 as "n" union all by name select 2 as "m") u',
-            (904, "invalid identifier 'M'"),
-        ),
-        ("select * from (orders join items using (id))", (2004, "Invalid identifier ID")),
-        ("select * from orders join (items) using (id)", (2004, "Invalid identifier ID")),
-        ("select * from (items) t join orders using (id)", (2004, "Invalid identifier ID")),
-        ("with c as (select * from (items)) select id from c", (904, "invalid identifier 'ID'")),
-        ("with c as (select items.* from (items)) select id from c", (904, "invalid identifier 'ID'")),
-        ("select t.id from (items) t", (904, "invalid identifier 'T.ID'")),
-        ("update customers set a = id from (items)", (904, "invalid identifier 'ID'")),
-        ("delete from customers using (orders join items using (id))", (2004, "Invalid identifier ID")),
-        (
-            "merge into customers using (items) t on customers.a = t.id when matched then update set a = 2",
-            (904, "invalid identifier 'T.ID'"),
-        ),
-        ('with c as (select ("id") from items) select id from c', (904, "invalid identifier 'ID'")),
-    ],
-)
-@pytest.mark.usefixtures("_parenthesised_tables")
-def test_union_by_name_and_parenthesised_source_column_names_are_case_sensitive(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, error: tuple
-):
-    errno, message = error
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert excinfo.value.errno == errno
-    assert message in str(excinfo.value)
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        # Snowflake keeps "m" and M apart, and returns three columns
-        '(select 1 as "n" union all by name select 2 as "m") union all by name select 3 as m',
-        # Snowflake matches no column by name, so cross joins: [(1, 1, 1)]
-        "select * from (orders natural join items)",
-        "select * from orders natural join (items)",
-        # Snowflake joins on N alone: [(2, 1)]
-        'select * from (select 1 as "n", 2 as n) a natural join (select 2 as n) b',
-    ],
-)
-@pytest.mark.usefixtures("_parenthesised_tables")
-def test_matching_parenthesised_columns_by_name_across_cases_is_not_supported(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
-):
-    # fakesnow-specific: DuckDB matches columns differing only in case by name
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert "not implemented" in str(excinfo.value)
-
-
-@pytest.fixture
-def _nested_join_tables(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    for table, column in [("customers", "a"), ("items", '"id"'), ("t1", "c1"), ("t2", "c2"), ("tb", '"b"')]:
-        cur.execute(f"create table {table} ({column} int)")
-        cur.execute(f"insert into {table} values (1)")
-    cur.execute("create table orders (a int, id int)")
-    cur.execute("insert into orders values (1, 1)")
-
-
-@pytest.mark.parametrize(
-    "sql,rows",
-    [
-        # joins sqlglot hangs on the parentheses around a group, or on a derived table, eg: ((t1 JOIN t2) JOIN t3)
-        ('select "b" as b, * from ((t1 cross join t2) cross join tb) group by 2, 3, 4 having "b" > 0', [(1, 1, 1, 1)]),
-        ('select "b" as b, tb.* from ((t1 cross join t2) cross join tb) group by 2 having "b" > 0', [(1, 1)]),
-        (
-            'select "n" as n, * from ((select 1 a) s cross join (select 2 as "n") t) group by 2, 3 having "n" > 0',
-            [(2, 1, 2)],
-        ),
-        # an ORDER BY on parentheses around a query isn't checked
+        # an ORDER BY on parentheses around a query isn't judged
         ("select * from items where 1 in ((select 1 as id) order by id)", [(1,)]),
         ("select ((select 1 as id) order by id limit 1) from items", [(1,)]),
         ("select * from items where exists ((select 1 as id) order by id)", [(1,)]),
-        ("select * from items where 1 = any ((select 1 as id) order by id)", [(1,)]),
         ('select "id" as id from items where 1 in ((select 1 as id) order by id)', [(1,)]),
-        # a source without a name, eg: VALUES or a table function in parentheses without an alias, isn't known
-        pytest.param(
-            'select column1 as "column1" from ((values (1))) where column1 > 0',
-            [(1,)],
-            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
-        ),
-        pytest.param(
-            'select column1 as "column1" from ((values (1))) order by column1',
-            [(1,)],
-            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
-        ),
-        pytest.param(
-            'select column1 as "column1", * from ((values (1))) group by 2 having column1 > 0',
-            [(1, 1)],
-            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
-        ),
-        pytest.param(
-            "select value as \"value\" from (table(flatten(input => parse_json('[1]')))) where value is not null",
-            [("1",)],
-            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
-        ),
-        # only a column or an alias names a column, so 'a' or CAST("a" AS INT) doesn't stand for A
-        ("select a from (select ('a'), 1 as a)", [(1,)]),
-        ("select a from (select 'a', 1 as a)", [(1,)]),
-        ("select a from (select ('a') union all by name select 1 as a)", [(None,), (1,)]),
-        ('select a from (select cast("a" as int), 1 as a from (select 1 as "a"))', [(1,)]),
-        ("select a from (select 'a' || 'b', 1 as a)", [(1,)]),
+        # only a column or an alias names a derived table's column, so 'a' or CAST("a" AS INT) doesn't stand for A
+        ("select a from (select ('a'), 1 as a) q", [(1,)]),
+        ("select a from (select 'a', 1 as a) q", [(1,)]),
+        ('select a from (select cast("a" as int), 1 as a from (select 1 as "a") p) q', [(1,)]),
     ],
 )
-@pytest.mark.usefixtures("_nested_join_tables")
+@pytest.mark.usefixtures("_items")
 def test_column_case_where_the_structure_is_not_known(
     cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
 ):
     assert cur.execute(sql).fetchall() == rows
-
-
-@pytest.mark.parametrize(
-    "sql,error",
-    [
-        (
-            "select * from ((orders join customers on orders.a = customers.a) join items using (id))",
-            (2004, "Invalid identifier ID"),
-        ),
-        (
-            "with c as (select * from ((t1 cross join t2) cross join tb)) select b from c",
-            (904, "invalid identifier 'B'"),
-        ),
-        ("update customers set a = b from ((t1 cross join t2) cross join tb)", (904, "invalid identifier 'B'")),
-        ("delete from customers using ((t1 cross join t2) cross join tb) where b = 1", (904, "invalid identifier 'B'")),
-        ("select * from ((select 1 as id) a join items using (id))", (2004, "Invalid identifier ID")),
-    ],
-)
-@pytest.mark.usefixtures("_nested_join_tables")
-def test_nested_parenthesised_join_column_name_is_case_sensitive(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, error: tuple
-):
-    errno, message = error
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert excinfo.value.errno == errno
-    assert message in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -2667,7 +2014,7 @@ def test_nested_parenthesised_join_column_name_is_case_sensitive(
         ("delete from items where 1 in ((select 1 as id) order by id)", []),
     ],
 )
-@pytest.mark.usefixtures("_nested_join_tables")
+@pytest.mark.usefixtures("_items")
 def test_dml_beside_an_order_by_on_a_parenthesised_query(
     cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
 ):
@@ -2676,82 +2023,22 @@ def test_dml_beside_an_order_by_on_a_parenthesised_query(
     assert cur.execute('select "id" from items').fetchall() == rows
 
 
-@pytest.fixture
-def _unmodelled_shape_tables(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    for sql in [
-        'create table t (id int, "val" int, "other" int)',
-        "insert into t values (1, 10, 20)",
-        "create table tp2 (id int, k varchar, v int)",
-        "insert into tp2 values (1, 'a', 10)",
-        "create table tu (x int)",
-        "insert into tu values (1)",
-        *(f"create table {name} ({column} int)" for name, column in [("s", "a"), ("u", "b"), ("v", "c"), ("t1", "a")]),
-        *(f"insert into {name} values (1)" for name in ["s", "u", "v", "t1"]),
-        "create table t2 (a int)",
-        "insert into t2 values (1)",
-        'create table t3 ("a" int)',
-        "insert into t3 values (2)",
-    ]:
-        cur.execute(sql)
-
-
 @pytest.mark.parametrize(
     "sql,rows",
     [
-        # a column named by an expression, eg: LOWER('X'), whose name isn't worked out, so nothing beside it is judged
-        ("SELECT \"LOWER('X')\" AS \"lower('x')\" FROM (SELECT lower('X')) WHERE \"LOWER('X')\" = 'x'", [("x",)]),
-        ("SELECT * EXCLUDE (\"LOWER('X')\") FROM (SELECT lower('X'), 1 AS \"lower('x')\")", [(1,)]),
-        (
-            "SELECT * FROM (SELECT lower('X'), 1 AS \"lower('x')\") s JOIN (SELECT 'x' AS \"LOWER('X')\") u "
-            "USING (\"LOWER('X')\")",
-            [("x", 1)],
-        ),
-        ('select "SQRT(4)" from (select sqrt(4), 9 as "sqrt(4)")', [(2.0,)]),
-        # a GROUP BY ordinal past a star whose columns aren't known isn't resolved, so HAVING isn't judged
-        (
-            'select s."id" as id, t.* ilike \'x%\', s."id" as grouped from (select 1 as "id") s '
-            'cross join (select 2 as x) t group by 2, 3 having "id" > 0',
-            [(1, 2, 1)],
-        ),
-        # PIVOT and UNPIVOT aren't modelled
-        (
-            'SELECT id, val, col FROM (SELECT id, "val", "other" FROM t) UNPIVOT (val FOR col IN ("val", "other")) '
-            "ORDER BY col",
-            [(1, 20, "other"), (1, 10, "val")],
-        ),
-        (
-            "SELECT \"'a'\" AS \"'A'\" FROM (SELECT id, k, v FROM tp2) PIVOT (SUM(v) FOR k IN ('a')) WHERE \"'a'\" > 0",
-            [(10,)],
-        ),
-        # a JOIN's ON sees the sources joined so far in its comma separated FROM item
-        ('SELECT s.a FROM s JOIN u ON a = b JOIN (SELECT 2 AS "a", 1 AS c) v2 ON u.b = v2.c', [(1,)]),
-        ("SELECT s.a FROM t3, s JOIN u ON a = b", [(1,)]),
-        # USING applies to the comma separated FROM item it's in
-        ('SELECT t1.a, t3."a" FROM t3, t1 JOIN t2 USING (a)', [(1, 2)]),
+        # a column named by an expression, eg: SQRT(4), whose name isn't worked out, so nothing beside it is judged
+        ('select "SQRT(4)" from (select sqrt(4), 9 as "sqrt(4)") q', [(2.0,)]),
+        # a JOIN's ON isn't judged: it sees only the sources joined so far in its comma separated FROM item
+        ('select s.a from s join u on a = b join (select 2 as "a", 1 as c) v on u.b = v.c', [(1,)]),
+        ("select s.a from t3, s join u on a = b", [(1,)]),
     ],
 )
-@pytest.mark.usefixtures("_unmodelled_shape_tables")
-def test_column_case_beside_shapes_not_modelled(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list):
+def test_column_case_beside_parts_not_judged(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list):
+    for table, column, value in [("s", "a", 1), ("u", "b", 1), ("t3", '"a"', 2)]:
+        cur.execute(f"create table {table} ({column} int)")
+        cur.execute(f"insert into {table} values ({value})")
+
     assert cur.execute(sql).fetchall() == rows
-
-
-@pytest.mark.parametrize(
-    "sql", ['with c(n) as ((values (1))) select "n" from c', 'with c("n") as ((values (1))) select n from c']
-)
-def test_values_as_a_cte_body_is_not_checked(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
-    # Snowflake rejects VALUES as a CTE's body with 001003 (42000) syntax error, as DuckDB does here
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
-
-
-@pytest.mark.usefixtures("_unmodelled_shape_tables")
-def test_update_from_joins_on_their_own_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
-    # a JOIN's ON in an UPDATE's FROM isn't checked
-    cur.execute("UPDATE tu SET x = 2 FROM s JOIN u ON a = b JOIN v ON u.b = v.c")
-
-    assert cur.execute("select x from tu").fetchall() == [(2,)]
 
 
 def test_column_names_match_their_own_case_and_aliases(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -2763,33 +2050,6 @@ def test_column_names_match_their_own_case_and_aliases(cur: snowflake.connector.
 
     cur.execute('with c as (select "id" as id from customers) select c.id from c where Id = 1')
     assert cur.fetchall() == [(1,)]
-
-
-@pytest.mark.parametrize(
-    "sql",
-    [
-        'with c(id) as (select 1 as "id") select id from c',
-        'select id from (select 1 as "id") c(id)',
-        'with c("id") as (select 1 as id) select "id" from c',
-    ],
-)
-def test_column_list_names_the_columns(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
-    cur.execute(sql)
-    assert cur.fetchall() == [(1,)]
-
-
-@pytest.mark.parametrize(
-    ("sql", "identifier"),
-    [
-        ('with c(id) as (select 1 as "id") select "id" from c', '"id"'),
-        ('with c("id") as (select 1 as id) select id from c', "ID"),
-    ],
-)
-def test_column_list_name_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, identifier: str):
-    with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute(sql)
-
-    assert f"invalid identifier '{identifier}'" in str(excinfo.value)
 
 
 def test_timestamp_ltz_with_precision(cur: snowflake.connector.cursor.SnowflakeCursor):

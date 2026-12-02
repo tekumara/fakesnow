@@ -465,12 +465,7 @@ class FakeSnowflakeCursor:
                     f"binding column {name} as Snowflake does where a column or alias differs from it only in case"
                 )
             column = found.column
-            raw = column.name if isinstance(column, (exp.Column, exp.Identifier)) else name
-            if found.kind == "star":
-                msg, errno, sqlstate = f"column '{raw}' does not exist", 1431, "42601"
-            elif found.kind == "using":
-                msg, errno, sqlstate = f"Invalid identifier {raw}", 2004, "42601"
-            elif found.kind == "qualifier" and isinstance(column.args.get("table"), exp.Identifier):
+            if found.kind == "qualifier" and isinstance(column.args.get("table"), exp.Identifier):
                 # the qualifier as written, eg: schema1."c"
                 qualifier = ".".join(
                     part.sql(dialect="snowflake")

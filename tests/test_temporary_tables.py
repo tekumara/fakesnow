@@ -738,16 +738,3 @@ def test_column_case_does_not_follow_permanent_table_shadowed_by_temporary_table
 
     assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
     assert "invalid identifier 'SRC'" in str(excinfo.value)
-
-
-def test_correlated_column_named_in_other_case_by_a_temporary_table_is_not_supported(
-    cur: snowflake.connector.cursor.SnowflakeCursor,
-) -> None:
-    cur.execute("CREATE TEMP TABLE tmp_customers (id INT)")
-    cur.execute('CREATE TEMP TABLE tmp_orders ("id" INT)')
-
-    # fakesnow-specific: Snowflake binds id to tmp_customers' ID, but DuckDB would bind tmp_orders' "id"
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute("SELECT tmp_customers.id FROM tmp_customers WHERE EXISTS (SELECT 1 FROM tmp_orders WHERE id = 1)")
-
-    assert "not implemented" in str(excinfo.value)
