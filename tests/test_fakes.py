@@ -10,6 +10,7 @@ from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import pytest
 import pytz
 import snowflake.connector
@@ -2438,6 +2439,12 @@ def test_union_by_name_with_a_parenthesised_branch_differing_in_case_is_not_supp
     assert "not implemented" in str(excinfo.value)
 
 
+# DuckDB 2.0.1 fails to parse a parenthesised table, eg: SELECT * FROM (t), which fakesnow passes on as written
+_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0 = pytest.mark.skipif(
+    duckdb.__version__ != "2.0.0", reason="DuckDB 2.0.1 fails to parse SELECT * FROM (t), as on main"
+)
+
+
 @pytest.fixture
 def _parenthesised_tables(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("create table customers (a int)")
@@ -2458,12 +2465,25 @@ def _parenthesised_tables(cur: snowflake.connector.cursor.SnowflakeCursor) -> No
             [(2, None, 2)],
         ),
         # parentheses around a FROM entry, or joins, hold the columns a star expands to
-        ('select "id" as id, * from (items) group by 2 having "id" > 0', [(1, 1)]),
+        ('select "id" as id, * from (items cross join customers) group by 2, 3 having "id" > 0', [(1, 1, 1)]),
         (
             'select "id" as id, * from (customers join items on customers.a = items."id") group by 2, 3 having "id" > 0',
             [(1, 1, 1)],
         ),
-        ('select "n" as n, * from ((values (1))) v("n") group by 2 having "n" > 0', [(1, 1)]),
+        (
+            'select "n" as n, * from (customers cross join (values (1)) v("n")) group by 2, 3 having "n" > 0',
+            [(1, 1, 1)],
+        ),
+        pytest.param(
+            'select "id" as id, * from (items) group by 2 having "id" > 0',
+            [(1, 1)],
+            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
+        ),
+        pytest.param(
+            'select "n" as n, * from ((values (1))) v("n") group by 2 having "n" > 0',
+            [(1, 1)],
+            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
+        ),
         ('with c as (select ("id") from items) select "id" from c', [(1,)]),
     ],
 )
