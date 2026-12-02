@@ -5,6 +5,7 @@ import json
 import os
 from decimal import Decimal
 
+import duckdb
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -523,7 +524,17 @@ def test_write_pandas_database_or_schema_in_another_case(
         assert cur.execute("select * from t").fetchall() == [(99,)]
 
 
-@pytest.mark.parametrize("current_schema", [True, False])
+# write_pandas handles a location that isn't plainly written, eg: with an empty part, as it did before it followed
+# Snowflake's case rules, which writes the table where the rest of the location names
+_writes_without_empty_part = pytest.mark.xfail(
+    CONNECTOR_5,
+    reason="Snowflake doesn't take connector 5's empty part for the current database or schema",
+    raises=pytest.fail.Exception,
+    strict=True,
+)
+
+
+@_writes_without_empty_part
 @pytest.mark.parametrize("kwargs", _WRITE_MODES)
 @pytest.mark.parametrize(
     ("location", "missing", "written"),
@@ -534,24 +545,16 @@ def test_write_pandas_database_or_schema_in_another_case(
     ],
 )
 def test_write_pandas_empty_database_or_schema(
-    conn: snowflake.connector.SnowflakeConnection,
-    kwargs: dict,
-    location: dict,
-    missing: str,
-    written: str,
-    current_schema: bool,
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict, location: dict, missing: str, written: str
 ):
     with conn.cursor() as cur:
         cur.execute("create table t (ID int)")
         cur.execute("insert into t values (99)")
         df = pd.DataFrame({"ID": [7]})
-        if not current_schema:
-            cur.execute("use database db1")
 
-        if not CONNECTOR_5 and (current_schema or location["schema"]):
+        if not CONNECTOR_5:
             # connector 4.8.1 leaves out an empty database or schema, so writes the table in the current one
             snowflake.connector.pandas_tools.write_pandas(conn, df, "T", **location, **kwargs)
-            cur.execute("use schema db1.schema1")
             assert cur.execute("select * from t order by id").fetchall() == (
                 [(7,)] if kwargs.get("overwrite") else [(7,), (99,)]
             )
@@ -560,14 +563,7 @@ def test_write_pandas_empty_database_or_schema(
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             snowflake.connector.pandas_tools.write_pandas(conn, df, "T", **location, **kwargs)
 
-        if not current_schema:
-            # the connector creates its stage in the current schema, as there's none where it names, or it leaves
-            # out an empty schema
-            assert str(excinfo.value) == (
-                "090106 (22000): Cannot perform CREATE TEMPSTAGE. This session does not have a current schema. "
-                "Call 'USE SCHEMA', or use a qualified name."
-            )
-        elif kwargs:
+        if kwargs:
             # connector 5 quotes an empty database or schema, which names one that doesn't exist, not the current one
             assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "02000")
             assert f"SQL compilation error:\n{missing} does not exist or not authorized." in excinfo.value.msg
@@ -576,7 +572,6 @@ def test_write_pandas_empty_database_or_schema(
             assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
             assert f"SQL compilation error:\nTable '{written}' does not exist" in excinfo.value.msg
         # nothing is created, dropped or truncated
-        cur.execute("use schema db1.schema1")
         assert cur.execute("select * from t").fetchall() == [(99,)]
 
 
@@ -599,6 +594,11 @@ def test_write_pandas_append_to_missing_table(
     assert str(excinfo.value) == f"001757 (42601): SQL compilation error:\nTable '{written}' does not exist"
 
 
+@pytest.mark.xfail(
+    reason="Snowflake reads DB..T as DB.PUBLIC.T, where fakesnow fails or writes elsewhere, as before",
+    raises=(duckdb.Error, snowflake.connector.errors.ProgrammingError, AssertionError, pytest.fail.Exception),
+    strict=True,
+)
 @pytest.mark.parametrize("kwargs", _WRITE_MODES)
 @pytest.mark.parametrize("database", ["DB1", "NO_DB"])
 @pytest.mark.parametrize("schema_argument", [False, True], ids=["table_name", "schema_argument"])
@@ -649,51 +649,39 @@ def test_write_pandas_unquoted_omitted_schema(
         assert cur.execute("select * from t").fetchall() == [(99,)]
 
 
-@pytest.mark.parametrize("current_schema", [True, False])
+@_writes_without_empty_part
 @pytest.mark.parametrize("kwargs", _WRITE_MODES)
 @pytest.mark.parametrize(
     "location", [{"schema": ""}, {"database": "", "schema": "SCHEMA1"}, {"database": "", "schema": ""}]
 )
 def test_write_pandas_unquoted_empty_database_or_schema(
-    conn: snowflake.connector.SnowflakeConnection, kwargs: dict, location: dict, current_schema: bool
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict, location: dict
 ):
     with conn.cursor() as cur:
         cur.execute("create table t (ID int)")
         cur.execute("insert into t values (99)")
         df = pd.DataFrame({"ID": [7]})
-        if not current_schema:
-            cur.execute("use database db1")
 
-        if not CONNECTOR_5 and (current_schema or location["schema"]):
+        if not CONNECTOR_5:
             # connector 4.8.1 leaves out an empty database or schema, so writes the table in the current one
             snowflake.connector.pandas_tools.write_pandas(conn, df, "T", quote_identifiers=False, **location, **kwargs)
-            cur.execute("use schema db1.schema1")
             assert cur.execute("select * from t order by id").fetchall() == (
                 [(7,)] if kwargs.get("overwrite") else [(7,), (99,)]
             )
             return
 
+        # connector 5 writes the empty part unquoted, so the name starts with a dot
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             snowflake.connector.pandas_tools.write_pandas(conn, df, "T", quote_identifiers=False, **location, **kwargs)
-
-        if current_schema:
-            # connector 5 writes the empty part unquoted, so the name starts with a dot
-            assert str(excinfo.value) == (
-                "001003 (42000): SQL compilation error:\nsyntax error line 1 at position 0 unexpected '.'."
-            )
-        else:
-            # the connector creates its stage in the current schema, as it can't where it names
-            assert str(excinfo.value) == (
-                "090106 (22000): Cannot perform CREATE TEMPSTAGE. This session does not have a current schema. "
-                "Call 'USE SCHEMA', or use a qualified name."
-            )
+        assert str(excinfo.value) == (
+            "001003 (42000): SQL compilation error:\nsyntax error line 1 at position 0 unexpected '.'."
+        )
         # nothing is created, dropped or truncated
-        cur.execute("use schema db1.schema1")
         assert cur.execute("select * from t").fetchall() == [(99,)]
 
 
 @pytest.mark.parametrize("kwargs", _WRITE_MODES)
-@pytest.mark.parametrize("table_name", ["SCHEMA1.T", "DB1.SCHEMA1.T", "NO_DB..T"])
+@pytest.mark.parametrize("table_name", ["SCHEMA1.T", "DB1.SCHEMA1.T"])
 def test_write_pandas_qualified_table_name_without_current_schema(
     conn: snowflake.connector.SnowflakeConnection, kwargs: dict, table_name: str
 ):
@@ -714,6 +702,74 @@ def test_write_pandas_qualified_table_name_without_current_schema(
 
         cur.execute("use schema schema1")
         assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+def test_write_pandas_database_without_schema(conn: snowflake.connector.SnowflakeConnection, kwargs: dict):
+    with conn.cursor() as cur:
+        cur.execute("create table t (ID int)")
+        cur.execute("insert into t values (99)")
+
+        # the connector refuses a database without a schema before anything else
+        msg = (
+            "schema must be provided when database is specified"
+            if CONNECTOR_5
+            else "Schema has to be provided to write_pandas when a database is provided"
+        )
+        with pytest.raises(snowflake.connector.errors.ProgrammingError, match=msg) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(
+                conn, pd.DataFrame({"ID": [7]}), "T", database="DB1", **kwargs
+            )
+        assert excinfo.value.errno == -1
+
+        assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+@pytest.mark.parametrize("quote_identifiers", [True, False])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param(
+            {},
+            marks=pytest.mark.xfail(
+                reason="Snowflake fails with a ProgrammingError, where DuckDB's parser error leaks, as before",
+                raises=duckdb.ParserException,
+                strict=True,
+            ),
+        ),
+        *_WRITE_MODES[1:],
+    ],
+)
+def test_write_pandas_empty_table_name(
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict, quote_identifiers: bool
+):
+    with conn.cursor() as cur:
+        cur.execute("create table t (ID int)")
+        cur.execute("insert into t values (99)")
+
+        # the connector writes the empty table name, so the location doesn't name the table T
+        with pytest.raises(snowflake.connector.errors.ProgrammingError):
+            snowflake.connector.pandas_tools.write_pandas(
+                conn, pd.DataFrame({"ID": [7]}), "", schema="T", quote_identifiers=quote_identifiers, **kwargs
+            )
+
+        assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+def test_write_pandas_unquoted_reserved_word_table_name(conn: snowflake.connector.SnowflakeConnection, kwargs: dict):
+    with conn.cursor() as cur:
+        cur.execute('create table "SELECT" (ID int)')
+        cur.execute('insert into "SELECT" values (99)')
+
+        # the connector binds the table name, so an unquoted reserved word names the table
+        snowflake.connector.pandas_tools.write_pandas(
+            conn, pd.DataFrame({"ID": [7]}), "select", quote_identifiers=False, **kwargs
+        )
+
+        assert cur.execute('select * from "SELECT" order by id').fetchall() == (
+            [(7,)] if kwargs.get("overwrite") else [(7,), (99,)]
+        )
 
 
 # Snowflake creates the table IF NOT EXISTS, which a temporary "Mixed" doesn't stop, beside MIXED

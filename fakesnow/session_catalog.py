@@ -265,8 +265,8 @@ class SessionCatalog:
         replaces: bool = False,
         appends: bool = False,
     ) -> None:
-        """Refuse a table write_pandas loads whose database or schema isn't named exactly, eg: in another case or
-        empty, as Snowflake fails to find it, before anything is created, dropped or truncated; where it only
+        """Refuse a table write_pandas loads whose database or schema isn't named exactly, eg: in another case, as
+        Snowflake fails to find it, before anything is created, dropped or truncated; where it only
         `appends`, with COPY INTO's error, which a table that doesn't exist gets too. Where it `creates` the table,
         refuse one that exists only in another case, which Snowflake creates beside it, but DuckDB can't; where it
         `replaces` it, ie: drops it first, even behind a temporary table, which the drop removes."""
@@ -1007,19 +1007,8 @@ def _ident_name(identifier: Expr | None) -> str | None:
 def _write_location(
     table: exp.Table, current_database: str | None, current_schema: str | None
 ) -> tuple[str | None, str | None]:
-    """The database and schema a write to `table` names, where an empty part, eg: from write_pandas' schema="", names
-    one that doesn't exist, rather than the current one, and an omitted schema, as in DB..T, names PUBLIC."""
-
-    def name(part: Expr | str | None, current: str | None, omitted: str | None) -> str | None:
-        if isinstance(part, exp.Identifier):
-            return part.name
-        # sqlglot leaves an omitted part, eg: the schema in DB..T, as a bare string
-        return current if part is None else omitted
-
-    return (
-        name(table.args.get("catalog"), current_database, current_database),
-        name(table.args.get("db"), current_schema, "PUBLIC"),
-    )
+    """The database and schema a write to `table` names."""
+    return table.catalog or current_database, table.db or current_schema
 
 
 def _extract_target_table(node: Expr | None) -> exp.Table | None:
