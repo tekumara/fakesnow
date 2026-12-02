@@ -99,11 +99,11 @@ def write_pandas(
     assert isinstance(table, exp.Table)
     # connector 5 creates the table to overwrite when it doesn't exist
     creates = auto_create_table or (overwrite and _CONNECTOR_5)
-    _check_location(conn, table, creates=creates)
-
     # overwrite drops and recreates the table, so its schema matches the dataframe, otherwise the connector creates
     # the table IF NOT EXISTS, which leaves one that exists as it is, whatever its columns and the dataframe's dtypes
     replaces = overwrite and auto_create_table
+    _check_location(conn, table, creates=creates, replaces=replaces, appends=not (creates or overwrite))
+
     if creates and (replaces or not conn.catalog.permanent_relation_exists(table, conn.database, conn._schema)):  # noqa: SLF001
         cols = [
             f"{c} {sql_type(t, use_logical_type=bool(use_logical_type))}"
@@ -166,17 +166,29 @@ def _column(name: str, quote_identifiers: bool) -> str:
     return name
 
 
-def _check_location(conn: FakeSnowflakeConnection, table: exp.Table, *, creates: bool) -> None:
+def _check_location(
+    conn: FakeSnowflakeConnection, table: exp.Table, *, creates: bool, replaces: bool, appends: bool
+) -> None:
     """Fail as Snowflake does before anything is created, dropped, truncated or written: without a current
-    database or schema for an unqualified name, or for a database or schema not named exactly."""
-    # the connector first creates a temporary stage beside the table, which needs these too
-    conn.cursor().check_db_and_schema(exp.Insert(this=table), cmd="CREATE TEMPSTAGE")
+    database or schema for an unqualified name, or for a database or schema not named exactly, eg: empty."""
+    # the connector first creates a temporary stage beside the table, or where that fails, eg: as the schema doesn't
+    # exist, in the current schema, which needs a current database and schema too
+    beside = conn.catalog.write_schema_exists(table, conn.database, conn._schema)  # noqa: SLF001
+    stage = table if beside else exp.Table(this=table.this.copy())
+    conn.cursor().check_db_and_schema(exp.Insert(this=stage), cmd="CREATE TEMPSTAGE")
     # Snowflake names a part in upper case unquoted
     named = table.copy()
     for identifier in named.find_all(exp.Identifier):
         if re.fullmatch(r"[A-Z_][A-Z0-9_$]*", identifier.name):
             identifier.set("quoted", False)
-    conn.catalog.check_write_location(named, conn.database, conn._schema, creates=creates)  # noqa: SLF001
+    conn.catalog.check_write_location(
+        named,
+        conn.database,
+        conn._schema,  # noqa: SLF001
+        creates=creates,
+        replaces=replaces,
+        appends=appends,
+    )
 
 
 def _insert_df(conn: FakeSnowflakeConnection, df: pd.DataFrame, table: exp.Table) -> int:

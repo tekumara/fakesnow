@@ -477,6 +477,11 @@ def test_write_pandas_without_current_schema(conn: snowflake.connector.Snowflake
             "Call 'USE SCHEMA', or use a qualified name."
         )
 
+        # as it does when the schema it names doesn't exist
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as missing:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "T", schema="SCHEMA2", **kwargs)
+        assert str(missing.value) == str(excinfo.value)
+
         snowflake.connector.pandas_tools.write_pandas(conn, df, "T", schema="SCHEMA1", **kwargs)
 
         cur.execute("use schema schema1")
@@ -491,7 +496,10 @@ def test_write_pandas_without_current_schema(conn: snowflake.connector.Snowflake
         pytest.param(
             {},
             marks=pytest.mark.xfail(
-                reason="Snowflake's COPY INTO fails with 001757 (42601)", raises=AssertionError, strict=True
+                bool(os.getenv("TEST_SERVER")),
+                reason="the server's PUT fails for a stage it creates in a schema that doesn't exist",
+                raises=AssertionError,
+                strict=True,
             ),
         ),
         *_WRITE_MODES[1:],
@@ -522,6 +530,104 @@ def test_write_pandas_database_or_schema_in_another_case(
             assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
         # nothing is created, dropped or truncated
         assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+@pytest.mark.parametrize("current_schema", [True, False])
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+@pytest.mark.parametrize(
+    ("location", "missing", "written"),
+    [
+        ({"schema": ""}, """Schema 'DB1.""'""", '"".T'),
+        ({"database": "", "schema": "SCHEMA1"}, """Database '""'""", '"".SCHEMA1.T'),
+        ({"database": "", "schema": ""}, """Database '""'""", '""."".T'),
+    ],
+)
+def test_write_pandas_empty_database_or_schema(
+    conn: snowflake.connector.SnowflakeConnection,
+    kwargs: dict,
+    location: dict,
+    missing: str,
+    written: str,
+    current_schema: bool,
+):
+    with conn.cursor() as cur:
+        cur.execute("create table t (ID int)")
+        cur.execute("insert into t values (99)")
+        df = pd.DataFrame({"ID": [7]})
+        if not current_schema:
+            cur.execute("use database db1")
+
+        if not CONNECTOR_5 and (current_schema or location["schema"]):
+            # connector 4.8.1 leaves out an empty database or schema, so writes the table in the current one
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "T", **location, **kwargs)
+            cur.execute("use schema db1.schema1")
+            assert cur.execute("select * from t order by id").fetchall() == (
+                [(7,)] if kwargs.get("overwrite") else [(7,), (99,)]
+            )
+            return
+
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "T", **location, **kwargs)
+
+        if not current_schema:
+            # the connector creates its stage in the current schema, as there's none where it names, or it leaves
+            # out an empty schema
+            assert str(excinfo.value) == (
+                "090106 (22000): Cannot perform CREATE TEMPSTAGE. This session does not have a current schema. "
+                "Call 'USE SCHEMA', or use a qualified name."
+            )
+        elif kwargs:
+            # connector 5 quotes an empty database or schema, which names one that doesn't exist, not the current one
+            assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "02000")
+            assert f"SQL compilation error:\n{missing} does not exist or not authorized." in excinfo.value.msg
+        else:
+            # the connector copies into a table that doesn't exist
+            assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+            assert f"SQL compilation error:\nTable '{written}' does not exist" in excinfo.value.msg
+        # nothing is created, dropped or truncated
+        cur.execute("use schema db1.schema1")
+        assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+# Snowflake creates the table IF NOT EXISTS, which a temporary "Mixed" doesn't stop, beside MIXED
+_creates_behind_temporary_table = pytest.mark.xfail(
+    reason='Snowflake creates an empty permanent "Mixed" behind the temporary one',
+    raises=snowflake.connector.errors.ProgrammingError,
+    strict=True,
+)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        pytest.param({"overwrite": True}, marks=_creates_behind_temporary_table if CONNECTOR_5 else ()),
+        pytest.param({"auto_create_table": True}, marks=_creates_behind_temporary_table),
+        pytest.param({"auto_create_table": True, "overwrite": True}, marks=_creates_beside_another_case),
+    ],
+)
+def test_write_pandas_temporary_table_beside_another_case(conn: snowflake.connector.SnowflakeConnection, kwargs: dict):
+    with conn.cursor() as cur:
+        cur.execute("create table mixed (ID int)")
+        cur.execute("insert into mixed values (99)")
+        cur.execute('create temporary table "Mixed" (ID int)')
+        cur.execute('insert into "Mixed" values (5)')
+        overwrite, auto_create = kwargs.get("overwrite", False), kwargs.get("auto_create_table", False)
+
+        # overwrite with auto_create_table drops the temporary table and renames a new permanent one to "Mixed"
+        snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"ID": [7]}), "Mixed", **kwargs)
+
+        assert cur.execute('select * from "Mixed" order by id').fetchall() == ([(7,)] if overwrite else [(5,), (7,)])
+        cur.execute('drop table "Mixed"')
+        if (auto_create or (overwrite and CONNECTOR_5)) and not (overwrite and auto_create):
+            # the connector creates the table IF NOT EXISTS, which the temporary table doesn't stop, so an empty
+            # permanent one is left behind it
+            assert cur.execute('select * from "Mixed"').fetchall() == []
+        else:
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+                cur.execute('select * from "Mixed"')
+            assert excinfo.value.errno == 2003
+        assert cur.execute("select * from mixed").fetchall() == [(99,)]
 
 
 def _quote(name: str) -> str:

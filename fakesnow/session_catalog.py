@@ -250,21 +250,36 @@ class SessionCatalog:
                 _qualify_table(target, resolved.database, resolved.schema, resolved.table)
         return target.sql(dialect="duckdb")
 
+    def write_schema_exists(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> bool:
+        """Whether the schema write_pandas loads `table` into is named exactly, see check_write_location."""
+        database, schema = _write_location(table, current_database, current_schema)
+        return database is not None and schema is not None and self._store.schema_exists(database, schema)
+
     def check_write_location(
-        self, table: exp.Table, current_database: str | None, current_schema: str | None, *, creates: bool
+        self,
+        table: exp.Table,
+        current_database: str | None,
+        current_schema: str | None,
+        *,
+        creates: bool,
+        replaces: bool = False,
+        appends: bool = False,
     ) -> None:
-        """Refuse a table write_pandas loads whose database or schema isn't named exactly, eg: in another case, as
-        Snowflake fails to find it, before anything is created, dropped or truncated. Where it `creates` the table,
-        refuse one that exists only in another case, which Snowflake creates beside it, but DuckDB can't."""
-        database, schema = table.catalog or current_database, table.db or current_schema
-        if not (database and schema):
+        """Refuse a table write_pandas loads whose database or schema isn't named exactly, eg: in another case or
+        empty, as Snowflake fails to find it, before anything is created, dropped or truncated; where it only
+        `appends`, with COPY INTO's error. Where it `creates` the table, refuse one that exists only in another case,
+        which Snowflake creates beside it, but DuckDB can't; where it `replaces` it, ie: drops it first, even behind a
+        temporary table, which the drop removes."""
+        database, schema = _write_location(table, current_database, current_schema)
+        if database is None or schema is None:
             return
         if not self._store.schema_exists(database, schema):
-            self._raise_not_found(table, database, schema, "Table", schema_exists=False)
+            self._raise_not_found(table, database, schema, "Table", schema_exists=False, copy_target=appends)
         if not creates:
             return
+        live_by_name = {} if replaces else self._store.live_temp_tables()
         resolved = self._resolve_table(
-            table, current_database, current_schema, self._store.live_temp_tables(), allow_public_fallback=False
+            table, current_database, current_schema, live_by_name, allow_public_fallback=False
         )
         if (
             isinstance(resolved, PermanentTable)
@@ -979,6 +994,18 @@ def _ident_name(identifier: Expr | None) -> str | None:
     if not isinstance(identifier, exp.Identifier):
         return None
     return identifier.name if identifier.quoted else identifier.name.upper()
+
+
+def _write_location(
+    table: exp.Table, current_database: str | None, current_schema: str | None
+) -> tuple[str | None, str | None]:
+    """The database and schema a write to `table` names, where an empty part, eg: from write_pandas' schema="", names
+    one that doesn't exist, rather than the current one."""
+    catalog, db = table.args.get("catalog"), table.args.get("db")
+    return (
+        current_database if catalog is None else catalog.name,
+        current_schema if db is None else db.name,
+    )
 
 
 def _extract_target_table(node: Expr | None) -> exp.Table | None:
