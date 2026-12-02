@@ -1076,7 +1076,10 @@ def _query_names(
     if isinstance(query, exp.SetOperation):
         return _query_names(query.this, None, columns_of, visiting)
     if isinstance(query, exp.Values):
-        # VALUES is modelled only with an alias that names all its columns
+        # VALUES is modelled only as a FROM entry, with an alias that names all its columns; as a CTE's body,
+        # Snowflake rejects it
+        if isinstance(alias, exp.TableAlias) and isinstance(alias.parent, exp.CTE):
+            return None
         width = len(first.expressions) if isinstance(first := seq_get(query.expressions, 0), exp.Tuple) else 0
         listed = alias.columns if isinstance(alias, exp.TableAlias) else []
         return [f"COLUMN{i + 1}" for i in range(width)] if width and len(listed) == width else None

@@ -2735,6 +2735,17 @@ def test_column_case_beside_shapes_not_modelled(cur: snowflake.connector.cursor.
     assert cur.execute(sql).fetchall() == rows
 
 
+@pytest.mark.parametrize(
+    "sql", ['with c(n) as ((values (1))) select "n" from c', 'with c("n") as ((values (1))) select n from c']
+)
+def test_values_as_a_cte_body_is_not_checked(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    # Snowflake rejects VALUES as a CTE's body with 001003 (42000) syntax error, as DuckDB does here
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+
+
 @pytest.mark.usefixtures("_unmodelled_shape_tables")
 def test_update_from_joins_on_their_own_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
     # a JOIN's ON in an UPDATE's FROM isn't checked
