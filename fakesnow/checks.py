@@ -206,17 +206,26 @@ def self_reference(table: exp.Table) -> exp.CTE | None:
     named in any case, or to a table.
     """
     cte = cte_named(table)
-    if cte is None or _recursive_in_duckdb(cte) or not any(node is cte for node in _ancestors(table)):
+    if cte is None or _in_duckdb_recursive_term(table, cte) or not any(node is cte for node in _ancestors(table)):
         return None
     return cte
 
 
-def _recursive_in_duckdb(cte: exp.CTE) -> bool:
-    """Whether DuckDB lets a CTE's definition see the CTE itself: in a RECURSIVE WITH, when it's a UNION."""
+def _in_duckdb_recursive_term(table: exp.Table, cte: exp.CTE) -> bool:
+    """Whether DuckDB lets a reference in a CTE's definition see the CTE itself: in a RECURSIVE WITH, when
+    the CTE is a UNION (not BY NAME), in its recursive term, ie: the UNION's right side; its anchor, the
+    left side, eg: the first two parts of a three-part UNION ALL, reads a table instead."""
     body = cte.this
     while isinstance(body, exp.Subquery) and isinstance(body.this, Expr):
         body = body.this
-    return isinstance(cte.parent, exp.With) and bool(cte.parent.args.get("recursive")) and isinstance(body, exp.Union)
+    return (
+        isinstance(cte.parent, exp.With)
+        and bool(cte.parent.args.get("recursive"))
+        and isinstance(body, exp.Union)
+        and not body.args.get("by_name")
+        and isinstance(term := body.expression, Expr)
+        and any(node is term for node in [table, *_ancestors(table)])
+    )
 
 
 def self_reading_ctes(expression: Expr) -> list[tuple[exp.Table, exp.CTE | None]]:
@@ -270,8 +279,8 @@ def cte_named(table: exp.Table, *, duckdb: bool = False) -> exp.CTE | None:
     It's the innermost CTE so named that the reference can see: a CTE's definition sees the CTEs
     before it, and the query after the WITH sees them all. Snowflake matches the name exactly, and a CTE's
     definition sees itself too, taking it for a recursive CTE. DuckDB matches the name in any case, and a
-    CTE's definition sees itself only when the WITH is RECURSIVE and it's a UNION. A statement's target is
-    never a CTE.
+    CTE's definition sees itself only in a RECURSIVE WITH's UNION's recursive term, see
+    _in_duckdb_recursive_term. A statement's target is never a CTE.
     """
     statement = table.parent.parent if isinstance(table.parent, exp.Schema) else table.parent
     if (
@@ -286,7 +295,7 @@ def cte_named(table: exp.Table, *, duckdb: bool = False) -> exp.CTE | None:
     node = table.parent
     while node is not None:
         if isinstance(node, exp.With) and isinstance(child, exp.CTE) and child.index is not None:
-            sees_itself = not duckdb or _recursive_in_duckdb(child)
+            sees_itself = not duckdb or _in_duckdb_recursive_term(table, child)
             ctes = node.expressions[: child.index + (1 if sees_itself else 0)]
         elif isinstance(with_ := node.args.get("with_"), exp.With) and child is not with_:
             ctes = with_.expressions

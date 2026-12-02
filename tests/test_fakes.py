@@ -1147,6 +1147,91 @@ def test_cte_reading_an_enclosing_or_unevaluated_cte(
     assert cur.execute(sql).fetchall() == rows
 
 
+@pytest.mark.parametrize(
+    "setup,sql",
+    [
+        (
+            ['create table "c" (n int)', 'insert into "c" values (1)'],
+            'with recursive c(n) as (select n from "c" union all select n + 1 from c where n < 3) select n from c order by n',
+        ),
+        (
+            [],
+            'with "c" as (select 1 as n) select * from '
+            '(with recursive c(n) as (select n from "c" union all select n + 1 from c where n < 3) select n from c order by n)',
+        ),
+    ],
+)
+def test_recursive_cte_anchor_reading_a_relation_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor, setup: list, sql: str
+):
+    for statement in setup:
+        cur.execute(statement)
+
+    # the anchor doesn't see the CTE in DuckDB, so it reads "c", as Snowflake does
+    assert cur.execute(sql).fetchall() == [(1,), (2,), (3,)]
+
+
+@pytest.mark.parametrize(
+    "setup,sql",
+    [
+        (
+            ['create table "c" (n int)', 'insert into "c" values (7)'],
+            "with recursive c(n) as (select n from c union all select 1) select n from c order by n",
+        ),
+        (
+            ['create table "c" (n int)', 'insert into "c" values (7)'],
+            "with recursive c(n) as (select 1 as n union all by name select n + 1 as n from c where n < 3) select n from c",
+        ),
+        (
+            ['create table "c" (n int)', 'insert into "c" values (7)'],
+            "with recursive c(n) as (select n from c union all select 2 union all select n + 1 from c where n < 4) "
+            "select n from c",
+        ),
+        (
+            [],
+            'with "c" as (select 10 as n) select * from '
+            "(with recursive c(n) as (select n from c union all select 1) select n from c order by n)",
+        ),
+    ],
+)
+def test_recursive_cte_reading_itself_outside_its_recursive_term_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, setup: list, sql: str
+):
+    for statement in setup:
+        cur.execute(statement)
+
+    # fakesnow-specific: Snowflake fails with 001100 (42601) 'C' is an invalid Recursive CTE, but DuckDB, where only
+    # a UNION's recursive term (not BY NAME) sees the CTE, would read "c"
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_view_naming_a_missing_table_like_a_cte_in_other_case(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(
+            'create view v_miss as with "miss_c" as (select 1 as n), d as (select n from miss_c) select 42 as x'
+        )
+
+    assert (
+        "002003 (42S02): SQL compilation error:\nObject 'DB1.SCHEMA1.MISS_C' does not exist or not authorized."
+        in str(excinfo.value)
+    )
+
+
+def test_missing_table_named_like_a_cte_fails_before_a_refusal(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table c (n int)")
+
+    # "d" reading the table C would be refused, but the table D doesn't exist
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(
+            'with "c" as (select 1 as n), "d" as (select n from c) select * from (select * from (select * from d))'
+        )
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'D' does not exist or not authorized." in str(excinfo.value)
+
+
 def test_unevaluated_cte_reading_a_missing_table_named_like_a_cte(cur: snowflake.connector.cursor.SnowflakeCursor):
     # Snowflake checks the table C exists, though D isn't used
     with pytest.raises(ProgrammingError) as excinfo:

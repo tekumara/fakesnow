@@ -395,15 +395,6 @@ class FakeSnowflakeCursor:
         if in_view and isinstance(view, exp.Table):
             database, schema = view.catalog or database, view.db or schema
 
-        for table, duckdb_cte in checks.self_reading_ctes(expression):
-            # Snowflake takes the CTE for a recursive one, but DuckDB would read an enclosing CTE named like it in
-            # another case, or a table named like it, which it may look up in the current schema, or a view's
-            if duckdb_cte is not None or any(
-                self._conn.catalog.relation_exists_in_any_case(table, *location)
-                for location in {(self._conn.database, self._conn._schema), (database, schema)}
-            ):
-                raise NotImplementedError(f"CTE {table.sql(dialect='snowflake')} that reads itself without RECURSIVE")
-
         for table in checks.referenced_tables(expression):
             is_target = table is target
             self._conn.catalog.check_reference_case(
@@ -422,19 +413,38 @@ class FakeSnowflakeCursor:
                 allow_public_fallback=not (is_target or in_view),
             )
 
+        # a reference DuckDB would bind to a CTE named in another case, where Snowflake reads another CTE, or
+        # a table, which matters only where DuckDB evaluates it, but Snowflake checks the table exists either way,
+        # and fails for a missing one before anything here is refused
+        refused: list[str] = []
         for table, reads_cte, evaluated in checks.miscased_cte_references(expression):
-            # DuckDB would read a different CTE from Snowflake, which reads another CTE, or a table, which
-            # matters only where DuckDB evaluates it, but Snowflake checks the table exists either way
-            name = table.sql(dialect="snowflake")
             if reads_cte or self._conn.catalog.relation_exists(table, database, schema):
                 if evaluated:
-                    raise NotImplementedError(f"reading table {name} that a CTE is named like")
+                    refused.append(table.sql(dialect="snowflake"))
                 continue
+            name = table.sql(dialect="snowflake")
+            if in_view and database and schema:
+                # a table a view's definition names is named with its database and schema
+                name = ".".join([*(_identifier_sql(part) for part in (database, schema)), name])
             raise snowflake.connector.errors.ProgrammingError(
                 msg=f"SQL compilation error:\nObject '{name}' does not exist or not authorized.",
                 errno=2003,
                 sqlstate="42S02",
             )
+
+        for table, duckdb_cte in checks.self_reading_ctes(expression):
+            # Snowflake takes the CTE for a recursive one, but DuckDB would read an enclosing CTE named like it in
+            # another case, or a table named like it, which it may look up in the current schema, or a view's
+            if duckdb_cte is not None or any(
+                self._conn.catalog.relation_exists_in_any_case(table, *location)
+                for location in {(self._conn.database, self._conn._schema), (database, schema)}
+            ):
+                raise NotImplementedError(
+                    f"CTE {table.sql(dialect='snowflake')} that reads itself outside a recursive term"
+                )
+
+        if refused:
+            raise NotImplementedError(f"reading table {refused[0]} that a CTE is named like")
 
     def _resolve_identifiers(self, expression: Expr, params: MutableParams | None) -> Expr:
         expression = expression.transform(lambda e: transforms.identifier(e, params), copy=False).transform(
@@ -1034,3 +1044,8 @@ def _first_row(table: pyarrow.Table | None) -> tuple | None:
     if table is None or table.num_rows == 0:
         return None
     return tuple(column[0].as_py() for column in table.columns)
+
+
+def _identifier_sql(name: str) -> str:
+    """A name as Snowflake shows it: quoted unless it's an unquoted identifier's upper case."""
+    return exp.to_identifier(name, quoted=not re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name)).sql(dialect="snowflake")
