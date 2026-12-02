@@ -353,6 +353,12 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
         if _sees_outer_query(scope) or (entries := core.entries(select)) is None:
             continue
         assert isinstance(select, exp.Select)
+        if any(
+            isinstance(entry, exp.Table) and core.cte(entry) is None and core.columns(entry) is None
+            for entry in entries
+        ):
+            # a table that doesn't exist, which fails first, or one of fakesnow's own views
+            continue
         sources: Sources = {}
         for entry in entries:
             # two sources going by one name fail in Snowflake

@@ -1651,6 +1651,15 @@ def test_unused_cte_does_not_stand_in_for_a_column(cur: snowflake.connector.curs
     assert "invalid identifier 'ID'" in str(excinfo.value)
 
 
+def test_missing_table_fails_before_a_column_is_judged(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table customers ("id" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("select customers.id from customers, nosuch")
+
+    assert excinfo.value.errno == 2003
+
+
 def test_column_in_an_unused_cte_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
     # Snowflake compiles a CTE that nothing reads
     with pytest.raises(ProgrammingError) as excinfo:
