@@ -1651,11 +1651,21 @@ def test_unused_cte_does_not_stand_in_for_a_column(cur: snowflake.connector.curs
     assert "invalid identifier 'ID'" in str(excinfo.value)
 
 
-def test_missing_table_fails_before_a_column_is_judged(cur: snowflake.connector.cursor.SnowflakeCursor):
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select customers.id from customers, nosuch",
+        "select customers.id from customers, (select * from nosuch) q",
+        "with q as (select * from nosuch) select customers.id from customers, q",
+        "select customers.id from customers where exists (select * from nosuch)",
+        "select * from (select id from customers) q, nosuch",
+    ],
+)
+def test_missing_table_fails_before_a_column_is_judged(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     cur.execute('create table customers ("id" int)')
 
     with pytest.raises(ProgrammingError) as excinfo:
-        cur.execute("select customers.id from customers, nosuch")
+        cur.execute(sql)
 
     assert excinfo.value.errno == 2003
 
@@ -1683,6 +1693,9 @@ def test_column_beside_one_in_other_case_in_an_unused_cte(cur: snowflake.connect
         'with a as (select 1 as id), b as (with a as (select 2 as "id") select count(a.id) as n from a) '
         "select n from b",
         'with a as (select 1 as id) select n from (with a as (select 2 as "id") select count(id) as n from a) q',
+        # Snowflake doesn't read the nested A, so which of its columns DuckDB binds isn't refused
+        'with a as (select 1 as id), b as (with a as (select q.id from (select 2 as id, 3 as "id") q) '
+        "select count(id) as n from a) select n from b",
     ],
 )
 def test_nested_cte_named_like_an_enclosing_one_is_not_judged(
@@ -1965,6 +1978,23 @@ def test_having_alias_beside_an_ungrouped_column_in_other_case(
     assert cur.execute(sql).fetchall() == [(10, 100)]
 
 
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        ('select g, max(val) as "id" from t group by all having "id" > 50', [(10, 100)]),
+        ('select sum(val) as "id" from t group by all having "id" > 50', [(105,)]),
+    ],
+)
+def test_having_alias_beside_a_column_group_by_all_cannot_group(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute("create table t (id int, g int, val int)")
+    cur.execute("insert into t values (1, 10, 100), (2, 20, 5)")
+
+    # no select item without an aggregate names ID, so it isn't grouped, and DuckDB binds the alias
+    assert cur.execute(sql).fetchall() == rows
+
+
 @pytest.mark.parametrize("column", ['"id"', "id"])
 def test_having_alias_beside_an_ungrouped_column_without_group_by(
     cur: snowflake.connector.cursor.SnowflakeCursor, column: str
@@ -1988,6 +2018,29 @@ def test_having_alias_beside_an_ungrouped_column_without_group_by(
     ],
 )
 def test_having_column_or_alias_whose_grouping_differs_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    cur.execute("create table t (id int, g int, val int)")
+    cur.execute("insert into t values (1, 10, 100), (2, 20, 5)")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Snowflake returns [(2,)]: the columns ID and "id" are known though 3 + 0's name isn't
+        'select q."id" from (select 1 as id, 2 as "id", 3 + 0) q',
+        # Snowflake returns [(1, 100)], binding the alias, where DuckDB binds the grouped column
+        'select q.id, max(val) as "id" from (select id, val, id + 0 from t) q group by q.id having "id" > 50',
+        # Snowflake returns [(10, 100)], but a column whose name isn't known could be one DuckDB binds
+        'select g, max(val) as "id" from (select id, g, val, id + 0 from t) q group by g having "id" > 50',
+    ],
+)
+def test_collision_beside_columns_whose_names_are_not_known_is_not_supported(
     cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
 ):
     cur.execute("create table t (id int, g int, val int)")
