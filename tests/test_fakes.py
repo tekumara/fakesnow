@@ -1696,6 +1696,9 @@ def test_column_beside_one_in_other_case_in_an_unused_cte(cur: snowflake.connect
         # Snowflake doesn't read the nested A, so which of its columns DuckDB binds isn't refused
         'with a as (select 1 as id), b as (with a as (select q.id from (select 2 as id, 3 as "id") q) '
         "select count(id) as n from a) select n from b",
+        # DuckDB doesn't read the enclosing A, so which of its columns it would bind isn't refused
+        'with a as (select q.id from (select 1 as id, 2 as "id") q), b as (with a as (select 3 as id) '
+        "select count(id) as n from a) select n from b",
     ],
 )
 def test_nested_cte_named_like_an_enclosing_one_is_not_judged(

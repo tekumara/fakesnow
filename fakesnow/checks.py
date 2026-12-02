@@ -416,16 +416,29 @@ def _ctes_named_around(table: exp.Table) -> list[exp.CTE]:
 
 
 def _evaluated_ctes(expression: Expr, cte_of: Callable[[exp.Table], exp.CTE | None]) -> set[int]:
-    """The CTEs a statement evaluates in Snowflake, by id: those a level outside any CTE reads, and those they
-    read, in turn. Worked out without recursion. Where DuckDB binds a name to another CTE, eg: a nested CTE named
-    like an enclosing one, the answer already differs, see cte_named."""
+    """The CTEs, by id, that both Snowflake and DuckDB evaluate, so that a binding in them can change the answer.
+    Where they read different CTEs, eg: a nested CTE named like an enclosing one, which Snowflake reads, the
+    answer already differs, see cte_named."""
+
+    def snowflake_reads(table: exp.Table) -> list[exp.CTE]:
+        if (cte := cte_of(table)) is None:
+            return []
+        named = _ctes_named_around(table)
+        return named[1:] if len(named) > 1 else [cte]
+
+    def duckdb_reads(table: exp.Table) -> list[exp.CTE]:
+        return [cte] if (cte := cte_named(table, duckdb=True)) is not None else []
+
+    return _reached_ctes(expression, snowflake_reads) & _reached_ctes(expression, duckdb_reads)
+
+
+def _reached_ctes(expression: Expr, reads_of: Callable[[exp.Table], list[exp.CTE]]) -> set[int]:
+    """The CTEs, by id, that a level outside any CTE reads, and those they read, in turn, as `reads_of` binds a
+    reference. Worked out without recursion."""
     reads: dict[int | None, list[exp.CTE]] = {}
     for table in expression.find_all(exp.Table):
         owner = next((node for node in _ancestors(table) if isinstance(node, exp.CTE)), None)
-        if (cte := cte_of(table)) is not None:
-            # Snowflake reads an enclosing CTE where a nested one reuses its name
-            named = _ctes_named_around(table)
-            reads.setdefault(None if owner is None else id(owner), []).extend(named[1:] if len(named) > 1 else [cte])
+        reads.setdefault(None if owner is None else id(owner), []).extend(reads_of(table))
     evaluated: set[int] = set()
     pending = list(reads.get(None, []))
     while pending:
@@ -642,8 +655,8 @@ class _Core:
         return False
 
     def evaluated(self, select: Expr, expression: Expr) -> bool:
-        """Whether the statement evaluates a query level in Snowflake: it's in no CTE, or in one that a level it
-        evaluates reads. Snowflake compiles a CTE nothing reads, but doesn't run it."""
+        """Whether Snowflake and DuckDB both evaluate a query level: it's in no CTE, or in one that a level they
+        evaluate reads. Snowflake compiles a CTE nothing reads, but doesn't run it."""
         if self._evaluated is None:
             self._evaluated = _evaluated_ctes(expression, self.cte)
         cte = next((node for node in [select, *_ancestors(select)] if isinstance(node, exp.CTE)), None)
