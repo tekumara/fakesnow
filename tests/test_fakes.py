@@ -1651,6 +1651,38 @@ def test_unused_cte_does_not_stand_in_for_a_column(cur: snowflake.connector.curs
     assert "invalid identifier 'ID'" in str(excinfo.value)
 
 
+def test_column_in_an_unused_cte_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # Snowflake compiles a CTE that nothing reads
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('with unused as (select id from (select 1 as "id") q) select 42 as n')
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+def test_column_beside_one_in_other_case_in_an_unused_cte(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # nothing reads the CTE, so which of id and "id" DuckDB would bind doesn't change the answer
+    assert cur.execute('with unused as (select q.id from (select 1 as id, 2 as "id") q) select 42 as n').fetchall() == [
+        (42,)
+    ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'with a as (select 1 as id), b as (with a as (select 2 as "id") select count(id) as n from a) select n from b',
+        'with a as (select 1 as id), b as (with a as (select 2 as "id") select count(a.id) as n from a) '
+        "select n from b",
+        'with a as (select 1 as id) select n from (with a as (select 2 as "id") select count(id) as n from a) q',
+    ],
+)
+def test_nested_cte_named_like_an_enclosing_one_is_not_judged(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    # Snowflake binds A to the enclosing CTE, DuckDB to the nested one, so their columns aren't judged
+    assert cur.execute(sql).fetchall() == [(1,)]
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -1903,6 +1935,86 @@ def test_having_column_grouped_in_other_forms_beside_an_alias_in_other_case(
 
     cur.execute(f'select id, -id as "id" from customers group by {group_by} having id > 1 order by 1')
     assert cur.fetchall() == [(2, -2), (3, -3)]
+
+
+@pytest.mark.parametrize(
+    "column,sql",
+    [
+        ('"id"', "select g, max(val) as id from t group by g having id > 50"),
+        ("id", 'select g, max(val) as "id" from t group by g having "id" > 50'),
+        ("id", 'select g, max(val) as "id" from t group by g having "id" + 1 > 50'),
+        ("id", 'select g as k, max(val) as "id" from t group by k having "id" > 50'),
+    ],
+)
+def test_having_alias_beside_an_ungrouped_column_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor, column: str, sql: str
+):
+    cur.execute(f"create table t ({column} int, g int, val int)")
+    cur.execute("insert into t values (1, 10, 100), (2, 20, 5)")
+
+    # the column isn't grouped by, so DuckDB, as Snowflake, binds the alias
+    assert cur.execute(sql).fetchall() == [(10, 100)]
+
+
+@pytest.mark.parametrize("column", ['"id"', "id"])
+def test_having_alias_beside_an_ungrouped_column_without_group_by(
+    cur: snowflake.connector.cursor.SnowflakeCursor, column: str
+):
+    cur.execute(f"create table t ({column} int, val int)")
+    cur.execute("insert into t values (1, 100), (2, 5)")
+    alias = "id" if column == '"id"' else '"id"'
+
+    assert cur.execute(f"select sum(val) as {alias} from t having {alias} > 50").fetchall() == [(105,)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # Snowflake returns [(1, 100)], binding the alias, where DuckDB binds the grouped column
+        'select id, max(val) as "id" from t group by id having "id" > 50',
+        # which columns GROUP BY ALL groups by isn't worked out: Snowflake returns [(1, 100)]
+        'select id, max(val) as "id" from t group by all having "id" > 50',
+        # which K is grouped by isn't worked out: Snowflake fails with 002028 ambiguous column name 'K'
+        'select g as k, g as k, max(val) as "id" from t group by k having id > 50',
+    ],
+)
+def test_having_column_or_alias_whose_grouping_differs_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    cur.execute("create table t (id int, g int, val int)")
+    cur.execute("insert into t values (1, 10, 100), (2, 20, 5)")
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_order_by_column_beside_an_alias_in_other_case_over_unknown_columns_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+):
+    cur.execute("create table t (id int, v int)")
+    cur.execute("insert into t values (1, 20), (2, 10)")
+
+    # fakesnow-specific: the derived table's columns aren't all known, as id + 0 isn't named, but the alias "id"
+    # is a known collision: Snowflake orders by the column ID, [(20,), (10,)], DuckDB by the alias
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('select q.v as "id" from (select id, v, id + 0 from t) q order by id')
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_having_column_grouped_by_an_alias_of_a_collation_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+):
+    cur.execute("create table t (id varchar, val int)")
+
+    # Snowflake doesn't take GROUP BY K as grouping ID and fails with 000979 [T.ID] is not a valid group by
+    # expression, where DuckDB groups by ID
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("select id collate '' as k, max(val) as \"id\" from t group by k having id > '1'")
+
+    assert "not implemented" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("group_by", ["k", "(k)", '"K"', "rollup(k)", "cube(k)", "grouping sets ((k), ())"])

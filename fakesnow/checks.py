@@ -366,11 +366,40 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
                 sources,
                 _select_aliases(node, select),
                 aliases_first=_bare_order_column(node, select),
-                alias_fallback=_alias_fallback(node, select, core),
+                having=_having_grouping(node, select, core),
             )
-            if judged:
+            if judged and (judged.invalid or core.evaluated(select, expression)):
+                # a refusal is for a different answer, so not in a CTE the statement doesn't evaluate
                 return judged
     return None
+
+
+def _shadowed(table: exp.Table) -> bool:
+    """Whether a CTE reference's name is given to more than one CTE around it, eg: a nested CTE named exactly like
+    an enclosing one, which Snowflake and DuckDB bind differently, see cte_named."""
+    with_clauses: dict[int, exp.With] = {}
+    for node in _ancestors(table):
+        with_ = node if isinstance(node, exp.With) else node.args.get("with_")
+        if isinstance(with_, exp.With):
+            with_clauses[id(with_)] = with_
+    return sum(cte.alias == table.name for with_ in with_clauses.values() for cte in with_.expressions) > 1
+
+
+def _evaluated_ctes(expression: Expr, cte_of: Callable[[exp.Table], exp.CTE | None]) -> set[int]:
+    """The CTEs a statement evaluates, by id: those a level outside any CTE reads, and those they read, in turn,
+    as Snowflake or DuckDB binds each name. Worked out without recursion."""
+    reads: dict[int | None, list[exp.CTE]] = {}
+    for table in expression.find_all(exp.Table):
+        owner = next((node for node in _ancestors(table) if isinstance(node, exp.CTE)), None)
+        targets = [cte for cte in (cte_of(table), cte_named(table, duckdb=True)) if cte is not None]
+        reads.setdefault(None if owner is None else id(owner), []).extend(targets)
+    evaluated: set[int] = set()
+    pending = list(reads.get(None, []))
+    while pending:
+        if id(cte := pending.pop()) not in evaluated:
+            evaluated.add(id(cte))
+            pending += reads.get(id(cte), [])
+    return evaluated
 
 
 def _sees_outer_query(scope: Scope) -> bool:
@@ -501,6 +530,7 @@ class _Core:
         self._entries: dict[int, list[Expr] | None] = {}
         self._outputs: dict[int, list[str] | None] = {}
         self._ctes: dict[int, exp.CTE | None] = {}
+        self._evaluated: set[int] | None = None
         # the SELECTs being worked out, to catch a CTE that reads itself
         self._active: set[int] = set()
         self._work = 0
@@ -568,7 +598,7 @@ class _Core:
                 return False
             if (cte := self.cte(entry)) is None:
                 return True
-            return not _alias_columns(cte) and self.entries(cte.this) is not None
+            return not _alias_columns(cte) and not _shadowed(entry) and self.entries(cte.this) is not None
         if isinstance(entry, exp.Subquery):
             return (
                 bool(entry.args.get("alias"))
@@ -577,6 +607,14 @@ class _Core:
                 and self.entries(entry.this) is not None
             )
         return False
+
+    def evaluated(self, select: Expr, expression: Expr) -> bool:
+        """Whether the statement evaluates a query level: it's in no CTE, or in one that a level it evaluates
+        reads, as Snowflake or DuckDB binds the name. Snowflake compiles a CTE nothing reads, but doesn't run it."""
+        if self._evaluated is None:
+            self._evaluated = _evaluated_ctes(expression, self.cte)
+        cte = next((node for node in [select, *_ancestors(select)] if isinstance(node, exp.CTE)), None)
+        return cte is None or id(cte) in self._evaluated
 
     def cte(self, table: exp.Table) -> exp.CTE | None:
         """The CTE a table reference names, see cte_named, looked up once."""
@@ -681,13 +719,14 @@ def _judge(
     aliases: set[str],
     *,
     aliases_first: bool = False,
-    alias_fallback: bool = False,
+    having: str | None = None,
 ) -> ColumnCase | None:
     """Compare where Snowflake, matching exactly, and DuckDB, regardless of case, bind a column of a core level.
 
     `aliases_first` is for a bare ORDER BY column, which DuckDB binds to a select alias before a table
-    column. `alias_fallback` is for a column DuckDB may bind to a select alias though a table column
-    matches, see _alias_fallback.
+    column. `having` is for a HAVING column that isn't an aggregate's input, which DuckDB binds to a select
+    alias rather than a table column that isn't grouped: whether the column is "grouped", "ungrouped" or
+    "unknown", see _having_grouping. Unknown grouping refuses wherever either would be a refusal.
     """
     if isinstance(column, exp.Column) and isinstance(column.this, exp.Star):
         name, qualifier = "", column.table
@@ -721,13 +760,15 @@ def _judge(
             return ColumnCase(column, invalid=False) if _count_in_any_case(name, names) > 1 else None
         return ColumnCase(column, invalid=True) if _has_in_any_case(name, names) else None
 
-    if any(names is None for names in sources.values()):
-        # a source with unknown columns may bind it
-        return None
-    exact = [key for key, names in sources.items() if name in (names or ())]
-    similar = [key for key, names in sources.items() if _has_in_any_case(name, names or ())]
     alias_exact = name in aliases
     alias_similar = [alias for alias in aliases if fold_case(alias) == fold_case(name)]
+    if any(names is None for names in sources.values()):
+        # a source with unknown columns may bind it, so it isn't judged, unless DuckDB may bind a select alias
+        # named in another case, where Snowflake binds a column or fails
+        other_case_alias = any(alias != name for alias in alias_similar)
+        return ColumnCase(column, invalid=False) if other_case_alias and (aliases_first or having) else None
+    exact = [key for key, names in sources.items() if name in (names or ())]
+    similar = [key for key, names in sources.items() if _has_in_any_case(name, names or ())]
     if not exact and not alias_exact:
         if not (similar or alias_similar):
             # one DuckDB can't bind either
@@ -743,10 +784,14 @@ def _judge(
         if similar != exact or _count_in_any_case(name, sources[exact[0]] or ()) > 1:
             # another source, or another of this source's columns, has it in another case
             return ColumnCase(column, invalid=False)
-        # DuckDB may fall back to an alias named in another case, eg: in HAVING
-        return ColumnCase(column, invalid=False) if alias_fallback and any(a != name for a in alias_similar) else None
-    # bound to an alias, where DuckDB would prefer a column in another case
-    return ColumnCase(column, invalid=False) if similar or len(alias_similar) > 1 else None
+        # in HAVING, DuckDB falls back from a column that isn't grouped to an alias named in another case
+        fallback = having in ("ungrouped", "unknown") and any(a != name for a in alias_similar)
+        return ColumnCase(column, invalid=False) if fallback else None
+    if not similar and len(alias_similar) == 1:
+        return None
+    # bound to an alias, where DuckDB prefers a column in another case, or another alias, unless, in HAVING,
+    # the column isn't grouped, so that DuckDB falls back to the alias as Snowflake binds it
+    return None if having == "ungrouped" and len(alias_similar) == 1 else ColumnCase(column, invalid=False)
 
 
 def _bare_order_column(column: exp.Column, query: Expr) -> bool:
@@ -765,33 +810,36 @@ def _bare_order_column(column: exp.Column, query: Expr) -> bool:
     )
 
 
-def _alias_fallback(column: exp.Column, query: Expr, core: _Core) -> bool:
-    """Whether DuckDB may bind a column to a select alias even though a table column matches it.
-
-    It does so only in HAVING, for a column that isn't grouped by and isn't an aggregate's input
-    (its argument, WITHIN GROUP ordering or FILTER predicate): a grouped column, an aggregate input,
-    and columns in WHERE, GROUP BY, QUALIFY, the select list and ORDER BY expressions bind to the
-    table column. A bare ORDER BY column is handled separately.
+def _having_grouping(column: exp.Column, query: Expr, core: _Core) -> str | None:
+    """For a HAVING column that isn't an aggregate's input (its argument, WITHIN GROUP ordering or FILTER
+    predicate), whether the query groups by a column of its name: "grouped", "ungrouped", or "unknown" where
+    that isn't worked out, eg: GROUP BY ALL. None elsewhere, where DuckDB binds a table column before an alias,
+    as in WHERE, GROUP BY, QUALIFY, the select list and ORDER BY expressions. A bare ORDER BY column is
+    handled separately.
     """
     clause: Expr = column
     while clause.parent is not None and clause.parent is not query:
         clause = clause.parent
     aggregate = column.find_ancestor(exp.AggFunc, exp.WithinGroup, exp.Filter, exp.Select)
     if clause.arg_key != "having" or not isinstance(aggregate, exp.Select):
-        return False
-    # where what's grouped by isn't worked out, it's left to DuckDB
-    return (grouped := _grouped_columns(query, core)) is not None and fold_case(column.name) not in grouped
+        return None
+    if (grouped := _grouped_columns(query, core)) is None:
+        return "unknown"
+    return "grouped" if fold_case(column.name) in grouped else "ungrouped"
 
 
 def _grouped_columns(query: Expr, core: _Core) -> set[str] | None:
-    """The names, folded as fold_case does, of the bare columns a query groups by: directly, by ordinal (into the select
-    list, with its stars expanded), by a select alias of a bare column, in ROLLUP, CUBE or GROUPING SETS, or with
-    an empty COLLATE. Not GROUP
-    BY ALL, an expression, eg: id + 0, or another collation, which DuckDB doesn't treat as grouping it. None
-    when an ordinal or alias can't be resolved, eg: past a star whose columns aren't known."""
+    """The names, folded as fold_case does, of the bare columns a query groups by: directly, by ordinal (into
+    the select list, with its stars expanded), by a select alias of a bare column, in ROLLUP, CUBE or GROUPING
+    SETS, or with an empty COLLATE. Not an expression, eg: id + 0, or another collation, which DuckDB doesn't
+    treat as grouping it. None when they aren't worked out: GROUP BY ALL, or an ordinal or alias that can't be
+    resolved, eg: past a star whose columns aren't known."""
     group = query.args.get("group")
     if not isinstance(group, exp.Group) or not isinstance(query, exp.Select):
         return set()
+    if group.args.get("all"):
+        # which columns GROUP BY ALL groups by isn't worked out
+        return None
     projection = _projection(query, core)
     names: set[str] = set()
     # the GROUP BY as written, walked without recursion: an item an ordinal selects is only looked at,
@@ -832,7 +880,7 @@ def _group_by_alias(column: exp.Column, select: exp.Select, core: _Core) -> tupl
 
     Like Snowflake, DuckDB takes a column before a select alias, but matches either regardless of case, so the
     name is an alias only when no source has a column of its name in any case. Unknown when a source's
-    columns aren't known, or when two aliases match it.
+    columns aren't known, when two aliases match it, or for an alias of a COLLATE.
     """
     aliases = [item for item in select.expressions if isinstance(item, exp.Alias) and _alike(item.alias, column.name)]
     if not aliases:
@@ -844,7 +892,13 @@ def _group_by_alias(column: exp.Column, select: exp.Select, core: _Core) -> tupl
         return True, None
     if len(aliases) > 1:
         return False, None
-    return True, _ungrouped(aliases[0].this) or aliases[0]
+    selected = aliases[0].this
+    while isinstance(selected, exp.Paren):
+        selected = selected.this
+    if isinstance(selected, exp.Collate):
+        # Snowflake doesn't take GROUP BY of an alias of id COLLATE '' as grouping id, as DuckDB does
+        return False, None
+    return True, selected
 
 
 def _ungrouped(item: Expr | str | None) -> Expr | None:
