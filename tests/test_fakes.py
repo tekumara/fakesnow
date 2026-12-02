@@ -1957,7 +1957,11 @@ def test_star_modifier_column_name_is_case_sensitive(cur: snowflake.connector.cu
 
 @pytest.mark.parametrize(
     "sql,qualifier",
-    [('select C.* from customers as "c"', "C"), ('select schema1."customers".* from customers', 'SCHEMA1."customers"')],
+    [
+        ('select C.* from customers as "c"', "C"),
+        ('select schema1."customers".* from customers', 'SCHEMA1."customers"'),
+        ('select db1.schema1."customers".* from customers', 'DB1.SCHEMA1."customers"'),
+    ],
 )
 def test_star_qualifier_is_case_sensitive(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, qualifier: str):
     cur.execute("create table customers (id int)")
