@@ -714,7 +714,7 @@ def _miscased_joins(from_: Expr | None, joins: list[exp.Join] | None, sources: S
     first = from_.this if isinstance(from_, exp.From) else None
     left = [first.alias_or_name] if first is not None else []
     for join in joins or []:
-        inner = join.this.this if isinstance(join.this, exp.Subquery) else join.this
+        inner = _unparenthesised(join.this)
         if (
             isinstance(inner, exp.Table)
             and inner.args.get("joins")
@@ -825,8 +825,11 @@ def _source_columns(source: exp.Table | Scope | Expr | None, columns_of: Columns
         return _relation_columns(node, columns_of)
     if not isinstance(node, (exp.Query, exp.Values)):
         return None
-    # a recursive CTE's reference to itself is its first branch: its column list is the CTE's
-    while isinstance(node.parent, exp.SetOperation):
+    # a recursive CTE's reference to itself is its first branch: its column list is the CTE's. Parentheses
+    # around a branch, or the whole, are an unaliased subquery
+    while isinstance(node.parent, exp.SetOperation) or (
+        isinstance(node.parent, exp.Subquery) and not node.parent.args.get("alias")
+    ):
         node = node.parent
     parent = node.parent
     alias = parent.args.get("alias") if isinstance(parent, (exp.CTE, exp.Subquery)) else node.args.get("alias")
@@ -874,6 +877,7 @@ def _query_columns(
 ) -> list[str] | None:
     """A query's output column names, renamed by its alias's column list, or None when they aren't known."""
     known: list[str] | None
+    query = _unparenthesised(query)
     if isinstance(query, exp.SetOperation):
         known = _query_columns(query.this, None, columns_of, visiting)
     elif isinstance(query, exp.Values):
@@ -915,6 +919,13 @@ def _star_columns(
         names += columns
     excluded = {column.name for column in bare.args.get("except_") or [] if isinstance(column, exp.Column)}
     return [name for name in names if name not in excluded] if entries else None
+
+
+def _unparenthesised(node: Expr) -> Expr:
+    """A query or join without the parentheses around it, at any depth: unaliased subqueries."""
+    while isinstance(node, exp.Subquery) and not node.args.get("alias") and isinstance(node.this, Expr):
+        node = node.this
+    return node
 
 
 def _renamed(known: list[str] | None, alias: Expr | None) -> list[str] | None:

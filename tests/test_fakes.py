@@ -2362,6 +2362,82 @@ def test_column_names_differing_in_non_ascii_case_are_distinct(
     assert cur.execute(f'select c."{upper}" from customers c where c."{lower}" = 1').fetchall() == [(2,)]
 
 
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        (
+            'with recursive c(n) as ((select 1 as "n") union all select n + 1 from c where n < 3) select n from c order by n',
+            [(1,), (2,), (3,)],
+        ),
+        (
+            'with recursive c(n) as ((select 1 as "n" union all select n + 1 from c where n < 3)) select n from c order by n',
+            [(1,), (2,), (3,)],
+        ),
+        (
+            'with recursive c(n) as ((select 1 as "n" union all select 2 as "n") union all select n + 1 from c where n < 4) '
+            "select n from c order by n",
+            [(1,), (2,), (2,), (3,), (3,), (4,), (4,)],
+        ),
+        ('with c(n) as ((select 1 as "n")) select n from c', [(1,)]),
+        ('select * from ((select 1 as "n")) s(n) where n = 1', [(1,)]),
+    ],
+)
+def test_parenthesised_query_column_names(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list):
+    # parentheses around a query, or a set operation's branch, keep its column names, and a column list renames them
+    assert cur.execute(sql).fetchall() == rows
+
+
+@pytest.mark.parametrize(
+    "sql,name",
+    [
+        ('with recursive c("n") as ((select 1 as n) union all select n + 1 from c where n < 3) select "n" from c', "N"),
+        ('with c("n") as ((select 1 as n)) select n from c', "N"),
+        ('with recursive c as ((select 1 as "n") union all select "n" + 1 from c where "n" < 3) select n from c', "N"),
+        ('with c as ((select 1 as "n") union all select 2) select n from c', "N"),
+        ('select n from ((select 1 as "n") union all select 2)', "N"),
+        ('select n from ((select 1 as "n") union all (select 2 as "n")) s', "N"),
+        ('select n from (((select 1 as "n")))', "N"),
+        ('select s.n from ((select 1 as "n")) s', "S.N"),
+        ('select n from customers, lateral ((select 1 as "n")) l', "N"),
+        ("with c as ((select * from items)) select ID from c", "ID"),
+    ],
+)
+def test_parenthesised_query_column_name_is_case_sensitive(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, name: str
+):
+    cur.execute("create table customers (a int)")
+    cur.execute('create table items ("id" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert f"invalid identifier '{name}'" in str(excinfo.value)
+
+
+def test_doubly_parenthesised_join_using_column_name_is_case_sensitive(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+):
+    cur.execute("create table customers (a int)")
+    cur.execute("create table orders (a int, id int)")
+    cur.execute('create table items ("id" int)')
+
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute("select * from customers join ((orders join items using (id))) on customers.a = orders.a")
+
+    assert "002004 (42601): SQL compilation error:\nInvalid identifier ID" in str(excinfo.value)
+
+
+def test_union_by_name_with_a_parenthesised_branch_differing_in_case_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+):
+    # fakesnow-specific: Snowflake keeps "n" and N apart, [(1, None), (None, 2)], DuckDB matches them by name
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('select 1 as "n" union all by name ((select 2 as n))')
+
+    assert "not implemented" in str(excinfo.value)
+
+
 def test_column_names_match_their_own_case_and_aliases(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table customers ("id" int, name varchar)')
     cur.execute("insert into customers (\"id\", NAME) values (1, 'a')")
