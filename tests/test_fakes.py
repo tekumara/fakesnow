@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime
 import re
 import tempfile
+import time
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -2024,6 +2025,43 @@ def test_cte_chain_reads_the_catalog_a_few_times(
     cur.execute(sql)
 
     assert reads < 20
+
+
+def _cte_chain(length: int, first: str = "select 1 as id") -> str:
+    ctes = [f"c0 as ({first})", *(f"c{i} as (select id from c{i - 1})" for i in range(1, length + 1))]
+    return f"with {', '.join(ctes)} select id from c{length}"
+
+
+def _cte_diamond(length: int) -> str:
+    ctes = ["c0 as (select 1 as id)"]
+    ctes += [f"c{i} as (select a.id from c{i - 1} a join c{i - 1} b on a.id = b.id)" for i in range(1, length + 1)]
+    return f"with {', '.join(ctes)} select id from c{length}"
+
+
+@pytest.mark.parametrize("sql", [_cte_chain(250), _cte_diamond(18)])
+def test_long_cte_chain_is_checked_quickly(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    # each CTE is worked out once, however many CTEs read it, rather than once per reference
+    start = time.monotonic()
+
+    assert cur.execute(sql).fetchall() == [(1,)]
+    assert time.monotonic() - start < 2
+
+
+@pytest.mark.parametrize(
+    "sql,name",
+    [
+        (_cte_chain(250, first='select 1 as "id"'), "ID"),
+        (_cte_chain(250).replace("select id from c250", 'select "id" from c250'), '"id"'),
+    ],
+)
+def test_long_cte_chain_column_name_is_case_sensitive(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, name: str
+):
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert f"invalid identifier '{name}'" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("lower,upper", [("é", "É"), ("ß", "SS")])

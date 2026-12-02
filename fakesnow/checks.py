@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from typing import NamedTuple
+from typing import NamedTuple, TypeVar
 
 from sqlglot import Expr, exp
 from sqlglot.helper import seq_get
@@ -335,7 +335,7 @@ Sources = dict[str, list[str] | None]
 def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | None:
     """The first column whose case means DuckDB won't bind it as Snowflake does.
 
-    Only a small core is judged, see _core_entries: the levels of a query that are core SELECTs and can't see an
+    Only a small core is judged, see _Core.entries: the levels of a query that are core SELECTs and can't see an
     outer query, the column list of an INSERT or COPY INTO, and the SET and WHERE of an UPDATE or DELETE of a
     plain table with no FROM or USING. Everything else is left to DuckDB, as on main. Nothing is rewritten: a
     column DuckDB could bind differently is reported rather than steered.
@@ -347,16 +347,17 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
     if not isinstance(expression, exp.Query):
         return None
 
+    core = _Core(columns_of)
     for scope in traverse_scope(expression):
         select = scope.expression
-        if _sees_outer_query(scope) or (entries := _core_entries(select)) is None:
+        if _sees_outer_query(scope) or (entries := core.entries(select)) is None:
             continue
         assert isinstance(select, exp.Select)
         sources: Sources = {}
         for entry in entries:
             # two sources going by one name fail in Snowflake
             key = entry.alias_or_name
-            sources[key] = None if key in sources else _core_columns(entry, columns_of)
+            sources[key] = None if key in sources else core.columns(entry)
         for node in scope.walk():
             if not isinstance(node, exp.Column) or _unjudged(node, select):
                 continue
@@ -365,7 +366,7 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
                 sources,
                 _select_aliases(node, select),
                 aliases_first=_bare_order_column(node, select),
-                alias_fallback=_alias_fallback(node, select, columns_of),
+                alias_fallback=_alias_fallback(node, select, core),
             )
             if judged:
                 return judged
@@ -475,112 +476,160 @@ _CORE_SUBQUERY_ARGS = frozenset({"this", "alias"})
 _CORE_JOIN_ARGS = frozenset({"this", "kind", "side", "on"})
 
 
-def _core_entries(select: Expr, visiting: frozenset[int] = frozenset()) -> list[Expr] | None:
-    """A core SELECT's FROM entries, or None when it isn't one.
-
-    A core SELECT selects from tables, with at most an alias, CTEs without a column list whose bodies are core
-    SELECTs, and derived tables, with an alias but no column list, whose queries are core SELECTs, joined by
-    commas, CROSS JOIN, or [INNER | LEFT | RIGHT | FULL] JOIN ... ON, and selects no star with a modifier, eg:
-    * EXCLUDE (x).
-    """
-    if not isinstance(select, exp.Select) or not _plain(select, _CORE_SELECT_ARGS):
-        return None
-    if isinstance(distinct := select.args.get("distinct"), exp.Distinct) and distinct.args.get("on"):
-        return None
-    if any((star := _star(item)) is not None and not _plain(star, frozenset()) for item in select.expressions):
-        # a star with EXCLUDE, REPLACE, RENAME, ILIKE or LIKE
-        return None
-    entries = [from_.this] if isinstance(from_ := select.args.get("from_"), exp.From) else []
-    for join in select.args.get("joins") or []:
-        if (
-            not _plain(join, _CORE_JOIN_ARGS)
-            or join.kind not in ("", "CROSS", "INNER", "OUTER")
-            or join.side not in ("", "LEFT", "RIGHT", "FULL")
-        ):
-            return None
-        entries.append(join.this)
-    return entries if all(_core_entry(entry, visiting) for entry in entries) else None
-
-
-def _core_entry(entry: Expr, visiting: frozenset[int]) -> bool:
-    if isinstance(entry, exp.Table):
-        if not isinstance(entry.this, exp.Identifier) or not _plain(entry, _CORE_TABLE_ARGS) or _alias_columns(entry):
-            return False
-        if (cte := cte_named(entry)) is None:
-            return True
-        return (
-            id(cte) not in visiting
-            and not _alias_columns(cte)
-            and _core_entries(cte.this, visiting | {id(cte)}) is not None
-        )
-    if isinstance(entry, exp.Subquery):
-        return (
-            bool(entry.args.get("alias"))
-            and not _alias_columns(entry)
-            and _plain(entry, _CORE_SUBQUERY_ARGS)
-            and _core_entries(entry.this, visiting) is not None
-        )
-    return False
-
-
 def _alias_columns(node: Expr) -> list[str]:
     alias = node.args.get("alias")
     return [column.name for column in alias.columns] if isinstance(alias, exp.TableAlias) else []
 
 
-def _core_columns(entry: Expr, columns_of: ColumnsOf, visiting: frozenset[int] = frozenset()) -> list[str] | None:
-    """A core FROM entry's column names, or None when they aren't known: a CTE's or derived table's are known
-    only with a select list of columns, aliases and stars over known columns."""
-    if isinstance(entry, exp.Table):
-        if (cte := cte_named(entry)) is None:
-            return _list(columns_of(entry))
-        if id(cte) in visiting:
+# how deep a chain of CTEs and derived tables, and how many of them in all, a statement's core is worked out
+# through; past either, a SELECT is taken as outside the core and isn't judged
+_MAX_DEPTH = 32
+_MAX_WORK = 10_000
+_T = TypeVar("_T")
+
+
+class _Core:
+    """Which of a statement's SELECTs are core SELECTs, and the columns of their FROM entries.
+
+    Each SELECT is worked out once, however many times CTEs read it, and without recursing more than
+    _MAX_DEPTH levels deep, so a long chain of CTEs, eg: c1 AS (SELECT ... FROM c0), c2 AS (... FROM c1), ...,
+    is worked out a level at a time as the levels are judged in turn.
+    """
+
+    def __init__(self, columns_of: ColumnsOf) -> None:
+        self.columns_of = columns_of
+        self._entries: dict[int, list[Expr] | None] = {}
+        self._outputs: dict[int, list[str] | None] = {}
+        self._ctes: dict[int, exp.CTE | None] = {}
+        # the SELECTs being worked out, to catch a CTE that reads itself
+        self._active: set[int] = set()
+        self._work = 0
+        self._cutoffs = 0
+
+    def _once(self, cache: dict[int, _T | None], select: Expr, compute: Callable[[exp.Select], _T | None]) -> _T | None:
+        """`compute` for a SELECT, remembered, or None for anything else, a cycle, or past the budget."""
+        key = id(select)
+        if key in cache:
+            return cache[key]
+        if not isinstance(select, exp.Select):
             return None
-        return _core_output(cte.this, columns_of, visiting | {id(cte)})
-    if isinstance(entry, exp.Subquery):
-        return _core_output(entry.this, columns_of, visiting)
-    return None
+        if key in self._active or len(self._active) >= _MAX_DEPTH or self._work >= _MAX_WORK:
+            # not remembered, nor is anything worked out from it, so that a later look from nearer
+            # can still tell
+            self._cutoffs += 1
+            return None
+        self._active.add(key)
+        self._work += 1
+        cutoffs = self._cutoffs
+        try:
+            result = compute(select)
+        finally:
+            self._active.discard(key)
+        if self._cutoffs == cutoffs:
+            cache[key] = result
+        return result
 
+    def entries(self, select: Expr) -> list[Expr] | None:
+        """A core SELECT's FROM entries, or None when it isn't one.
 
-def _core_output(select: Expr, columns_of: ColumnsOf, visiting: frozenset[int]) -> list[str] | None:
-    """A core SELECT's output column names, or None when they aren't known."""
-    if (entries := _core_entries(select, visiting)) is None:
+        A core SELECT selects from tables, with at most an alias, CTEs without a column list whose bodies are
+        core SELECTs, and derived tables, with an alias but no column list, whose queries are core SELECTs,
+        joined by commas, CROSS JOIN, or [INNER | LEFT | RIGHT | FULL] JOIN ... ON, and selects no star with a
+        modifier, eg: * EXCLUDE (x).
+        """
+        return self._once(self._entries, select, self._find_entries)
+
+    def _find_entries(self, select: exp.Select) -> list[Expr] | None:
+        if not _plain(select, _CORE_SELECT_ARGS):
+            return None
+        if isinstance(distinct := select.args.get("distinct"), exp.Distinct) and distinct.args.get("on"):
+            return None
+        if any((star := _star(item)) is not None and not _plain(star, frozenset()) for item in select.expressions):
+            # a star with EXCLUDE, REPLACE, RENAME, ILIKE or LIKE
+            return None
+        entries = [from_.this] if isinstance(from_ := select.args.get("from_"), exp.From) else []
+        for join in select.args.get("joins") or []:
+            if (
+                not _plain(join, _CORE_JOIN_ARGS)
+                or join.kind not in ("", "CROSS", "INNER", "OUTER")
+                or join.side not in ("", "LEFT", "RIGHT", "FULL")
+            ):
+                return None
+            entries.append(join.this)
+        return entries if all(self._core_entry(entry) for entry in entries) else None
+
+    def _core_entry(self, entry: Expr) -> bool:
+        if isinstance(entry, exp.Table):
+            if (
+                not isinstance(entry.this, exp.Identifier)
+                or not _plain(entry, _CORE_TABLE_ARGS)
+                or _alias_columns(entry)
+            ):
+                return False
+            if (cte := self.cte(entry)) is None:
+                return True
+            return not _alias_columns(cte) and self.entries(cte.this) is not None
+        if isinstance(entry, exp.Subquery):
+            return (
+                bool(entry.args.get("alias"))
+                and not _alias_columns(entry)
+                and _plain(entry, _CORE_SUBQUERY_ARGS)
+                and self.entries(entry.this) is not None
+            )
+        return False
+
+    def cte(self, table: exp.Table) -> exp.CTE | None:
+        """The CTE a table reference names, see cte_named, looked up once."""
+        if (key := id(table)) not in self._ctes:
+            self._ctes[key] = cte_named(table)
+        return self._ctes[key]
+
+    def columns(self, entry: Expr) -> list[str] | None:
+        """A core FROM entry's column names, or None when they aren't known: a CTE's or derived table's are
+        known only with a select list of columns, aliases and stars over known columns."""
+        if isinstance(entry, exp.Table):
+            if (cte := self.cte(entry)) is None:
+                return _list(self.columns_of(entry))
+            return self._once(self._outputs, cte.this, self._output)
+        if isinstance(entry, exp.Subquery):
+            return self._once(self._outputs, entry.this, self._output)
         return None
-    assert isinstance(select, exp.Select)
-    names: list[str] = []
-    for item in select.expressions:
-        if (expanded := _star_names(item, entries, columns_of, visiting)) is not None:
-            names += expanded
-            continue
-        if _star(item) is not None or (name := _projection_name(item)) is None:
+
+    def _output(self, select: exp.Select) -> list[str] | None:
+        """A core SELECT's output column names, or None when they aren't known."""
+        if (entries := self.entries(select)) is None:
             return None
-        names.append(name)
-    return names
+        names: list[str] = []
+        for item in select.expressions:
+            if (expanded := self.star_names(item, entries)) is not None:
+                names += expanded
+                continue
+            if _star(item) is not None or (name := _projection_name(item)) is None:
+                return None
+            names.append(name)
+        return names
+
+    def star_names(self, item: Expr, entries: list[Expr]) -> list[str] | None:
+        """The columns a * or t.* of a core SELECT expands to, or None for anything else or when they aren't
+        known."""
+        if _star(item) is None:
+            return None
+        if isinstance(item, exp.Column):
+            entries = [entry for entry in entries if entry.alias_or_name == item.table]
+            if len(entries) != 1:
+                return None
+        names: list[str] = []
+        for entry in entries:
+            if (columns := self.columns(entry)) is None:
+                return None
+            names += columns
+        return names if entries else None
 
 
 def _star(item: Expr) -> exp.Star | None:
     """The star a select item is, * or t.*, with or without modifiers."""
     star = item.this if isinstance(item, exp.Column) else item
     return star if isinstance(star, exp.Star) else None
-
-
-def _star_names(
-    item: Expr, entries: list[Expr], columns_of: ColumnsOf, visiting: frozenset[int] = frozenset()
-) -> list[str] | None:
-    """The columns a * or t.* of a core SELECT expands to, or None for anything else or when they aren't
-    known."""
-    if _star(item) is None:
-        return None
-    if isinstance(item, exp.Column):
-        entries = [entry for entry in entries if entry.alias_or_name == item.table]
-        if len(entries) != 1:
-            return None
-    names: list[str] = []
-    for entry in entries:
-        if (columns := _core_columns(entry, columns_of, visiting)) is None:
-            return None
-        names += columns
-    return names if entries else None
 
 
 def _projection_name(item: Expr) -> str | None:
@@ -716,7 +765,7 @@ def _bare_order_column(column: exp.Column, query: Expr) -> bool:
     )
 
 
-def _alias_fallback(column: exp.Column, query: Expr, columns_of: ColumnsOf) -> bool:
+def _alias_fallback(column: exp.Column, query: Expr, core: _Core) -> bool:
     """Whether DuckDB may bind a column to a select alias even though a table column matches it.
 
     It does so only in HAVING, for a column that isn't grouped by and isn't an aggregate's input
@@ -731,10 +780,10 @@ def _alias_fallback(column: exp.Column, query: Expr, columns_of: ColumnsOf) -> b
     if clause.arg_key != "having" or not isinstance(aggregate, exp.Select):
         return False
     # where what's grouped by isn't worked out, it's left to DuckDB
-    return (grouped := _grouped_columns(query, columns_of)) is not None and fold_case(column.name) not in grouped
+    return (grouped := _grouped_columns(query, core)) is not None and fold_case(column.name) not in grouped
 
 
-def _grouped_columns(query: Expr, columns_of: ColumnsOf) -> set[str] | None:
+def _grouped_columns(query: Expr, core: _Core) -> set[str] | None:
     """The names, folded as fold_case does, of the bare columns a query groups by: directly, by ordinal (into the select
     list, with its stars expanded), in ROLLUP, CUBE or GROUPING SETS, or with an empty COLLATE. Not GROUP
     BY ALL, an expression, eg: id + 0, or another collation, which DuckDB doesn't treat as grouping it. None
@@ -742,7 +791,7 @@ def _grouped_columns(query: Expr, columns_of: ColumnsOf) -> set[str] | None:
     group = query.args.get("group")
     if not isinstance(group, exp.Group) or not isinstance(query, exp.Select):
         return set()
-    projection = _projection(query, columns_of)
+    projection = _projection(query, core)
     names: set[str] = set()
     # the GROUP BY as written, walked without recursion: an item an ordinal selects is only looked at,
     # never walked, so a constant in it isn't taken for another ordinal
@@ -779,15 +828,15 @@ def _ungrouped(item: Expr | str | None) -> Expr | None:
     return item if isinstance(item, Expr) else None
 
 
-def _projection(select: exp.Select, columns_of: ColumnsOf) -> list[Expr | str | None]:
+def _projection(select: exp.Select, core: _Core) -> list[Expr | str | None]:
     """A core SELECT's select list with its stars expanded into the column names they select, so that an
     ordinal can be resolved. Everything from a star that can't be expanded is None."""
-    entries = _core_entries(select) or []
+    entries = core.entries(select) or []
     projection: list[Expr | str | None] = []
     for item in select.expressions:
         if _star(item) is None:
             projection.append(item)
-        elif (expanded := _star_names(item, entries, columns_of)) is not None:
+        elif (expanded := core.star_names(item, entries)) is not None:
             projection += expanded
         else:
             # the positions of whatever follows aren't known
