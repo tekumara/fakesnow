@@ -267,14 +267,22 @@ class SessionCatalog:
     ) -> None:
         """Refuse a table write_pandas loads whose database or schema isn't named exactly, eg: in another case or
         empty, as Snowflake fails to find it, before anything is created, dropped or truncated; where it only
-        `appends`, with COPY INTO's error. Where it `creates` the table, refuse one that exists only in another case,
-        which Snowflake creates beside it, but DuckDB can't; where it `replaces` it, ie: drops it first, even behind a
-        temporary table, which the drop removes."""
+        `appends`, with COPY INTO's error, which a table that doesn't exist gets too. Where it `creates` the table,
+        refuse one that exists only in another case, which Snowflake creates beside it, but DuckDB can't; where it
+        `replaces` it, ie: drops it first, even behind a temporary table, which the drop removes."""
         database, schema = _write_location(table, current_database, current_schema)
         if database is None or schema is None:
             return
         if not self._store.schema_exists(database, schema):
             self._raise_not_found(table, database, schema, "Table", schema_exists=False, copy_target=appends)
+        if appends:
+            resolved = self._resolve_table(
+                table, current_database, current_schema, self._store.live_temp_tables(), allow_public_fallback=False
+            )
+            if isinstance(resolved, PermanentTable) and not self._store.permanent_relation_exists(
+                *resolved.logical_name
+            ):
+                self._raise_not_found(table, database, schema, "Table", schema_exists=True, copy_target=True)
         if not creates:
             return
         live_by_name = {} if replaces else self._store.live_temp_tables()
@@ -1000,11 +1008,17 @@ def _write_location(
     table: exp.Table, current_database: str | None, current_schema: str | None
 ) -> tuple[str | None, str | None]:
     """The database and schema a write to `table` names, where an empty part, eg: from write_pandas' schema="", names
-    one that doesn't exist, rather than the current one."""
-    catalog, db = table.args.get("catalog"), table.args.get("db")
+    one that doesn't exist, rather than the current one, and an omitted schema, as in DB..T, names PUBLIC."""
+
+    def name(part: Expr | str | None, current: str | None, omitted: str | None) -> str | None:
+        if isinstance(part, exp.Identifier):
+            return part.name
+        # sqlglot leaves an omitted part, eg: the schema in DB..T, as a bare string
+        return current if part is None else omitted
+
     return (
-        current_database if catalog is None else catalog.name,
-        current_schema if db is None else db.name,
+        name(table.args.get("catalog"), current_database, current_database),
+        name(table.args.get("db"), current_schema, "PUBLIC"),
     )
 
 

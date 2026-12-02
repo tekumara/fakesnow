@@ -94,15 +94,18 @@ def write_pandas(
 ) -> WritePandasResult:
     # the connector checks the column names before anything is created or written
     columns = [_column(str(c), quote_identifiers) for c in df.columns]
-    name = _location(database, schema, table_name, quote_identifiers)
-    table = exp.to_table(name, dialect="snowflake").transform(transforms.upper_case_unquoted_identifiers)
-    assert isinstance(table, exp.Table)
+    location = _location(database, schema, table_name, quote_identifiers)
+    table = _table(location)
+    name = table.sql(dialect="snowflake")
     # connector 5 creates the table to overwrite when it doesn't exist
     creates = auto_create_table or (overwrite and _CONNECTOR_5)
     # overwrite drops and recreates the table, so its schema matches the dataframe, otherwise the connector creates
     # the table IF NOT EXISTS, which leaves one that exists as it is, whatever its columns and the dataframe's dtypes
     replaces = overwrite and auto_create_table
-    _check_location(conn, table, creates=creates, replaces=replaces, appends=not (creates or overwrite))
+    stage = _location(database, schema, "STAGE", quote_identifiers)
+    _check_location(
+        conn, table, location, stage, creates=creates, replaces=replaces, appends=not (creates or overwrite)
+    )
 
     if creates and (replaces or not conn.catalog.permanent_relation_exists(table, conn.database, conn._schema)):  # noqa: SLF001
         cols = [
@@ -166,16 +169,42 @@ def _column(name: str, quote_identifiers: bool) -> str:
     return name
 
 
+def _table(location: str) -> exp.Table:
+    """The table `location` names as Snowflake reads it, where DB..T names DB.PUBLIC.T."""
+    table = exp.to_table(location, dialect="snowflake").transform(transforms.upper_case_unquoted_identifiers)
+    assert isinstance(table, exp.Table)
+    if isinstance(table.args.get("catalog"), exp.Identifier) and isinstance(table.args.get("db"), str):
+        # sqlglot leaves the omitted schema as a bare string
+        table.set("db", exp.to_identifier("PUBLIC"))
+    return table
+
+
 def _check_location(
-    conn: FakeSnowflakeConnection, table: exp.Table, *, creates: bool, replaces: bool, appends: bool
+    conn: FakeSnowflakeConnection,
+    table: exp.Table,
+    location: str,
+    stage: str,
+    *,
+    creates: bool,
+    replaces: bool,
+    appends: bool,
 ) -> None:
     """Fail as Snowflake does before anything is created, dropped, truncated or written: without a current
-    database or schema for an unqualified name, or for a database or schema not named exactly, eg: empty."""
-    # the connector first creates a temporary stage beside the table, or where that fails, eg: as the schema doesn't
-    # exist, in the current schema, which needs a current database and schema too
-    beside = conn.catalog.write_schema_exists(table, conn.database, conn._schema)  # noqa: SLF001
-    stage = table if beside else exp.Table(this=table.this.copy())
-    conn.cursor().check_db_and_schema(exp.Insert(this=stage), cmd="CREATE TEMPSTAGE")
+    database or schema for an unqualified name, for a name starting with a dot, eg: from an empty database, or for a
+    database or schema not named exactly, eg: empty."""
+    # the connector first creates a temporary stage where its database and schema arguments name, or where that fails,
+    # eg: as the schema doesn't exist, in the current schema, which needs a current database and schema too
+    stage_table = _table(stage)
+    beside = not stage.startswith(".") and conn.catalog.write_schema_exists(stage_table, conn.database, conn._schema)  # noqa: SLF001
+    conn.cursor().check_db_and_schema(
+        exp.Insert(this=stage_table if beside else exp.Table(this=stage_table.this)), cmd="CREATE TEMPSTAGE"
+    )
+    if location.startswith("."):
+        raise snowflake.connector.errors.ProgrammingError(
+            msg="SQL compilation error:\nsyntax error line 1 at position 0 unexpected '.'.",
+            errno=1003,
+            sqlstate="42000",
+        )
     # Snowflake names a part in upper case unquoted
     named = table.copy()
     for identifier in named.find_all(exp.Identifier):

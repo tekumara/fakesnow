@@ -412,16 +412,7 @@ _creates_beside_another_case = pytest.mark.xfail(
 @pytest.mark.parametrize(
     "kwargs",
     [
-        pytest.param(
-            {},
-            marks=pytest.mark.xfail(
-                # the server runs the connector's own COPY INTO
-                not os.getenv("TEST_SERVER"),
-                reason="Snowflake's COPY INTO fails with 001757 (42601)",
-                raises=AssertionError,
-                strict=True,
-            ),
-        ),
+        {},
         pytest.param({"overwrite": True}, marks=_creates_beside_another_case if CONNECTOR_5 else ()),
         pytest.param({"auto_create_table": True}, marks=_creates_beside_another_case),
         pytest.param({"auto_create_table": True, "overwrite": True}, marks=_creates_beside_another_case),
@@ -586,6 +577,142 @@ def test_write_pandas_empty_database_or_schema(
             assert f"SQL compilation error:\nTable '{written}' does not exist" in excinfo.value.msg
         # nothing is created, dropped or truncated
         cur.execute("use schema db1.schema1")
+        assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+@pytest.mark.parametrize(
+    ("table_name", "written"),
+    [
+        ("no_such_t", "NO_SUCH_T"),
+        ("SCHEMA1.NO_SUCH_T", "SCHEMA1.NO_SUCH_T"),
+        ("DB1.SCHEMA1.NO_SUCH_T", "DB1.SCHEMA1.NO_SUCH_T"),
+    ],
+)
+def test_write_pandas_append_to_missing_table(
+    conn: snowflake.connector.SnowflakeConnection, table_name: str, written: str
+):
+    # the connector copies into a table that doesn't exist, which Snowflake names as written
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        snowflake.connector.pandas_tools.write_pandas(
+            conn, pd.DataFrame({"ID": [7]}), table_name, quote_identifiers=False
+        )
+    assert str(excinfo.value) == f"001757 (42601): SQL compilation error:\nTable '{written}' does not exist"
+
+
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+@pytest.mark.parametrize("database", ["DB1", "NO_DB"])
+@pytest.mark.parametrize("schema_argument", [False, True], ids=["table_name", "schema_argument"])
+def test_write_pandas_unquoted_omitted_schema(
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict, database: str, schema_argument: bool
+):
+    with conn.cursor() as cur:
+        # every Snowflake database has a PUBLIC schema
+        cur.execute("create schema if not exists db1.public")
+        cur.execute("use schema db1.schema1")
+        cur.execute("create table t (ID int)")
+        cur.execute("insert into t values (99)")
+        df = pd.DataFrame({"ID": [7]})
+        # DB..T, which connector 5 writes for an empty schema too, names DB.PUBLIC.T
+        location = (
+            {"table_name": "T", "database": database, "schema": ""}
+            if schema_argument
+            else {"table_name": f"{database}..T"}
+        )
+
+        if schema_argument and not CONNECTOR_5:
+            # connector 4.8.1 leaves out an empty schema, so DB.T names the schema DB in the current database
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+                snowflake.connector.pandas_tools.write_pandas(conn, df, quote_identifiers=False, **location, **kwargs)
+            if kwargs:
+                assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "02000")
+                assert f"SQL compilation error:\nSchema 'DB1.{database}' does not exist" in excinfo.value.msg
+            else:
+                assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+                assert f"SQL compilation error:\nTable '{database}.T' does not exist" in excinfo.value.msg
+        elif database == "DB1" and (kwargs.get("auto_create_table") or (kwargs and CONNECTOR_5)):
+            # the connector creates DB1.PUBLIC.T
+            snowflake.connector.pandas_tools.write_pandas(conn, df, quote_identifiers=False, **location, **kwargs)
+            assert cur.execute("select * from db1.public.t").fetchall() == [(7,)]
+        else:
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+                snowflake.connector.pandas_tools.write_pandas(conn, df, quote_identifiers=False, **location, **kwargs)
+            if not kwargs:
+                # the connector copies into a table that doesn't exist
+                assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+                assert f"SQL compilation error:\nTable '{database}.PUBLIC.T' does not exist" in excinfo.value.msg
+            elif database == "DB1":
+                # connector 4.8.1 truncates a table that doesn't exist
+                assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "42S02")
+            else:
+                assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "02000")
+                assert "SQL compilation error:\nDatabase 'NO_DB' does not exist" in excinfo.value.msg
+        assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+@pytest.mark.parametrize("current_schema", [True, False])
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+@pytest.mark.parametrize(
+    "location", [{"schema": ""}, {"database": "", "schema": "SCHEMA1"}, {"database": "", "schema": ""}]
+)
+def test_write_pandas_unquoted_empty_database_or_schema(
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict, location: dict, current_schema: bool
+):
+    with conn.cursor() as cur:
+        cur.execute("create table t (ID int)")
+        cur.execute("insert into t values (99)")
+        df = pd.DataFrame({"ID": [7]})
+        if not current_schema:
+            cur.execute("use database db1")
+
+        if not CONNECTOR_5 and (current_schema or location["schema"]):
+            # connector 4.8.1 leaves out an empty database or schema, so writes the table in the current one
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "T", quote_identifiers=False, **location, **kwargs)
+            cur.execute("use schema db1.schema1")
+            assert cur.execute("select * from t order by id").fetchall() == (
+                [(7,)] if kwargs.get("overwrite") else [(7,), (99,)]
+            )
+            return
+
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "T", quote_identifiers=False, **location, **kwargs)
+
+        if current_schema:
+            # connector 5 writes the empty part unquoted, so the name starts with a dot
+            assert str(excinfo.value) == (
+                "001003 (42000): SQL compilation error:\nsyntax error line 1 at position 0 unexpected '.'."
+            )
+        else:
+            # the connector creates its stage in the current schema, as it can't where it names
+            assert str(excinfo.value) == (
+                "090106 (22000): Cannot perform CREATE TEMPSTAGE. This session does not have a current schema. "
+                "Call 'USE SCHEMA', or use a qualified name."
+            )
+        # nothing is created, dropped or truncated
+        cur.execute("use schema db1.schema1")
+        assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+@pytest.mark.parametrize("table_name", ["SCHEMA1.T", "DB1.SCHEMA1.T", "NO_DB..T"])
+def test_write_pandas_qualified_table_name_without_current_schema(
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict, table_name: str
+):
+    with conn.cursor() as cur:
+        cur.execute("create table t (ID int)")
+        cur.execute("insert into t values (99)")
+
+        # the connector creates its stage where database and schema name, not where the table name does
+        cur.execute("use database db1")
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(
+                conn, pd.DataFrame({"ID": [7]}), table_name, quote_identifiers=False, **kwargs
+            )
+        assert str(excinfo.value) == (
+            "090106 (22000): Cannot perform CREATE TEMPSTAGE. This session does not have a current schema. "
+            "Call 'USE SCHEMA', or use a qualified name."
+        )
+
+        cur.execute("use schema schema1")
         assert cur.execute("select * from t").fetchall() == [(99,)]
 
 
