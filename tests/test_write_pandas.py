@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
+from decimal import Decimal
 
 import pandas as pd
 import pyarrow as pa
@@ -413,7 +415,11 @@ _creates_beside_another_case = pytest.mark.xfail(
         pytest.param(
             {},
             marks=pytest.mark.xfail(
-                reason="Snowflake's COPY INTO fails with 001757 (42601)", raises=AssertionError, strict=True
+                # the server runs the connector's own COPY INTO
+                not os.getenv("TEST_SERVER"),
+                reason="Snowflake's COPY INTO fails with 001757 (42601)",
+                raises=AssertionError,
+                strict=True,
             ),
         ),
         pytest.param({"overwrite": True}, marks=_creates_beside_another_case if CONNECTOR_5 else ()),
@@ -516,3 +522,138 @@ def test_write_pandas_database_or_schema_in_another_case(
             assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
         # nothing is created, dropped or truncated
         assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+def _quote(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _column_names(cur: snowflake.connector.cursor.SnowflakeCursor, table: str) -> list[str]:
+    return [row[0] for row in cur.execute(f"describe table {table}").fetchall()]
+
+
+@pytest.mark.parametrize("column", ["A B", "SELECT", "my col", "a-b", "123", 'Q"T'])
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+def test_write_pandas_quoted_column_name(conn: snowflake.connector.SnowflakeConnection, kwargs: dict, column: str):
+    with conn.cursor() as cur:
+        cur.execute(f"create table t ({_quote(column)} int)")
+        cur.execute("insert into t values (99)")
+
+        # the connector quotes each column name, so a name that isn't an identifier, or is a reserved word, is a column
+        snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({column: [7]}), "T", **kwargs)
+
+        assert cur.execute("select * from t order by 1").fetchall() == (
+            [(7,)] if kwargs.get("overwrite") else [(7,), (99,)]
+        )
+        assert _column_names(cur, "t") == [column]
+
+
+@pytest.mark.parametrize("column", ["A B", "SELECT"])
+@pytest.mark.parametrize("kwargs", _WRITE_MODES[1:])
+def test_write_pandas_creates_quoted_column_name(
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict, column: str
+):
+    with conn.cursor() as cur:
+        df = pd.DataFrame({column: [7]})
+
+        if kwargs == {"overwrite": True} and not CONNECTOR_5:
+            # connector 4.8.1 truncates the table, which doesn't exist
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+                snowflake.connector.pandas_tools.write_pandas(conn, df, "T", **kwargs)
+            assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "42S02")
+            return
+
+        # the connector creates the table, as connector 5 does for overwrite too, with each column name quoted
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "T", **kwargs)
+
+        assert cur.execute("select * from t").fetchall() == [(7,)]
+        assert _column_names(cur, "t") == [column]
+
+
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+def test_write_pandas_unquoted_column_name_not_an_identifier(
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict
+):
+    with conn.cursor() as cur:
+        cur.execute('create table t ("A B" int)')
+        cur.execute("insert into t values (99)")
+
+        # the connector refuses a column name it can't leave unquoted, before anything is created or written
+        with pytest.raises(snowflake.connector.errors.ProgrammingError, match="unquoted identifier") as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(
+                conn, pd.DataFrame({"A B": [7]}), "T", quote_identifiers=False, **kwargs
+            )
+        assert excinfo.value.errno == -1
+
+        assert cur.execute("select * from t").fetchall() == [(99,)]
+
+
+@pytest.mark.xfail(
+    # the server runs the connector's own SQL, which fails as Snowflake's does
+    not os.getenv("TEST_SERVER"),
+    reason="Snowflake fails with 001003 (42000), a syntax error, for SELECT unquoted",
+    strict=True,
+)
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+def test_write_pandas_unquoted_column_name_reserved_word(conn: snowflake.connector.SnowflakeConnection, kwargs: dict):
+    with conn.cursor() as cur:
+        cur.execute('create table t ("SELECT" int)')
+        cur.execute("insert into t values (99)")
+
+        # the connector leaves the column name unquoted in its CREATE TABLE and COPY INTO
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(
+                conn, pd.DataFrame({"SELECT": [7]}), "T", quote_identifiers=False, **kwargs
+            )
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+
+        # connector 4.8.1 truncates the table before its COPY INTO fails
+        assert cur.execute("select * from t").fetchall() == (
+            [] if kwargs == {"overwrite": True} and not CONNECTOR_5 else [(99,)]
+        )
+
+
+@pytest.mark.parametrize("kwargs", _WRITE_MODES[:3])
+def test_write_pandas_arrow_dtypes_into_existing_table(conn: snowflake.connector.SnowflakeConnection, kwargs: dict):
+    with conn.cursor() as cur:
+        cur.execute("create table t (ID int, D date, N number(10,2))")
+        cur.execute("insert into t values (99, '2020-01-01', 9.99)")
+        df = pd.DataFrame(
+            {
+                "ID": [7],
+                "D": pd.Series([datetime.date(2025, 1, 1)], dtype=pd.ArrowDtype(pa.date32())),
+                "N": pd.Series([Decimal("1.50")], dtype=pd.ArrowDtype(pa.decimal128(10, 2))),
+            }
+        )
+
+        # the connector creates the table if it doesn't exist, which leaves this one, and its column types, as it is
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "T", **kwargs)
+
+        written = [(7, datetime.date(2025, 1, 1), Decimal("1.50"))]
+        assert cur.execute("select * from t order by id").fetchall() == (
+            written if kwargs.get("overwrite") else [*written, (99, datetime.date(2020, 1, 1), Decimal("9.99"))]
+        )
+
+
+@pytest.mark.parametrize("kwargs", _WRITE_MODES[1:3])
+def test_write_pandas_temporary_table_without_a_permanent_one(
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict
+):
+    with conn.cursor() as cur:
+        cur.execute("create temporary table t (ID int)")
+        cur.execute("insert into t values (5)")
+
+        snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"ID": [7]}), "T", **kwargs)
+
+        assert cur.execute("select * from t order by id").fetchall() == (
+            [(7,)] if kwargs.get("overwrite") else [(5,), (7,)]
+        )
+        cur.execute("drop table t")
+        if kwargs == {"overwrite": True} and not CONNECTOR_5:
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+                cur.execute("select * from t")
+            assert excinfo.value.errno == 2003
+        else:
+            # the connector creates the table IF NOT EXISTS, which a temporary table doesn't stop, so an empty
+            # permanent one is left behind it
+            assert cur.execute("select * from t").fetchall() == []
