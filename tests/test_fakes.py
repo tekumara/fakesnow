@@ -2439,7 +2439,8 @@ def test_union_by_name_with_a_parenthesised_branch_differing_in_case_is_not_supp
     assert "not implemented" in str(excinfo.value)
 
 
-# DuckDB 2.0.1 fails to parse a parenthesised table, eg: SELECT * FROM (t), which fakesnow passes on as written
+# DuckDB 2.0.1 fails to parse a parenthesised table, eg: SELECT * FROM (t), or (VALUES (1)) AS _(column1),
+# which fakesnow passes on as written
 _PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0 = pytest.mark.skipif(
     duckdb.__version__ != "2.0.0", reason="DuckDB 2.0.1 fails to parse SELECT * FROM (t), as on main"
 )
@@ -2587,12 +2588,25 @@ def _nested_join_tables(cur: snowflake.connector.cursor.SnowflakeCursor) -> None
         ("select * from items where 1 = any ((select 1 as id) order by id)", [(1,)]),
         ('select "id" as id from items where 1 in ((select 1 as id) order by id)', [(1,)]),
         # a source without a name, eg: VALUES or a table function in parentheses without an alias, isn't known
-        ('select column1 as "column1" from ((values (1))) where column1 > 0', [(1,)]),
-        ('select column1 as "column1" from ((values (1))) order by column1', [(1,)]),
-        ('select column1 as "column1", * from ((values (1))) group by 2 having column1 > 0', [(1, 1)]),
-        (
+        pytest.param(
+            'select column1 as "column1" from ((values (1))) where column1 > 0',
+            [(1,)],
+            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
+        ),
+        pytest.param(
+            'select column1 as "column1" from ((values (1))) order by column1',
+            [(1,)],
+            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
+        ),
+        pytest.param(
+            'select column1 as "column1", * from ((values (1))) group by 2 having column1 > 0',
+            [(1, 1)],
+            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
+        ),
+        pytest.param(
             "select value as \"value\" from (table(flatten(input => parse_json('[1]')))) where value is not null",
             [("1",)],
+            marks=_PARENTHESISED_TABLE_NEEDS_DUCKDB_2_0_0,
         ),
         # only a column or an alias names a column, so 'a' or CAST("a" AS INT) doesn't stand for A
         ("select a from (select ('a'), 1 as a)", [(1,)]),
