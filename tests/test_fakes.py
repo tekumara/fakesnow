@@ -1464,7 +1464,6 @@ def test_column_name_case_follows_a_cte(cur: snowflake.connector.cursor.Snowflak
     [
         ("select id from customers union all select id from items", "ID"),
         ("select * from (select id from items) q", "ID"),
-        ("select id from customers where exists (select 1 from items i where i.id = 1)", "I.ID"),
         ('select c.id from customers c left join items i on c.id = i."id" where i.id is null', "I.ID"),
     ],
 )
@@ -1479,6 +1478,61 @@ def test_column_name_is_case_sensitive_in_each_query_level(
 
     assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
     assert f"invalid identifier '{name}'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'select o.id from (select 1 as id) o where exists (select o.id from (select 2 as "id") o)',
+        'select o.id from (select 1 as id) o where exists (with c as (select id from (select 2 as "id") i) '
+        "select * from c)",
+        "select a.id from customers as a where exists (select 1 from items as a where a.id is not null)",
+        "select customers.id from customers where exists (select 1 from (select id from items) d)",
+        'select (select d.x from (select customers.id as x from others as "customers") d) from customers',
+    ],
+)
+def test_column_within_a_subquery_is_not_judged(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    cur.execute("create table customers (id int)")
+    cur.execute("insert into customers values (1)")
+    cur.execute('create table items ("id" int)')
+    cur.execute("insert into items values (2)")
+    cur.execute("create table others (v int)")
+    cur.execute("insert into others values (2)")
+
+    # Snowflake binds a column its own sources don't have exactly to an outer query's, at any depth
+    assert cur.execute(sql).fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "setup,sql",
+    [
+        (['create table "s1" (x int)'], 'select s1.nextval from "s1"'),
+        (["create table t (x int)"], 'select s1.nextval from t as "s1"'),
+        (['create table s1 ("nextval" int)'], "select s1.nextval from s1"),
+    ],
+)
+def test_sequence_nextval_is_not_a_column(cur: snowflake.connector.cursor.SnowflakeCursor, setup: list, sql: str):
+    cur.execute("create sequence s1")
+    for statement in [*setup, f"insert into {setup[0].split()[2]} values (10)"]:
+        cur.execute(statement)
+
+    assert cur.execute(sql).fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        ("update t set v = array_size(filter([1, 2, 3], x -> X > 1))", [(1, 2)]),
+        ("delete from t where array_size(filter([1, 2, 3], x -> X > 1)) = 2", []),
+    ],
+)
+def test_write_beside_a_lambda_parameter(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list):
+    cur.execute('create table t ("x" int, v int)')
+    cur.execute("insert into t values (1, 10)")
+
+    cur.execute(sql)
+
+    assert cur.execute('select "x", v from t').fetchall() == rows
 
 
 @pytest.mark.xfail(
@@ -1497,6 +1551,10 @@ def test_column_name_is_case_sensitive_in_each_query_level(
         (
             "update customers set id = 2 from items where items.id = 1",
             "000904 (42000): SQL compilation error: error line 1 at position 45\ninvalid identifier 'ITEMS.ID'",
+        ),
+        (
+            'select id from (select 1 as id) as d("id")',
+            "000904 (42000): SQL compilation error: error line 1 at position 7\ninvalid identifier 'ID'",
         ),
     ],
 )

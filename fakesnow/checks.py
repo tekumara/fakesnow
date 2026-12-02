@@ -335,10 +335,10 @@ Sources = dict[str, list[str] | None]
 def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | None:
     """The first column whose case means DuckDB won't bind it as Snowflake does.
 
-    Only a small core is judged, see _core_entries: the levels of a query that are core SELECTs, the column list
-    of an INSERT or COPY INTO, and the SET and WHERE of an UPDATE or DELETE of a plain table with no FROM or
-    USING. Everything else is left to DuckDB, as on main. Nothing is rewritten: a column DuckDB could bind
-    differently is reported rather than steered.
+    Only a small core is judged, see _core_entries: the levels of a query that are core SELECTs and can't see an
+    outer query, the column list of an INSERT or COPY INTO, and the SET and WHERE of an UPDATE or DELETE of a
+    plain table with no FROM or USING. Everything else is left to DuckDB, as on main. Nothing is rewritten: a
+    column DuckDB could bind differently is reported rather than steered.
     """
     if isinstance(expression, (exp.Insert, exp.Copy)):
         return _miscased_column_list(expression, columns_of)
@@ -349,7 +349,7 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
 
     for scope in traverse_scope(expression):
         select = scope.expression
-        if (entries := _core_entries(select)) is None:
+        if _sees_outer_query(scope) or (entries := _core_entries(select)) is None:
             continue
         assert isinstance(select, exp.Select)
         sources: Sources = {}
@@ -357,7 +357,6 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
             # two sources going by one name fail in Snowflake
             key = entry.alias_or_name
             sources[key] = None if key in sources else _core_columns(entry, columns_of)
-        correlatable = _correlatable(scope)
         for node in scope.walk():
             if not isinstance(node, exp.Column) or _unjudged(node, select):
                 continue
@@ -365,7 +364,6 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
                 node,
                 sources,
                 _select_aliases(node, select),
-                correlatable=correlatable,
                 aliases_first=_bare_order_column(node, select),
                 alias_fallback=_alias_fallback(node, select, columns_of),
             )
@@ -374,31 +372,78 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
     return None
 
 
-def _correlatable(scope: Scope) -> bool:
-    """Whether a query level can name the columns of a query it's in: a subquery in an expression, or a branch
-    of a set operation that is one."""
-    while scope.scope_type == ScopeType.SET_OPERATION and scope.parent is not None:
-        scope = scope.parent
-    return scope.scope_type in (ScopeType.SUBQUERY, ScopeType.UDTF)
+def _sees_outer_query(scope: Scope) -> bool:
+    """Whether a query level is within a subquery in an expression, eg: EXISTS (...), or a LATERAL, at any
+    depth, so that it may name an outer query's columns, which Snowflake binds when its own sources don't
+    match exactly."""
+    level: Scope | None = scope
+    while level is not None:
+        if level.scope_type in (ScopeType.SUBQUERY, ScopeType.UDTF):
+            return True
+        level = level.parent
+    return False
 
 
 def _unjudged(column: exp.Column, select: exp.Select) -> bool:
-    """Whether a column a core level's scope holds is left unjudged: in a JOIN's ON, in a lambda, whose
-    parameters aren't sources' columns, or anywhere but the SELECT itself, eg: an ORDER BY on parentheses
-    around a query in it."""
+    """Whether a column a core level's scope holds is left unjudged: in a JOIN's ON, anywhere but the SELECT
+    itself, or see _not_a_column_of."""
     child: Expr = column
     while (parent := child.parent) is not None and child is not select:
-        if (isinstance(parent, exp.Join) and child.arg_key == "on") or isinstance(parent, exp.Lambda):
+        if isinstance(parent, exp.Join) and child.arg_key == "on":
             return True
         child = parent
-    return child is not select or _in_nested_query(column, select)
+    return child is not select or _not_a_column_of(column, select)
 
 
-def _in_nested_query(column: exp.Column, root: Expr) -> bool:
-    """Whether a column is in a query within `root`, or in an ORDER BY or LIMIT on parentheses around one, eg:
-    EXISTS ((SELECT ...) ORDER BY x), where sqlglot hangs the ORDER BY on the parentheses or around them."""
+# unquoted names that Snowflake takes for something other than a column: a sequence's NEXTVAL, eg: s.NEXTVAL,
+# DEFAULT in an UPDATE's SET, and functions called without parentheses, which sqlglot parses as columns
+_NOT_COLUMNS = frozenset({"NEXTVAL", "CURRVAL"})
+_KEYWORDS = frozenset(
+    {
+        "DEFAULT",
+        "SYSDATE",
+        "LOCALTIME",
+        "LOCALTIMESTAMP",
+        *(
+            f"CURRENT_{name}"
+            for name in [
+                "ACCOUNT",
+                "CLIENT",
+                "DATABASE",
+                "DATE",
+                "REGION",
+                "ROLE",
+                "SCHEMA",
+                "SESSION",
+                "STATEMENT",
+                "TIME",
+                "TIMESTAMP",
+                "TRANSACTION",
+                "USER",
+                "VERSION",
+                "WAREHOUSE",
+            ]
+        ),
+    }
+)
+
+
+def _not_a_column_of(column: exp.Column, root: Expr) -> bool:
+    """Whether a column within `root` isn't judged as one of its columns: it's in a query within `root`, or in
+    an ORDER BY or LIMIT on parentheses around one, eg: EXISTS ((SELECT ...) ORDER BY x), where sqlglot hangs
+    the ORDER BY on the parentheses or around them; it's in a lambda, whose parameters aren't columns; or it
+    isn't a column, eg: s.NEXTVAL, or DEFAULT."""
+    identifier = column.this
+    if (
+        isinstance(identifier, exp.Identifier)
+        and not identifier.quoted
+        and identifier.name.upper() in (_NOT_COLUMNS if column.table else _KEYWORDS)
+    ):
+        return True
     child: Expr = column
     while (parent := child.parent) is not None and child is not root:
+        if isinstance(parent, exp.Lambda):
+            return True
         if isinstance(parent, exp.Query) and parent is not root:
             return True
         if isinstance(parent, (exp.Order, exp.Limit, exp.Offset)) and isinstance(parent.this, exp.Query):
@@ -433,9 +478,10 @@ _CORE_JOIN_ARGS = frozenset({"this", "kind", "side", "on"})
 def _core_entries(select: Expr, visiting: frozenset[int] = frozenset()) -> list[Expr] | None:
     """A core SELECT's FROM entries, or None when it isn't one.
 
-    A core SELECT selects from tables, with at most an alias, CTEs whose bodies are core SELECTs, and derived
-    tables, with an alias, whose queries are core SELECTs, joined by commas, CROSS JOIN, or [INNER | LEFT |
-    RIGHT | FULL] JOIN ... ON, and selects no star with a modifier, eg: * EXCLUDE (x).
+    A core SELECT selects from tables, with at most an alias, CTEs without a column list whose bodies are core
+    SELECTs, and derived tables, with an alias but no column list, whose queries are core SELECTs, joined by
+    commas, CROSS JOIN, or [INNER | LEFT | RIGHT | FULL] JOIN ... ON, and selects no star with a modifier, eg:
+    * EXCLUDE (x).
     """
     if not isinstance(select, exp.Select) or not _plain(select, _CORE_SELECT_ARGS):
         return None
@@ -462,10 +508,15 @@ def _core_entry(entry: Expr, visiting: frozenset[int]) -> bool:
             return False
         if (cte := cte_named(entry)) is None:
             return True
-        return id(cte) not in visiting and _core_entries(cte.this, visiting | {id(cte)}) is not None
+        return (
+            id(cte) not in visiting
+            and not _alias_columns(cte)
+            and _core_entries(cte.this, visiting | {id(cte)}) is not None
+        )
     if isinstance(entry, exp.Subquery):
         return (
             bool(entry.args.get("alias"))
+            and not _alias_columns(entry)
             and _plain(entry, _CORE_SUBQUERY_ARGS)
             and _core_entries(entry.this, visiting) is not None
         )
@@ -479,14 +530,14 @@ def _alias_columns(node: Expr) -> list[str]:
 
 def _core_columns(entry: Expr, columns_of: ColumnsOf, visiting: frozenset[int] = frozenset()) -> list[str] | None:
     """A core FROM entry's column names, or None when they aren't known: a CTE's or derived table's are known
-    only with no column list and a select list of columns, aliases and plain stars over known columns."""
+    only with a select list of columns, aliases and stars over known columns."""
     if isinstance(entry, exp.Table):
         if (cte := cte_named(entry)) is None:
             return _list(columns_of(entry))
-        if id(cte) in visiting or _alias_columns(cte):
+        if id(cte) in visiting:
             return None
         return _core_output(cte.this, columns_of, visiting | {id(cte)})
-    if isinstance(entry, exp.Subquery) and not _alias_columns(entry):
+    if isinstance(entry, exp.Subquery):
         return _core_output(entry.this, columns_of, visiting)
     return None
 
@@ -549,9 +600,7 @@ def _miscased_column_list(expression: exp.Insert | exp.Copy, columns_of: Columns
         return None
     names = _list(columns_of(target.this))
     for identifier in target.expressions:
-        if isinstance(identifier, exp.Identifier) and (
-            judged := _judge(identifier, {"": names}, set(), correlatable=False)
-        ):
+        if isinstance(identifier, exp.Identifier) and (judged := _judge(identifier, {"": names}, set())):
             return judged
     return None
 
@@ -570,9 +619,9 @@ def _miscased_simple_write(expression: exp.Update | exp.Delete, columns_of: Colu
         return None
     sources: Sources = {target.alias_or_name: _list(columns_of(target))}
     for column in expression.find_all(exp.Column):
-        if _in_nested_query(column, expression):
+        if _not_a_column_of(column, expression):
             continue
-        if judged := _judge(column, sources, set(), correlatable=False):
+        if judged := _judge(column, sources, set()):
             return judged
     return None
 
@@ -582,13 +631,11 @@ def _judge(
     sources: Sources,
     aliases: set[str],
     *,
-    correlatable: bool,
     aliases_first: bool = False,
     alias_fallback: bool = False,
 ) -> ColumnCase | None:
     """Compare where Snowflake, matching exactly, and DuckDB, regardless of case, bind a column of a core level.
 
-    `correlatable` is for a level that can name an enclosing query's columns, which aren't judged.
     `aliases_first` is for a bare ORDER BY column, which DuckDB binds to a select alias before a table
     column. `alias_fallback` is for a column DuckDB may bind to a select alias though a table column
     matches, see _alias_fallback.
@@ -610,7 +657,7 @@ def _judge(
     if qualifier:
         similar = [key for key in sources if fold_case(key) == fold_case(qualifier)]
         if qualifier not in sources:
-            if not similar or correlatable:
+            if not similar:
                 return None
             # DuckDB binds a source named in another case; a t.* whose qualifier names no source is an
             # unknown object rather than an invalid identifier
@@ -633,8 +680,8 @@ def _judge(
     alias_exact = name in aliases
     alias_similar = [alias for alias in aliases if fold_case(alias) == fold_case(name)]
     if not exact and not alias_exact:
-        if correlatable or not (similar or alias_similar):
-            # eg: an enclosing query's column, or one DuckDB can't bind either
+        if not (similar or alias_similar):
+            # one DuckDB can't bind either
             return None
         return ColumnCase(column, invalid=True)
     if aliases_first and alias_similar:
