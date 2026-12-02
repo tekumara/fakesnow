@@ -1905,6 +1905,18 @@ def test_having_column_grouped_in_other_forms_beside_an_alias_in_other_case(
     assert cur.fetchall() == [(2, -2), (3, -3)]
 
 
+@pytest.mark.parametrize("group_by", ["k", "(k)", '"K"', "rollup(k)", "cube(k)", "grouping sets ((k), ())"])
+def test_having_column_grouped_by_its_select_alias_beside_an_alias_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor, group_by: str
+):
+    cur.execute("create table customers (id int, val int)")
+    cur.execute("insert into customers values (1, 100), (2, 5)")
+
+    # K is an alias of the column ID, so ID is grouped by, and HAVING binds it rather than the alias "id"
+    cur.execute(f'select id as k, max(val) as "id" from customers group by {group_by} having id > 1')
+    assert cur.fetchall() == [(2, 5)]
+
+
 @pytest.mark.parametrize("constant", ["1", "2"])
 def test_group_by_ordinal_of_a_constant(cur: snowflake.connector.cursor.SnowflakeCursor, constant: str):
     cur.execute("create table customers (id int)")

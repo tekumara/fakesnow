@@ -785,9 +785,10 @@ def _alias_fallback(column: exp.Column, query: Expr, core: _Core) -> bool:
 
 def _grouped_columns(query: Expr, core: _Core) -> set[str] | None:
     """The names, folded as fold_case does, of the bare columns a query groups by: directly, by ordinal (into the select
-    list, with its stars expanded), in ROLLUP, CUBE or GROUPING SETS, or with an empty COLLATE. Not GROUP
+    list, with its stars expanded), by a select alias of a bare column, in ROLLUP, CUBE or GROUPING SETS, or with
+    an empty COLLATE. Not GROUP
     BY ALL, an expression, eg: id + 0, or another collation, which DuckDB doesn't treat as grouping it. None
-    when an ordinal can't be resolved, eg: past a star whose columns aren't known."""
+    when an ordinal or alias can't be resolved, eg: past a star whose columns aren't known."""
     group = query.args.get("group")
     if not isinstance(group, exp.Group) or not isinstance(query, exp.Select):
         return set()
@@ -814,9 +815,36 @@ def _grouped_columns(query: Expr, core: _Core) -> set[str] | None:
             item = _ungrouped(selected.this if isinstance(selected, exp.Alias) else selected)
             if isinstance(selected, str):
                 names.add(fold_case(selected))
+        elif isinstance(item, exp.Column) and not item.table:
+            # a name that isn't a column may be a select alias, eg: SELECT id AS k ... GROUP BY k
+            resolved, aliased = _group_by_alias(item, query, core)
+            if not resolved:
+                return None
+            item = aliased or item
         if isinstance(item, exp.Column):
             names.add(fold_case(item.name))
     return names
+
+
+def _group_by_alias(column: exp.Column, select: exp.Select, core: _Core) -> tuple[bool, Expr | None]:
+    """Whether DuckDB's binding of a bare GROUP BY name is known, and the expression of the select alias it
+    names, or None when it names a column.
+
+    Like Snowflake, DuckDB takes a column before a select alias, but matches either regardless of case, so the
+    name is an alias only when no source has a column of its name in any case. Unknown when a source's
+    columns aren't known, or when two aliases match it.
+    """
+    aliases = [item for item in select.expressions if isinstance(item, exp.Alias) and _alike(item.alias, column.name)]
+    if not aliases:
+        return True, None
+    sources = [core.columns(entry) for entry in core.entries(select) or []]
+    if any(names is None for names in sources):
+        return False, None
+    if any(_has_in_any_case(column.name, names or ()) for names in sources):
+        return True, None
+    if len(aliases) > 1:
+        return False, None
+    return True, _ungrouped(aliases[0].this) or aliases[0]
 
 
 def _ungrouped(item: Expr | str | None) -> Expr | None:
@@ -842,6 +870,10 @@ def _projection(select: exp.Select, core: _Core) -> list[Expr | str | None]:
             # the positions of whatever follows aren't known
             return projection + [None] * len(select.expressions)
     return projection
+
+
+def _alike(left: str, right: str) -> bool:
+    return fold_case(left) == fold_case(right)
 
 
 def _has_in_any_case(name: str, names: Iterable[str]) -> bool:
