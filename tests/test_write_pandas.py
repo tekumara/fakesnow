@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import datetime
 import json
 
@@ -13,6 +12,8 @@ import snowflake.connector.cursor
 import snowflake.connector.pandas_tools
 
 from tests.utils import indent
+
+CONNECTOR_5 = int(snowflake.connector.__version__.split(".")[0]) >= 5
 
 
 def test_write_pandas_auto_create(conn: snowflake.connector.SnowflakeConnection):
@@ -400,15 +401,118 @@ def test_write_pandas_overwrite_temporary_table_shadowing_a_permanent_one(
         assert cur.execute('select * from "Mixed"').fetchall() == [(99,)]
 
 
-def test_write_pandas_quoted_name_does_not_write_a_table_named_in_other_case(
-    conn: snowflake.connector.SnowflakeConnection,
+# Snowflake creates "Mixed" beside MIXED, but DuckDB matches names regardless of case, so can't hold both
+_creates_beside_another_case = pytest.mark.xfail(
+    reason='Snowflake creates "Mixed" beside MIXED', raises=NotImplementedError, strict=True
+)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param(
+            {},
+            marks=pytest.mark.xfail(
+                reason="Snowflake's COPY INTO fails with 001757 (42601)", raises=AssertionError, strict=True
+            ),
+        ),
+        pytest.param({"overwrite": True}, marks=_creates_beside_another_case if CONNECTOR_5 else ()),
+        pytest.param({"auto_create_table": True}, marks=_creates_beside_another_case),
+        pytest.param({"auto_create_table": True, "overwrite": True}, marks=_creates_beside_another_case),
+    ],
+)
+def test_write_pandas_quoted_name_when_only_another_case_exists(
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict
 ):
     with conn.cursor() as cur:
         cur.execute("create table mixed (ID int)")
         cur.execute("insert into mixed values (99)")
+        df = pd.DataFrame({"ID": [7]})
 
-        # "Mixed" doesn't exist: connector 4.8.1 fails with 002003, connector 5 writes nothing
-        with contextlib.suppress(snowflake.connector.errors.ProgrammingError):
-            snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"ID": [7]}), "Mixed", overwrite=True)
+        if not kwargs:
+            # the connector copies into "Mixed", which doesn't exist
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+                snowflake.connector.pandas_tools.write_pandas(conn, df, "Mixed")
+            assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+        elif kwargs == {"overwrite": True} and not CONNECTOR_5:
+            # connector 4.8.1 truncates "Mixed", which doesn't exist
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+                snowflake.connector.pandas_tools.write_pandas(conn, df, "Mixed", **kwargs)
+            assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "42S02")
+        else:
+            # the connector creates "Mixed", as connector 5 does for overwrite too
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "Mixed", **kwargs)
+            assert cur.execute('select * from "Mixed"').fetchall() == [(7,)]
 
         assert cur.execute("select * from mixed").fetchall() == [(99,)]
+
+
+_WRITE_MODES = [
+    {},
+    {"overwrite": True},
+    {"auto_create_table": True},
+    {"auto_create_table": True, "overwrite": True},
+]
+
+
+@pytest.mark.parametrize("kwargs", _WRITE_MODES)
+def test_write_pandas_without_current_schema(conn: snowflake.connector.SnowflakeConnection, kwargs: dict):
+    with conn.cursor() as cur:
+        cur.execute("create table t (ID int)")
+        cur.execute("insert into t values (99)")
+        df = pd.DataFrame({"ID": [7]})
+
+        # USE DATABASE leaves the session without a current schema, where the connector first creates its stage
+        cur.execute("use database db1")
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "T", **kwargs)
+        assert str(excinfo.value) == (
+            "090106 (22000): Cannot perform CREATE TEMPSTAGE. This session does not have a current schema. "
+            "Call 'USE SCHEMA', or use a qualified name."
+        )
+
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "T", schema="SCHEMA1", **kwargs)
+
+        cur.execute("use schema schema1")
+        assert cur.execute("select * from t order by id").fetchall() == (
+            [(7,)] if kwargs.get("overwrite") else [(7,), (99,)]
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param(
+            {},
+            marks=pytest.mark.xfail(
+                reason="Snowflake's COPY INTO fails with 001757 (42601)", raises=AssertionError, strict=True
+            ),
+        ),
+        *_WRITE_MODES[1:],
+    ],
+)
+@pytest.mark.parametrize(
+    ("location", "missing"),
+    [
+        ({"database": "db1", "schema": "SCHEMA1"}, """Database '"db1"'"""),
+        ({"database": "DB1", "schema": "schema1"}, """Schema 'DB1."schema1"'"""),
+    ],
+)
+def test_write_pandas_database_or_schema_in_another_case(
+    conn: snowflake.connector.SnowflakeConnection, kwargs: dict, location: dict, missing: str
+):
+    with conn.cursor() as cur:
+        cur.execute("create table t (ID int)")
+        cur.execute("insert into t values (99)")
+
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"ID": [7]}), "T", **location, **kwargs)
+
+        if kwargs:
+            assert (excinfo.value.errno, excinfo.value.sqlstate) == (2003, "02000")
+            assert f"SQL compilation error:\n{missing} does not exist or not authorized." in excinfo.value.msg
+        else:
+            # the connector copies into a table that doesn't exist
+            assert (excinfo.value.errno, excinfo.value.sqlstate) == (1757, "42601")
+        # nothing is created, dropped or truncated
+        assert cur.execute("select * from t").fetchall() == [(99,)]

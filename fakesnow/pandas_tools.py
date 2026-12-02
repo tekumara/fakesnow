@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
@@ -92,20 +93,26 @@ def write_pandas(
     **kwargs: Any,
 ) -> WritePandasResult:
     name = _location(database, schema, table_name, quote_identifiers)
+    table = exp.to_table(name, dialect="snowflake").transform(transforms.upper_case_unquoted_identifiers)
+    assert isinstance(table, exp.Table)
+    # connector 5 creates the table to overwrite when it doesn't exist
+    creates = auto_create_table or (overwrite and _CONNECTOR_5)
+    _check_location(conn, table, creates=creates)
 
-    if auto_create_table:
+    if creates:
         cols = [f"{c} {sql_type(t, use_logical_type=bool(use_logical_type))}" for c, t in df.dtypes.to_dict().items()]
 
-        if overwrite:
+        if overwrite and auto_create_table:
             # overwrite drops and recreates the table, so its schema matches the dataframe
             conn.cursor().execute(f"DROP TABLE IF EXISTS {name}")
 
         conn.cursor().execute(f"CREATE TABLE IF NOT EXISTS {name} ({','.join(cols)})")
-    elif overwrite:
+
+    if overwrite and not auto_create_table:
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    count = _insert_df(conn, df, name)
+    count = _insert_df(conn, df, table)
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
@@ -114,10 +121,13 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
+_CONNECTOR_5 = int(snowflake.connector.__version__.split(".")[0]) >= 5
+
+
 def _location(database: str | None, schema: str | None, name: str, quote_identifiers: bool) -> str:
     """The table's name as the connector writes it: each part quoted when quote_identifiers, so "Mixed" names
     the table created as "Mixed", not MIXED."""
-    if int(snowflake.connector.__version__.split(".")[0]) >= 5:
+    if _CONNECTOR_5:
         # connector 5 quotes each part, escaping quotes in it
         parts = [part for part in (database, schema, name) if part is not None]
         return ".".join('"' + part.replace('"', '""') + '"' if quote_identifiers else part for part in parts)
@@ -132,13 +142,24 @@ def _location(database: str | None, schema: str | None, name: str, quote_identif
     return ".".join(escape(part) for part in (database, schema, name) if part)
 
 
-def _insert_df(conn: FakeSnowflakeConnection, df: pd.DataFrame, table_name: str) -> int:
+def _check_location(conn: FakeSnowflakeConnection, table: exp.Table, *, creates: bool) -> None:
+    """Fail as Snowflake does before anything is created, dropped, truncated or written: without a current
+    database or schema for an unqualified name, or for a database or schema not named exactly."""
+    # the connector first creates a temporary stage beside the table, which needs these too
+    conn.cursor().check_db_and_schema(exp.Insert(this=table), cmd="CREATE TEMPSTAGE")
+    # Snowflake names a part in upper case unquoted
+    named = table.copy()
+    for identifier in named.find_all(exp.Identifier):
+        if re.fullmatch(r"[A-Z_][A-Z0-9_$]*", identifier.name):
+            identifier.set("quoted", False)
+    conn.catalog.check_write_location(named, conn.database, conn._schema, creates=creates)  # noqa: SLF001
+
+
+def _insert_df(conn: FakeSnowflakeConnection, df: pd.DataFrame, table: exp.Table) -> int:
     import pandas as pd
 
     # the table the session catalog resolves, eg: a temporary one that shadows a permanent one, checked as an
     # INSERT target, so a table that only exists under another case isn't written
-    table = exp.to_table(table_name, dialect="snowflake").transform(transforms.upper_case_unquoted_identifiers)
-    assert isinstance(table, exp.Table)
     conn.cursor().check_identifier_case(exp.Insert(this=table))
     target = conn.catalog.write_target_sql(table, conn.database, conn._schema)  # noqa: SLF001
     duck_conn = conn._duck_conn  # noqa: SLF001

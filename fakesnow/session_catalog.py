@@ -250,6 +250,29 @@ class SessionCatalog:
                 _qualify_table(target, resolved.database, resolved.schema, resolved.table)
         return target.sql(dialect="duckdb")
 
+    def check_write_location(
+        self, table: exp.Table, current_database: str | None, current_schema: str | None, *, creates: bool
+    ) -> None:
+        """Refuse a table write_pandas loads whose database or schema isn't named exactly, eg: in another case, as
+        Snowflake fails to find it, before anything is created, dropped or truncated. Where it `creates` the table,
+        refuse one that exists only in another case, which Snowflake creates beside it, but DuckDB can't."""
+        database, schema = table.catalog or current_database, table.db or current_schema
+        if not (database and schema):
+            return
+        if not self._store.schema_exists(database, schema):
+            self._raise_not_found(table, database, schema, "Table", schema_exists=False)
+        if not creates:
+            return
+        resolved = self._resolve_table(
+            table, current_database, current_schema, self._store.live_temp_tables(), allow_public_fallback=False
+        )
+        if (
+            isinstance(resolved, PermanentTable)
+            and not self._store.permanent_relation_exists(*resolved.logical_name)
+            and self._store.permanent_relations_ignoring_case(*resolved.logical_name)
+        ):
+            raise NotImplementedError(f"creating table {table.sql(dialect='snowflake')} beside one in another case")
+
     def relation_exists(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> bool:
         """Whether a query reading `table` finds a relation under its exact name."""
         resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())

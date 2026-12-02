@@ -329,18 +329,20 @@ class FakeSnowflakeCursor:
         assert self._sfqid and self._last_transformed is not None
         self._store_result(CachedQueryResult(table, table.num_rows, columns, self._last_transformed), self._sfqid)
 
-    def check_db_and_schema(self, expression: Expr) -> None:
+    def check_db_and_schema(self, expression: Expr, cmd: str | None = None) -> None:
+        """Refuse a name the session can't qualify, as it has no current database or schema. `cmd` is the command
+        Snowflake reports when it isn't the expression's, eg: CREATE TEMPSTAGE, which write_pandas runs first."""
         no_database, no_schema = checks.is_unqualified_table_expression(expression)
 
         if no_database and not self._conn.database_set:
-            cmd = expr.key_command(expression)
+            cmd = cmd or expr.key_command(expression)
             raise snowflake.connector.errors.ProgrammingError(
                 msg=f"Cannot perform {cmd}. This session does not have a current database. Call 'USE DATABASE', or use a qualified name.",  # noqa: E501
                 errno=90105,
                 sqlstate="22000",
             )
         elif no_schema and not self._conn.schema_set:
-            cmd = expr.key_command(expression)
+            cmd = cmd or expr.key_command(expression)
             raise snowflake.connector.errors.ProgrammingError(
                 msg=f"Cannot perform {cmd}. This session does not have a current schema. Call 'USE SCHEMA', or use a qualified name.",  # noqa: E501
                 errno=90106,
