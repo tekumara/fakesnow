@@ -183,18 +183,20 @@ def _is_information_schema_view(table: exp.Table) -> bool:
     return isinstance(db, exp.Identifier) and db.name == "INFORMATION_SCHEMA" and table.name == fold_case(table.name)
 
 
-def miscased_cte_reference(expression: Expr) -> tuple[exp.Table, bool] | None:
-    """A table reference that DuckDB, matching CTE names regardless of case, would bind to a different CTE.
+def miscased_cte_references(expression: Expr) -> list[tuple[exp.Table, bool, bool]]:
+    """Table references that DuckDB, matching CTE names regardless of case, would bind to a different CTE.
 
     Snowflake binds a name to the CTE named exactly like it in the innermost WITH that has one, or else
-    to a table; DuckDB to the innermost CTE named like it in any case. Returns the reference, and
-    whether Snowflake binds it to a CTE (rather than a table). A CTE's reference to itself is left to
-    self_reading_ctes.
+    to a table; DuckDB to the innermost CTE named like it in any case. Gives each reference, whether
+    Snowflake binds it to a CTE (rather than a table), and whether DuckDB evaluates it, ie: it isn't in
+    a CTE that nothing DuckDB evaluates reads. A CTE's reference to itself is left to self_reading_ctes.
     """
-    for table in expression.find_all(exp.Table):
-        if self_reference(table) is None and (snowflake_cte := cte_named(table)) is not cte_named(table, duckdb=True):
-            return table, snowflake_cte is not None
-    return None
+    used: dict[int, bool] = {}
+    return [
+        (table, snowflake_cte is not None, _reference_evaluated_by_duckdb(table, expression, used))
+        for table in expression.find_all(exp.Table)
+        if self_reference(table) is None and (snowflake_cte := cte_named(table)) is not cte_named(table, duckdb=True)
+    ]
 
 
 def self_reference(table: exp.Table) -> exp.CTE | None:
@@ -217,18 +219,24 @@ def _recursive_in_duckdb(cte: exp.CTE) -> bool:
     return isinstance(cte.parent, exp.With) and bool(cte.parent.args.get("recursive")) and isinstance(body, exp.Union)
 
 
-def self_reading_ctes(expression: Expr) -> list[tuple[exp.Table, exp.CTE]]:
-    """Each reference a CTE that DuckDB evaluates makes to itself, see self_reference, that DuckDB binds to
-    no CTE, so to a table if one is named like it in any case."""
+def self_reading_ctes(expression: Expr) -> list[tuple[exp.Table, exp.CTE | None]]:
+    """Each reference a CTE that DuckDB evaluates makes to itself, see self_reference, that DuckDB binds
+    elsewhere: to an enclosing CTE named like it in another case, given with it, or to no CTE, so to a
+    table if one is named like it in any case. An enclosing CTE named exactly like it is left as it is."""
     used: dict[int, bool] = {}
     return [
-        (table, cte)
+        (table, duckdb_cte)
         for table in expression.find_all(exp.Table)
         if (cte := self_reference(table)) is not None
-        and cte_named(table, duckdb=True) is None
-        # the CTE the reference is in, eg: one nested in the self-reading CTE's definition, is evaluated
-        and _evaluated_by_duckdb(next(a for a in _ancestors(table) if isinstance(a, exp.CTE)), expression, used)
+        and ((duckdb_cte := cte_named(table, duckdb=True)) is None or duckdb_cte.alias != cte.alias)
+        and _reference_evaluated_by_duckdb(table, expression, used)
     ]
+
+
+def _reference_evaluated_by_duckdb(table: exp.Table, expression: Expr, used: dict[int, bool]) -> bool:
+    """Whether DuckDB evaluates a reference: it's in no CTE, or the innermost CTE it's in is evaluated."""
+    cte = next((a for a in _ancestors(table) if isinstance(a, exp.CTE)), None)
+    return cte is None or _evaluated_by_duckdb(cte, expression, used)
 
 
 def _evaluated_by_duckdb(cte: exp.CTE, expression: Expr, used: dict[int, bool]) -> bool:

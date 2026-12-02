@@ -1108,6 +1108,56 @@ def test_cte_reading_itself_beside_a_table_named_like_it(
 @pytest.mark.parametrize(
     "sql",
     [
+        # Snowflake returns 1, 2, 3, 4, 5
+        'with "c" as (select 10 as n) select * from '
+        "(with c(n) as (select 1 union all select n + 1 from c where n < 5) select n from c order by n)",
+        # Snowflake fails with 001100 (42601) 'C' is an invalid Recursive CTE
+        'with "c" as (select 10 as n) select * from (with c as (select n from c) select n from c)',
+    ],
+)
+def test_cte_reading_itself_beside_an_enclosing_cte_named_in_other_case_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    # fakesnow-specific: Snowflake takes the inner C for a recursive CTE, but DuckDB would read the enclosing "c"
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        # an enclosing CTE named exactly like it is read, as Snowflake does
+        ("with c as (select 10 as n) select * from (with c as (select n from c) select n from c)", [(10,)]),
+        # D, which reads the table C, isn't evaluated
+        ('with "c" as (select 1 as n), d as (select n from c) select 42', [(42,)]),
+        (
+            'with c as (select 1 as n) select * from (with "c" as (select 2 as n), d as (select * from c) select 42)',
+            [(42,)],
+        ),
+    ],
+)
+def test_cte_reading_an_enclosing_or_unevaluated_cte(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute("create table c (n int)")
+    cur.execute("insert into c values (7)")
+
+    assert cur.execute(sql).fetchall() == rows
+
+
+def test_unevaluated_cte_reading_a_missing_table_named_like_a_cte(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # Snowflake checks the table C exists, though D isn't used
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('with "c" as (select 1 as n), d as (select n from c) select 42')
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'C' does not exist or not authorized." in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         "create view aux.out_v as with c(n) as (select 1 union all select n + 1 from c where n < 3) select n from c",
         "create temporary view aux.out_v as "
         "with c(n) as (select 1 union all select n + 1 from c where n < 3) select n from c",

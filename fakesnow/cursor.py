@@ -395,10 +395,10 @@ class FakeSnowflakeCursor:
         if in_view and isinstance(view, exp.Table):
             database, schema = view.catalog or database, view.db or schema
 
-        for table, _ in checks.self_reading_ctes(expression):
-            # Snowflake takes the CTE for a recursive one, but DuckDB would read a table named like it, which it
-            # may look up in the current schema, or a view's
-            if any(
+        for table, duckdb_cte in checks.self_reading_ctes(expression):
+            # Snowflake takes the CTE for a recursive one, but DuckDB would read an enclosing CTE named like it in
+            # another case, or a table named like it, which it may look up in the current schema, or a view's
+            if duckdb_cte is not None or any(
                 self._conn.catalog.relation_exists_in_any_case(table, *location)
                 for location in {(self._conn.database, self._conn._schema), (database, schema)}
             ):
@@ -422,12 +422,14 @@ class FakeSnowflakeCursor:
                 allow_public_fallback=not (is_target or in_view),
             )
 
-        if found := checks.miscased_cte_reference(expression):
-            # DuckDB would read a different CTE from Snowflake, which reads another CTE, or a table
-            table, reads_cte = found
+        for table, reads_cte, evaluated in checks.miscased_cte_references(expression):
+            # DuckDB would read a different CTE from Snowflake, which reads another CTE, or a table, which
+            # matters only where DuckDB evaluates it, but Snowflake checks the table exists either way
             name = table.sql(dialect="snowflake")
             if reads_cte or self._conn.catalog.relation_exists(table, database, schema):
-                raise NotImplementedError(f"reading table {name} that a CTE is named like")
+                if evaluated:
+                    raise NotImplementedError(f"reading table {name} that a CTE is named like")
+                continue
             raise snowflake.connector.errors.ProgrammingError(
                 msg=f"SQL compilation error:\nObject '{name}' does not exist or not authorized.",
                 errno=2003,

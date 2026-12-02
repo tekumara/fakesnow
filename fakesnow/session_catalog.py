@@ -228,16 +228,13 @@ class SessionCatalog:
         self, table: exp.Table, current_database: str | None, current_schema: str | None
     ) -> bool:
         """Whether DuckDB, matching names regardless of case, could read a relation for an unqualified `table`:
-        a temporary one named like it in any case, or a permanent one in a schema on SEARCH_PATH."""
-        name = fold_case(table.name)
-        if any(fold_case(logical[2]) == name for logical in self._store.live_temp_tables()):
-            return True
-        return bool(
-            current_database
-            and any(
-                self._store.permanent_relations_ignoring_case(current_database, schema, table.name)
-                for schema in self._search_path(current_schema)
-            )
+        a temporary or permanent one named like it in any case in a schema on SEARCH_PATH."""
+        if not current_database:
+            return False
+        schemas = self._search_path(current_schema)
+        names = {(fold_case(current_database), fold_case(schema), fold_case(table.name)) for schema in schemas}
+        return any(tuple(map(fold_case, logical)) in names for logical in self._store.live_temp_tables()) or any(
+            self._store.permanent_relations_ignoring_case(current_database, schema, table.name) for schema in schemas
         )
 
     def relation_exists(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> bool:
