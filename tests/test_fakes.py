@@ -2561,6 +2561,98 @@ def test_matching_parenthesised_columns_by_name_across_cases_is_not_supported(
     assert "not implemented" in str(excinfo.value)
 
 
+@pytest.fixture
+def _nested_join_tables(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    for table, column in [("customers", "a"), ("items", '"id"'), ("t1", "c1"), ("t2", "c2"), ("tb", '"b"')]:
+        cur.execute(f"create table {table} ({column} int)")
+        cur.execute(f"insert into {table} values (1)")
+    cur.execute("create table orders (a int, id int)")
+    cur.execute("insert into orders values (1, 1)")
+
+
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        # joins sqlglot hangs on the parentheses around a group, or on a derived table, eg: ((t1 JOIN t2) JOIN t3)
+        ('select "b" as b, * from ((t1 cross join t2) cross join tb) group by 2, 3, 4 having "b" > 0', [(1, 1, 1, 1)]),
+        ('select "b" as b, tb.* from ((t1 cross join t2) cross join tb) group by 2 having "b" > 0', [(1, 1)]),
+        (
+            'select "n" as n, * from ((select 1 a) s cross join (select 2 as "n") t) group by 2, 3 having "n" > 0',
+            [(2, 1, 2)],
+        ),
+        # an ORDER BY on parentheses around a query isn't checked
+        ("select * from items where 1 in ((select 1 as id) order by id)", [(1,)]),
+        ("select ((select 1 as id) order by id limit 1) from items", [(1,)]),
+        ("select * from items where exists ((select 1 as id) order by id)", [(1,)]),
+        ("select * from items where 1 = any ((select 1 as id) order by id)", [(1,)]),
+        ('select "id" as id from items where 1 in ((select 1 as id) order by id)', [(1,)]),
+        # a source without a name, eg: VALUES or a table function in parentheses without an alias, isn't known
+        ('select column1 as "column1" from ((values (1))) where column1 > 0', [(1,)]),
+        ('select column1 as "column1" from ((values (1))) order by column1', [(1,)]),
+        ('select column1 as "column1", * from ((values (1))) group by 2 having column1 > 0', [(1, 1)]),
+        (
+            "select value as \"value\" from (table(flatten(input => parse_json('[1]')))) where value is not null",
+            [("1",)],
+        ),
+        # only a column or an alias names a column, so 'a' or CAST("a" AS INT) doesn't stand for A
+        ("select a from (select ('a'), 1 as a)", [(1,)]),
+        ("select a from (select 'a', 1 as a)", [(1,)]),
+        ("select a from (select ('a') union all by name select 1 as a)", [(None,), (1,)]),
+        ('select a from (select cast("a" as int), 1 as a from (select 1 as "a"))', [(1,)]),
+        ("select a from (select 'a' || 'b', 1 as a)", [(1,)]),
+    ],
+)
+@pytest.mark.usefixtures("_nested_join_tables")
+def test_column_case_where_the_structure_is_not_known(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    assert cur.execute(sql).fetchall() == rows
+
+
+@pytest.mark.parametrize(
+    "sql,error",
+    [
+        (
+            "select * from ((orders join customers on orders.a = customers.a) join items using (id))",
+            (2004, "Invalid identifier ID"),
+        ),
+        (
+            "with c as (select * from ((t1 cross join t2) cross join tb)) select b from c",
+            (904, "invalid identifier 'B'"),
+        ),
+        ("update customers set a = b from ((t1 cross join t2) cross join tb)", (904, "invalid identifier 'B'")),
+        ("delete from customers using ((t1 cross join t2) cross join tb) where b = 1", (904, "invalid identifier 'B'")),
+        ("select * from ((select 1 as id) a join items using (id))", (2004, "Invalid identifier ID")),
+    ],
+)
+@pytest.mark.usefixtures("_nested_join_tables")
+def test_nested_parenthesised_join_column_name_is_case_sensitive(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, error: tuple
+):
+    errno, message = error
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert excinfo.value.errno == errno
+    assert message in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        ('update items set "id" = 2 where 1 in ((select 1 as id) order by id)', [(2,)]),
+        ("delete from items where 1 in ((select 1 as id) order by id)", []),
+    ],
+)
+@pytest.mark.usefixtures("_nested_join_tables")
+def test_dml_beside_an_order_by_on_a_parenthesised_query(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute(sql)
+
+    assert cur.execute('select "id" from items').fetchall() == rows
+
+
 def test_column_names_match_their_own_case_and_aliases(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table customers ("id" int, name varchar)')
     cur.execute("insert into customers (\"id\", NAME) values (1, 'a')")
