@@ -92,6 +92,8 @@ def write_pandas(
     use_logical_type: bool | None = None,
     **kwargs: Any,
 ) -> WritePandasResult:
+    # the connector checks the column names before anything is created or written
+    columns = [_column(str(c), quote_identifiers) for c in df.columns]
     name = _location(database, schema, table_name, quote_identifiers)
     table = exp.to_table(name, dialect="snowflake").transform(transforms.upper_case_unquoted_identifiers)
     assert isinstance(table, exp.Table)
@@ -99,11 +101,16 @@ def write_pandas(
     creates = auto_create_table or (overwrite and _CONNECTOR_5)
     _check_location(conn, table, creates=creates)
 
-    if creates:
-        cols = [f"{c} {sql_type(t, use_logical_type=bool(use_logical_type))}" for c, t in df.dtypes.to_dict().items()]
+    # overwrite drops and recreates the table, so its schema matches the dataframe, otherwise the connector creates
+    # the table IF NOT EXISTS, which leaves one that exists as it is, whatever its columns and the dataframe's dtypes
+    replaces = overwrite and auto_create_table
+    if creates and (replaces or not conn.catalog.permanent_relation_exists(table, conn.database, conn._schema)):  # noqa: SLF001
+        cols = [
+            f"{c} {sql_type(t, use_logical_type=bool(use_logical_type))}"
+            for c, t in zip(columns, df.dtypes, strict=True)
+        ]
 
-        if overwrite and auto_create_table:
-            # overwrite drops and recreates the table, so its schema matches the dataframe
+        if replaces:
             conn.cursor().execute(f"DROP TABLE IF EXISTS {name}")
 
         conn.cursor().execute(f"CREATE TABLE IF NOT EXISTS {name} ({','.join(cols)})")
@@ -140,6 +147,23 @@ def _location(database: str | None, schema: str | None, name: str, quote_identif
         return part
 
     return ".".join(escape(part) for part in (database, schema, name) if part)
+
+
+def _column(name: str, quote_identifiers: bool) -> str:
+    """A column's name as the connector writes it: quoted when quote_identifiers, so "a b" names the column created as
+    "a b", otherwise as it is, which the connector refuses unless it's a valid unquoted identifier."""
+    if quote_identifiers:
+        return '"' + name.replace('"', '""') + '"'
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", name):
+        msg = (
+            f"Column name {name!r} is not a valid unquoted identifier. Use quote_identifiers=True to allow other names."
+            if _CONNECTOR_5
+            else f"Invalid unquoted identifier {name!r}. Column names used with quote_identifiers=False must be "
+            "valid Snowflake unquoted identifiers (letter or underscore, then letters, digits, underscores, or dollar "
+            "signs). Set quote_identifiers=True to use arbitrary column names."
+        )
+        raise snowflake.connector.errors.ProgrammingError(msg=msg)
+    return name
 
 
 def _check_location(conn: FakeSnowflakeConnection, table: exp.Table, *, creates: bool) -> None:
@@ -188,7 +212,7 @@ def _insert_df(conn: FakeSnowflakeConnection, df: pd.DataFrame, table: exp.Table
         # don't jsonify string
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
-    escaped_cols = ",".join(f'"{col}"' for col in df.columns.to_list())
+    escaped_cols = ",".join(_column(str(col), quote_identifiers=True) for col in df.columns.to_list())
     duck_conn.execute(f"INSERT INTO {target}({escaped_cols}) SELECT * FROM df")
 
     return duck_conn.fetchall()[0][0]

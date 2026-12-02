@@ -273,6 +273,13 @@ class SessionCatalog:
         ):
             raise NotImplementedError(f"creating table {table.sql(dialect='snowflake')} beside one in another case")
 
+    def permanent_relation_exists(
+        self, table: exp.Table, current_database: str | None, current_schema: str | None
+    ) -> bool:
+        """Whether a permanent relation is named exactly `table`, which CREATE TABLE IF NOT EXISTS leaves as it is."""
+        logical_name = _extract_logical_name(table, current_database, current_schema)
+        return logical_name is not None and self._store.permanent_relation_exists(*logical_name)
+
     def relation_exists(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> bool:
         """Whether a query reading `table` finds a relation under its exact name."""
         resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())
