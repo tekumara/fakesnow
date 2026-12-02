@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 
@@ -347,3 +348,67 @@ def sort_keys(sdict: str, indent: int | None = 2) -> str:
         indent=indent,
         separators=None if indent else (",", ":"),
     )
+
+
+def _mixed_case_table(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute('create table "Mixed" (ID int)')
+    cur.execute('insert into "Mixed" values (99)')
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"overwrite": True},
+        {"overwrite": True, "auto_create_table": True},
+        {"overwrite": True, "database": "DB1", "schema": "SCHEMA1"},
+        {"overwrite": True, "auto_create_table": True, "database": "DB1", "schema": "SCHEMA1"},
+    ],
+)
+def test_write_pandas_overwrite_mixed_case_table(conn: snowflake.connector.SnowflakeConnection, kwargs: dict):
+    with conn.cursor() as cur:
+        _mixed_case_table(cur)
+
+        # the connector quotes the table name, so "Mixed" names the table created as "Mixed"
+        snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"ID": [7]}), "Mixed", **kwargs)
+
+        assert cur.execute('select * from "Mixed"').fetchall() == [(7,)]
+
+
+def test_write_pandas_auto_create_mixed_case_table(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"ID": [7]}), "Mixed", auto_create_table=True)
+
+        assert cur.execute('select * from "Mixed"').fetchall() == [(7,)]
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            cur.execute("select * from Mixed")
+        assert excinfo.value.errno == 2003
+
+
+def test_write_pandas_overwrite_temporary_table_shadowing_a_permanent_one(
+    conn: snowflake.connector.SnowflakeConnection,
+):
+    with conn.cursor() as cur:
+        _mixed_case_table(cur)
+        cur.execute('create temporary table "Mixed" (ID int)')
+        cur.execute('insert into "Mixed" values (5)')
+
+        snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"ID": [7]}), "Mixed", overwrite=True)
+
+        # the temporary table is written, and the permanent one it shadows is left as it was
+        assert cur.execute('select * from "Mixed"').fetchall() == [(7,)]
+        cur.execute('drop table "Mixed"')
+        assert cur.execute('select * from "Mixed"').fetchall() == [(99,)]
+
+
+def test_write_pandas_quoted_name_does_not_write_a_table_named_in_other_case(
+    conn: snowflake.connector.SnowflakeConnection,
+):
+    with conn.cursor() as cur:
+        cur.execute("create table mixed (ID int)")
+        cur.execute("insert into mixed values (99)")
+
+        # "Mixed" doesn't exist: connector 4.8.1 fails with 002003, connector 5 writes nothing
+        with contextlib.suppress(snowflake.connector.errors.ProgrammingError):
+            snowflake.connector.pandas_tools.write_pandas(conn, pd.DataFrame({"ID": [7]}), "Mixed", overwrite=True)
+
+        assert cur.execute("select * from mixed").fetchall() == [(99,)]

@@ -237,6 +237,19 @@ class SessionCatalog:
             self._store.permanent_relations_ignoring_case(current_database, schema, table.name) for schema in schemas
         )
 
+    def write_target_sql(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> str:
+        """DuckDB SQL naming the relation a statement writing `table` reaches, eg: a temporary table that shadows
+        a permanent one, without SEARCH_PATH's fallback to PUBLIC."""
+        resolved = self._resolve_table(
+            table, current_database, current_schema, self._store.live_temp_tables(), allow_public_fallback=False
+        )
+        target = table.copy()
+        if resolved is not None:
+            _rewrite_table_ref(target, resolved)
+            if not isinstance(resolved, TempTable):
+                _qualify_table(target, resolved.database, resolved.schema, resolved.table)
+        return target.sql(dialect="duckdb")
+
     def relation_exists(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> bool:
         """Whether a query reading `table` finds a relation under its exact name."""
         resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())

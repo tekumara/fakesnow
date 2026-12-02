@@ -5,8 +5,10 @@ import struct
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-from duckdb import DuckDBPyConnection
+import snowflake.connector
+from sqlglot import exp
 
+import fakesnow.transforms as transforms
 from fakesnow.conn import FakeSnowflakeConnection
 
 if TYPE_CHECKING:
@@ -89,11 +91,7 @@ def write_pandas(
     use_logical_type: bool | None = None,
     **kwargs: Any,
 ) -> WritePandasResult:
-    name = table_name
-    if schema:
-        name = f"{schema}.{name}"
-    if database:
-        name = f"{database}.{name}"
+    name = _location(database, schema, table_name, quote_identifiers)
 
     if auto_create_table:
         cols = [f"{c} {sql_type(t, use_logical_type=bool(use_logical_type))}" for c, t in df.dtypes.to_dict().items()]
@@ -107,7 +105,7 @@ def write_pandas(
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    count = _insert_df(conn._duck_conn, df, name)  # noqa: SLF001
+    count = _insert_df(conn, df, name)
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
@@ -116,8 +114,34 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
-def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str) -> int:
+def _location(database: str | None, schema: str | None, name: str, quote_identifiers: bool) -> str:
+    """The table's name as the connector writes it: each part quoted when quote_identifiers, so "Mixed" names
+    the table created as "Mixed", not MIXED."""
+    if int(snowflake.connector.__version__.split(".")[0]) >= 5:
+        # connector 5 quotes each part, escaping quotes in it
+        parts = [part for part in (database, schema, name) if part is not None]
+        return ".".join('"' + part.replace('"', '""') + '"' if quote_identifiers else part for part in parts)
+
+    # connector 4 quotes a part that isn't already quoted, and one with a single quote in it
+    def escape(part: str) -> str:
+        if quote_identifiers or "'" in part:
+            part = part if part.startswith('"') else '"' + part
+            part = part if part.endswith('"') else part + '"'
+        return part
+
+    return ".".join(escape(part) for part in (database, schema, name) if part)
+
+
+def _insert_df(conn: FakeSnowflakeConnection, df: pd.DataFrame, table_name: str) -> int:
     import pandas as pd
+
+    # the table the session catalog resolves, eg: a temporary one that shadows a permanent one, checked as an
+    # INSERT target, so a table that only exists under another case isn't written
+    table = exp.to_table(table_name, dialect="snowflake").transform(transforms.upper_case_unquoted_identifiers)
+    assert isinstance(table, exp.Table)
+    conn.cursor().check_identifier_case(exp.Insert(this=table))
+    target = conn.catalog.write_target_sql(table, conn.database, conn._schema)  # noqa: SLF001
+    duck_conn = conn._duck_conn  # noqa: SLF001
 
     # Objects in dataframes are written as parquet structs, and snowflake loads parquet structs as json strings.
     # Whereas duckdb analyses a dataframe see https://duckdb.org/docs/api/python/data_ingestion.html#pandas-dataframes--object-columns
@@ -144,6 +168,6 @@ def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str)
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
     escaped_cols = ",".join(f'"{col}"' for col in df.columns.to_list())
-    duck_conn.execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM df")
+    duck_conn.execute(f"INSERT INTO {target}({escaped_cols}) SELECT * FROM df")
 
     return duck_conn.fetchall()[0][0]
