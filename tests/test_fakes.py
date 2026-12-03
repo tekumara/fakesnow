@@ -2058,6 +2058,25 @@ def test_having_alias_beside_a_column_group_by_all_cannot_group(
     assert cur.execute(sql).fetchall() == rows
 
 
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        # the alias selects the very column Snowflake binds, so DuckDB binding the alias gives the same order
+        ('select id as "id" from t order by id', [(1,), (2,)]),
+        ('select t.id as "id" from t order by (id)', [(1,), (2,)]),
+        # GROUP BY ALL groups by id + 0 as a whole, not by ID, so DuckDB binds the alias "id"
+        ('select id + 0 as k, max(val) as "id" from t group by all having "id" > 50', [(1, 100)]),
+    ],
+)
+def test_alias_beside_the_same_column_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute("create table t (id int, g int, val int)")
+    cur.execute("insert into t values (1, 10, 100), (2, 20, 5)")
+
+    assert cur.execute(sql).fetchall() == rows
+
+
 @pytest.mark.parametrize("column", ['"id"', "id"])
 def test_having_alias_beside_an_ungrouped_column_without_group_by(
     cur: snowflake.connector.cursor.SnowflakeCursor, column: str

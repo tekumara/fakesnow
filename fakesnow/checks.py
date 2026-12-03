@@ -767,7 +767,7 @@ def _miscased_column_list(expression: exp.Insert | exp.Copy, columns_of: Columns
         return None
     names = _list(columns_of(target.this))
     for identifier in target.expressions:
-        if isinstance(identifier, exp.Identifier) and (judged := _judge(identifier, {"": names}, set())):
+        if isinstance(identifier, exp.Identifier) and (judged := _judge(identifier, {"": names}, {})):
             return judged
     return None
 
@@ -788,7 +788,7 @@ def _miscased_simple_write(expression: exp.Update | exp.Delete, columns_of: Colu
     for column in expression.find_all(exp.Column):
         if _not_a_column_of(column, expression):
             continue
-        if judged := _judge(column, sources, set()):
+        if judged := _judge(column, sources, {}):
             return judged
     return None
 
@@ -796,7 +796,7 @@ def _miscased_simple_write(expression: exp.Update | exp.Delete, columns_of: Colu
 def _judge(
     column: Expr,
     sources: Sources,
-    aliases: set[str],
+    aliases: dict[str, Expr],
     *,
     aliases_first: bool = False,
     having: str | None = None,
@@ -866,8 +866,17 @@ def _judge(
             return None
         return ColumnCase(column, invalid=True)
     if aliases_first and alias_similar:
-        # DuckDB binds the alias, as Snowflake does only when it matches exactly
-        return None if alias_exact and len(alias_similar) == 1 else ColumnCase(column, invalid=False)
+        # DuckDB binds the alias, as Snowflake does only when it matches exactly, or when each alias selects the
+        # very column Snowflake binds, eg: SELECT id AS "id" ... ORDER BY id
+        if alias_exact and len(alias_similar) == 1:
+            return None
+        same_column = (
+            len(exact) == 1
+            and similar == exact
+            and _count_in_any_case(name, known[exact[0]]) == 1
+            and all(_selects(aliases[alias], name, exact[0]) for alias in alias_similar)
+        )
+        return None if same_column else ColumnCase(column, invalid=False)
     if len(exact) > 1:
         # ambiguous in Snowflake too
         return None
@@ -896,6 +905,19 @@ def _clause(column: exp.Column, select: Expr) -> str | None:
     while child.parent is not None and child.parent is not select:
         child = child.parent
     return child.arg_key if child.parent is select else None
+
+
+def _selects(item: Expr, name: str, source: str) -> bool:
+    """Whether a select item is a column of a name, in parentheses or not, unqualified or of a source."""
+    while isinstance(item, exp.Paren):
+        item = item.this
+    return (
+        isinstance(item, exp.Column)
+        and isinstance(item.this, exp.Identifier)
+        and item.name == name
+        and item.table in ("", source)
+        and not item.args.get("db")
+    )
 
 
 def _bare_order_column(column: exp.Column, query: Expr) -> bool:
@@ -938,13 +960,14 @@ def _having_grouping(column: exp.Column, query: Expr, core: _Core) -> str | None
 
 
 def _may_be_grouped_by_all(name: str, select: exp.Select) -> bool:
-    """Whether GROUP BY ALL may group by a column of a name: a select item without an aggregate names it in any
-    case, or is a star."""
-    return any(
-        _star(item) is not None
-        or (item.find(exp.AggFunc) is None and any(_alike(column.name, name) for column in item.find_all(exp.Column)))
-        for item in select.expressions
-    )
+    """Whether GROUP BY ALL may group by a column of a name: a select item is a star, or, with or without an
+    alias, the column itself in any case, also in parentheses or with an empty COLLATE. An item that's another
+    expression, eg: id + 0, is grouped by as a whole."""
+    for item in select.expressions:
+        selected = _ungrouped(item.this if isinstance(item, exp.Alias) else item)
+        if _star(item) is not None or (isinstance(selected, exp.Column) and _alike(selected.name, name)):
+            return True
+    return False
 
 
 def _grouped_columns(query: Expr, core: _Core) -> set[str] | None:
@@ -1062,13 +1085,13 @@ def _count_in_any_case(name: str, names: Iterable[str]) -> int:
     return len({n for n in names if fold_case(n) == fold_case(name)})
 
 
-def _select_aliases(column: Expr, select: exp.Select) -> set[str]:
-    """The aliases a column can name: in the select list, only those of earlier items."""
+def _select_aliases(column: Expr, select: exp.Select) -> dict[str, Expr]:
+    """The aliases a column can name, and what each selects: in the select list, only those of earlier items."""
     item: Expr = column
     while item.parent is not None and item.parent is not select:
         item = item.parent
     items = select.expressions[: item.index] if item.arg_key == "expressions" and item.index is not None else None
-    return {e.alias for e in (select.expressions if items is None else items) if isinstance(e, exp.Alias)}
+    return {e.alias: e.this for e in (select.expressions if items is None else items) if isinstance(e, exp.Alias)}
 
 
 def _plain(node: Expr, modelled: frozenset[str]) -> bool:
