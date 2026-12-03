@@ -382,6 +382,7 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
                 aliases_first=_bare_order_column(node, select),
                 having=_having_grouping(node, select, core),
                 ordering=_clause(node, select) == "order",
+                outputs=core.outputs(select),
             )
             if judged and (judged.invalid or core.evaluated(select, expression)):
                 # a refusal is for a different answer, so not in a CTE the statement doesn't evaluate
@@ -421,7 +422,9 @@ def _shadowed(table: exp.Table) -> bool:
 def _ctes_named_around(table: exp.Table) -> list[exp.CTE]:
     """The CTEs named exactly like a table reference that it can see, innermost first: in each WITH around it,
     a CTE's definition sees the CTEs before it, and itself, and the query after the WITH sees them all, as
-    cte_named looks for them."""
+    cte_named looks for them. None at all for a qualified name, eg: s.a, which names a table."""
+    if not isinstance(table.this, exp.Identifier) or table.args.get("db") or table.args.get("catalog"):
+        return []
     found: list[exp.CTE] = []
     child: Expr = table
     node = table.parent
@@ -708,6 +711,10 @@ class _Core:
             self._ctes[key] = cte_named(table)
         return self._ctes[key]
 
+    def outputs(self, select: Expr) -> Names | None:
+        """A core SELECT's output column names, see _output."""
+        return self._once(self._outputs, select, self._output)
+
     def columns(self, entry: Expr) -> Names | None:
         """A core FROM entry's column names, or None when they aren't known: a CTE's or derived table's name
         is known for a column, an alias, and a star over known columns, and None for anything else."""
@@ -807,6 +814,7 @@ def _judge(
     aliases_first: bool = False,
     having: str | None = None,
     ordering: bool = False,
+    outputs: Names | None = None,
 ) -> ColumnCase | None:
     """Compare where Snowflake, matching exactly, and DuckDB, regardless of case, bind a column of a core level.
 
@@ -814,7 +822,8 @@ def _judge(
     column. `having` is for a HAVING column that isn't an aggregate's input, which DuckDB binds to a select
     alias rather than a table column that isn't grouped: whether the column is "grouped", "ungrouped" or
     "unknown", see _having_grouping. Unknown grouping refuses wherever either would be a refusal.
-    `ordering` is for an ORDER BY column, which Snowflake binds to an exact alias before a column.
+    `ordering` is for an ORDER BY column, which Snowflake binds to an exact alias before a column, and
+    `outputs` the query level's output column names, which ORDER BY names.
     """
     if isinstance(column, exp.Column) and isinstance(column.this, exp.Star):
         name, qualifier = "", column.table
@@ -857,9 +866,11 @@ def _judge(
     unknown = any(names is None or None in names for names in sources.values())
     exact = [key for key, names in known.items() if name in names]
     similar = [key for key, names in known.items() if _has_in_any_case(name, names)]
-    if aliases.count(name) > 1 and (ordering or (not exact and not unknown)):
-        # Snowflake binds an alias given more than once: in ORDER BY before a column, elsewhere where no column
-        # matches
+    if (ordering and _known(outputs or []).count(name) > 1) or (
+        aliases.count(name) > 1 and (ordering or (not exact and not unknown))
+    ):
+        # Snowflake binds ORDER BY to an output column, and fails where two have its name, eg: SELECT x, 1 AS x,
+        # and elsewhere to an alias given more than once where no column matches
         return ColumnCase(column, invalid=True, kind="ambiguous")
     if not exact and not alias_exact:
         if unknown:

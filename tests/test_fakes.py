@@ -1333,7 +1333,8 @@ def test_nested_cte_reading_an_enclosing_cte_of_its_name_is_not_supported(
     cur.execute("create table c (id int)")
 
     # fakesnow-specific: the nested C's definition reads the enclosing C, not the table C, but the query after it
-    # reads the nested C in DuckDB and the outermost C in Snowflake, so their answers can differ
+    # reads the nested C in DuckDB and the outermost C in Snowflake, so their answers can differ. It's refused
+    # even where, as here, the values happen to agree
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute(sql)
 
@@ -1711,11 +1712,33 @@ def test_column_beside_one_in_other_case_in_an_unused_cte(cur: snowflake.connect
 )
 def test_cte_name_a_nested_cte_reuses_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     # fakesnow-specific: Snowflake reads the outermost CTE of a name that nested CTEs reuse, DuckDB the innermost
-    # one it can see, so their answers can differ
+    # one it can see, so their answers can differ. It's refused even where the values happen to agree
     with pytest.raises(ProgrammingError) as excinfo:
         cur.execute(sql)
 
     assert "whose name a nested CTE reuses" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql,rows",
+    [
+        ("with a as (select 1 as x) select * from (with a as (select 2 as x) select x from schema1.a) q", [(5,)]),
+        ("with a as (select 1 as x) select * from (with a as (select 2 as x) select x from db1.schema1.a) q", [(5,)]),
+        (
+            "with columns as (select 1 as n) select * from "
+            "(with columns as (select 2 as n) select count(*) > 0 from information_schema.columns) q",
+            [(True,)],
+        ),
+    ],
+)
+def test_qualified_name_beside_a_cte_name_a_nested_cte_reuses(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    cur.execute("create table a (x int)")
+    cur.execute("insert into a values (5)")
+
+    # a qualified name names a table, in Snowflake and DuckDB, never a CTE
+    assert cur.execute(sql).fetchall() == rows
 
 
 def test_cte_declared_later_is_not_seen(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1983,6 +2006,12 @@ def test_having_qualify_and_order_by_column_beside_an_alias_in_other_case(
         "select 1 as x, 2 as x from (select 3 as y) t group by x",
         "select max(y) as x, min(y) as x from (select 3 as y) t having x > 0",
         'select y as x, y as x, max(y) as "id" from (select 3 as y) t group by x having x > 0',
+        # ORDER BY names the output columns, also those a column, a star or a qualified column selects
+        "select x, 1 as x from (select 3 as x) t order by x",
+        "select x, x from (select 3 as x) t order by x",
+        "select t.x, s.x from (select 3 as x) t, (select 4 as x) s order by x",
+        "select *, 1 as x from (select 3 as x) t order by x",
+        "select (x), 1 as x from (select 3 as x) t order by x + 0",
     ],
 )
 def test_select_alias_given_twice_is_ambiguous(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
