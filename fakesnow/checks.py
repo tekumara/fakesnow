@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple, TypeVar
 
@@ -329,8 +328,7 @@ class ColumnCase(NamedTuple):
 ColumnsOf = Callable[[exp.Table], Sequence[str] | None]
 
 
-# a source's column names in order: "" for a column named by an expression's text, which can't be a plain
-# identifier, eg: a CTE's 3 + 0, and None for one whose name isn't known and may be, eg: CURRENT_DATE
+# a source's column names in order, with None for a column whose name isn't known, eg: a CTE's 3 + 0
 Names = list[str | None]
 # a query level's sources, by name, and each one's column names, or None when none of them are known
 Sources = dict[str, Names | None]
@@ -703,8 +701,8 @@ class _Core:
         return None
 
     def _output(self, select: exp.Select) -> Names | None:
-        """A core SELECT's output column names, see Names, with None for any number of them from a star over
-        unknown columns. None when it isn't a core SELECT."""
+        """A core SELECT's output column names, with None for those that aren't known, eg: 3 + 0, or for any
+        number of them, from a star over unknown columns. None when it isn't a core SELECT."""
         if (entries := self.entries(select)) is None:
             return None
         names: Names = []
@@ -740,24 +738,13 @@ def _star(item: Expr) -> exp.Star | None:
 
 def _projection_name(item: Expr) -> str | None:
     """The name of the column a select list item selects: its alias, or a column's name, also in parentheses,
-    eg: ("n"). For another expression, whose name, its text, isn't worked out: "" where that can't be a plain
-    identifier, eg: id + 0, 'a' or f(x), else None, eg: CURRENT_DATE or TRUE."""
+    eg: ("n"), or None for another expression, eg: 'a', CAST(a AS INT) or CURRENT_TIMESTAMP, whose name isn't
+    worked out."""
     if isinstance(item, exp.Alias):
         return item.alias
     while isinstance(item, exp.Paren):
         item = item.this
-    if isinstance(item, exp.Column) and isinstance(item.this, exp.Identifier):
-        return item.name
-    return None if _PLAIN_IDENTIFIER.fullmatch(item.sql(dialect="snowflake")) else ""
-
-
-_PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
-
-
-def _may_be_named(names: Names, name: str) -> bool:
-    """Whether a column whose name isn't known may be named `name`: one that may be a plain identifier, or, for a
-    name that isn't one, any."""
-    return None in names or ("" in names and not _PLAIN_IDENTIFIER.fullmatch(name))
+    return item.name if isinstance(item, exp.Column) and isinstance(item.this, exp.Identifier) else None
 
 
 def _miscased_column_list(expression: exp.Insert | exp.Copy, columns_of: ColumnsOf) -> ColumnCase | None:
@@ -767,7 +754,7 @@ def _miscased_column_list(expression: exp.Insert | exp.Copy, columns_of: Columns
         return None
     names = _list(columns_of(target.this))
     for identifier in target.expressions:
-        if isinstance(identifier, exp.Identifier) and (judged := _judge(identifier, {"": names}, {})):
+        if isinstance(identifier, exp.Identifier) and (judged := _judge(identifier, {"": names}, [])):
             return judged
     return None
 
@@ -788,7 +775,7 @@ def _miscased_simple_write(expression: exp.Update | exp.Delete, columns_of: Colu
     for column in expression.find_all(exp.Column):
         if _not_a_column_of(column, expression):
             continue
-        if judged := _judge(column, sources, {}):
+        if judged := _judge(column, sources, []):
             return judged
     return None
 
@@ -796,7 +783,7 @@ def _miscased_simple_write(expression: exp.Update | exp.Delete, columns_of: Colu
 def _judge(
     column: Expr,
     sources: Sources,
-    aliases: dict[str, Expr],
+    aliases: list[str],
     *,
     aliases_first: bool = False,
     having: str | None = None,
@@ -842,21 +829,17 @@ def _judge(
             # a source with two columns named alike in different cases leaves DuckDB to pick one
             return ColumnCase(column, invalid=False) if _count_in_any_case(name, known) > 1 else None
         # a column whose name isn't known may be it
-        return (
-            ColumnCase(column, invalid=True)
-            if _has_in_any_case(name, known) and not _may_be_named(names, name)
-            else None
-        )
+        return ColumnCase(column, invalid=True) if _has_in_any_case(name, known) and None not in names else None
 
     alias_exact = name in aliases
     alias_similar = [alias for alias in aliases if fold_case(alias) == fold_case(name)]
     known = {key: _known(names or []) for key, names in sources.items()}
-    # a column whose name isn't known, and may be a plain identifier, may be one DuckDB binds in another case
+    # a column whose name isn't known may be one DuckDB binds in another case
     unknown = any(names is None or None in names for names in sources.values())
     exact = [key for key, names in known.items() if name in names]
     similar = [key for key, names in known.items() if _has_in_any_case(name, names)]
     if not exact and not alias_exact:
-        if any(names is None or _may_be_named(names, name) for names in sources.values()):
+        if unknown:
             # not judged, unless DuckDB may bind a select alias in another case, where Snowflake binds a column
             # or fails
             other_case_alias = any(alias != name for alias in alias_similar)
@@ -866,17 +849,8 @@ def _judge(
             return None
         return ColumnCase(column, invalid=True)
     if aliases_first and alias_similar:
-        # DuckDB binds the alias, as Snowflake does only when it matches exactly, or when each alias selects the
-        # very column Snowflake binds, eg: SELECT id AS "id" ... ORDER BY id
-        if alias_exact and len(alias_similar) == 1:
-            return None
-        same_column = (
-            len(exact) == 1
-            and similar == exact
-            and _count_in_any_case(name, known[exact[0]]) == 1
-            and all(_selects(aliases[alias], name, exact[0]) for alias in alias_similar)
-        )
-        return None if same_column else ColumnCase(column, invalid=False)
+        # DuckDB binds the alias, as Snowflake does only when it matches exactly
+        return None if alias_exact and len(alias_similar) == 1 else ColumnCase(column, invalid=False)
     if len(exact) > 1:
         # ambiguous in Snowflake too
         return None
@@ -905,19 +879,6 @@ def _clause(column: exp.Column, select: Expr) -> str | None:
     while child.parent is not None and child.parent is not select:
         child = child.parent
     return child.arg_key if child.parent is select else None
-
-
-def _selects(item: Expr, name: str, source: str) -> bool:
-    """Whether a select item is a column of a name, in parentheses or not, unqualified or of a source."""
-    while isinstance(item, exp.Paren):
-        item = item.this
-    return (
-        isinstance(item, exp.Column)
-        and isinstance(item.this, exp.Identifier)
-        and item.name == name
-        and item.table in ("", source)
-        and not item.args.get("db")
-    )
 
 
 def _bare_order_column(column: exp.Column, query: Expr) -> bool:
@@ -1030,7 +991,7 @@ def _group_by_alias(column: exp.Column, select: exp.Select, core: _Core) -> tupl
     sources = [core.columns(entry) for entry in core.entries(select) or []]
     if any(_has_in_any_case(column.name, _known(names or [])) for names in sources):
         return True, None
-    if any(names is None or _may_be_named(names, column.name) for names in sources):
+    if any(names is None or None in names for names in sources):
         # a column whose name isn't known may be it
         return False, None
     if len(aliases) > 1:
@@ -1070,7 +1031,7 @@ def _projection(select: exp.Select, core: _Core) -> list[Expr | str | None]:
 
 
 def _known(names: Names) -> list[str]:
-    return [name for name in names if name]
+    return [name for name in names if name is not None]
 
 
 def _alike(left: str, right: str) -> bool:
@@ -1085,13 +1046,14 @@ def _count_in_any_case(name: str, names: Iterable[str]) -> int:
     return len({n for n in names if fold_case(n) == fold_case(name)})
 
 
-def _select_aliases(column: Expr, select: exp.Select) -> dict[str, Expr]:
-    """The aliases a column can name, and what each selects: in the select list, only those of earlier items."""
+def _select_aliases(column: Expr, select: exp.Select) -> list[str]:
+    """The aliases a column can name, as often as they're given: in the select list, only those of earlier
+    items."""
     item: Expr = column
     while item.parent is not None and item.parent is not select:
         item = item.parent
     items = select.expressions[: item.index] if item.arg_key == "expressions" and item.index is not None else None
-    return {e.alias: e.this for e in (select.expressions if items is None else items) if isinstance(e, exp.Alias)}
+    return [e.alias for e in (select.expressions if items is None else items) if isinstance(e, exp.Alias)]
 
 
 def _plain(node: Expr, modelled: frozenset[str]) -> bool:

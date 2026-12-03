@@ -1975,6 +1975,30 @@ def test_having_qualify_and_order_by_column_beside_an_alias_in_other_case(
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        # Snowflake returns [(1,), (2,)]
+        'select id as "id" from t order by id',
+        # Snowflake returns [(1, 10), (2, 20)], or 002028 ambiguous column name where the aliases repeat
+        'select id as "id", g as "id" from t order by id',
+        # Snowflake orders by the alias "abs(id)", DuckDB could by the column abs(id) names
+        'select val as "abs(id)" from (select id, val, abs(id) from t) q order by "abs(id)" + 0',
+    ],
+)
+def test_order_by_beside_an_alias_named_like_another_column_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
+):
+    cur.execute("create table t (id int, g int, val int)")
+    cur.execute("insert into t values (1, 10, 100), (2, 20, 5)")
+
+    # fakesnow-specific: DuckDB could bind an alias or column other than the one Snowflake binds
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
     "order_by", ["(id)", "((id)) desc", "id collate 'en'", "collate(id, 'en')", "(id collate 'en')"]
 )
 def test_wrapped_bare_order_by_column_beside_an_alias_in_other_case_is_not_supported(
@@ -2006,19 +2030,25 @@ def test_having_column_grouped_in_other_forms_beside_an_alias_in_other_case(
 
 
 @pytest.mark.parametrize(
-    "sql,rows",
+    "sql",
     [
-        ("select val as total from (select 20 as val, 1) q order by total + 1", [(20,)]),
-        ("with agg as (select 1 as g, 20 + 0) select g as bucket from agg order by -bucket", [(1,)]),
-        # GROUP BY K names the alias of ID, as no column, named by its text, eg: 1, can be K
-        ('select id as k, max(val) as "id" from (select 1 as id, 10 as val, 1) q group by k having id > 0', [(1, 10)]),
+        # Snowflake returns [(20,)]
+        "select val as total from (select 20 as val, 1) q order by total + 1",
+        # Snowflake returns [(1,)]
+        "with agg as (select 1 as g, 20 + 0) select g as bucket from agg order by -bucket",
+        # Snowflake returns [(1, 10)]
+        'select id as k, max(val) as "id" from (select 1 as id, 10 as val, 1) q group by k having id > 0',
     ],
 )
-def test_alias_beside_a_column_named_by_an_expression(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+def test_alias_beside_a_column_named_by_an_expression_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
 ):
-    # an expression's column is named by its text, eg: 20 + 0, which can't be a plain identifier like the alias
-    assert cur.execute(sql).fetchall() == rows
+    # fakesnow-specific: the unaliased expression's column isn't named here, and could be named like the alias in
+    # another case, eg: SELECT val AS "abs(id)" ... beside abs(id), so DuckDB could bind it
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "not implemented" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -2028,7 +2058,6 @@ def test_alias_beside_a_column_named_by_an_expression(
         ("id", 'select g, max(val) as "id" from t group by g having "id" > 50'),
         ("id", 'select g, max(val) as "id" from t group by g having "id" + 1 > 50'),
         ("id", 'select g as k, max(val) as "id" from t group by k having "id" > 50'),
-        ("id", 'select g, max(val) as "id" from (select id, g, val, id + 0 from t) q group by g having "id" > 50'),
     ],
 )
 def test_having_alias_beside_an_ungrouped_column_in_other_case(
@@ -2058,23 +2087,15 @@ def test_having_alias_beside_a_column_group_by_all_cannot_group(
     assert cur.execute(sql).fetchall() == rows
 
 
-@pytest.mark.parametrize(
-    "sql,rows",
-    [
-        # the alias selects the very column Snowflake binds, so DuckDB binding the alias gives the same order
-        ('select id as "id" from t order by id', [(1,), (2,)]),
-        ('select t.id as "id" from t order by (id)', [(1,), (2,)]),
-        # GROUP BY ALL groups by id + 0 as a whole, not by ID, so DuckDB binds the alias "id"
-        ('select id + 0 as k, max(val) as "id" from t group by all having "id" > 50', [(1, 100)]),
-    ],
-)
-def test_alias_beside_the_same_column_in_other_case(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+def test_having_alias_beside_a_column_group_by_all_groups_within_an_expression(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
 ):
     cur.execute("create table t (id int, g int, val int)")
     cur.execute("insert into t values (1, 10, 100), (2, 20, 5)")
 
-    assert cur.execute(sql).fetchall() == rows
+    # GROUP BY ALL groups by id + 0 as a whole, not by ID, so DuckDB, as Snowflake, binds the alias "id"
+    sql = 'select id + 0 as k, max(val) as "id" from t group by all having "id" > 50'
+    assert cur.execute(sql).fetchall() == [(1, 100)]
 
 
 @pytest.mark.parametrize("column", ['"id"', "id"])
@@ -2118,6 +2139,8 @@ def test_having_column_or_alias_whose_grouping_differs_is_not_supported(
         'select q."id" from (select 1 as id, 2 as "id", 3 + 0) q',
         # Snowflake returns [(1, 100)], binding the alias, where DuckDB binds the grouped column
         'select q.id, max(val) as "id" from (select id, val, id + 0 from t) q group by q.id having "id" > 50',
+        # Snowflake returns [(10, 100)], but the column id + 0 could be named like the alias in another case
+        'select g, max(val) as "id" from (select id, g, val, id + 0 from t) q group by g having "id" > 50',
     ],
 )
 def test_collision_beside_columns_whose_names_are_not_known_is_not_supported(
