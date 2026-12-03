@@ -400,6 +400,7 @@ class FakeSnowflakeCursor:
             .transform(lambda e: transforms.show_columns(e, self._conn.database, self._conn.schema), copy=False)
             .transform(lambda e: transforms.show_stages(e, self._conn.database, self._conn.schema), copy=False)
             .transform(lambda e: transforms.show_sequences(e, self._conn.database, self._conn.schema), copy=False)
+            .transform(lambda e: transforms.show_indexes(e, self._conn.database, self._conn.schema), copy=False)
             # TODO collapse into a single show_keys function
             .transform(lambda e: transforms.show_keys(e, self._conn.database, kind="PRIMARY"), copy=False)
             .transform(lambda e: transforms.show_keys(e, self._conn.database, kind="UNIQUE"), copy=False)

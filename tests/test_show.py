@@ -713,3 +713,92 @@ def test_show_warehouses(dcur: snowflake.connector.cursor.SnowflakeCursor):
         "owner_role_type",
         "resource_constraint",
     ]
+
+
+def _index(table: str, name: str, columns: str, schema: str = "SCHEMA1") -> dict:
+    return {
+        "created_on": datetime.datetime(1970, 1, 1, 0, 0, tzinfo=pytz.utc),
+        "name": name,
+        "kind": "KEY_VALUE_INDEX",
+        "is_unique": "Y",
+        "columns": columns,
+        "included_columns": "[]",
+        "status": "ACTIVE",
+        "table": table,
+        "database_name": "DB1",
+        "schema_name": schema,
+        "owner": "SYSADMIN",
+        "owner_role_type": "ROLE",
+        "status_info": None,
+    }
+
+
+def test_show_indexes_in_table(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int primary key, code varchar unique, name varchar)")
+    dcur.execute("create hybrid table other (id int primary key)")
+
+    dcur.execute("show indexes in table example")
+
+    assert dcur.fetchall() == [
+        _index("EXAMPLE", "SYS_INDEX_EXAMPLE_PRIMARY", "[ID]"),
+        _index("EXAMPLE", "SYS_INDEX_EXAMPLE_UNIQUE_CODE", "[CODE]"),
+    ]
+
+
+def test_show_indexes_multi_column_key(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int, version int, primary key (id, version))")
+
+    dcur.execute("show indexes in table example")
+
+    assert [row["columns"] for row in dcur.fetchall()] == ["[ID,VERSION]"]
+
+
+def test_show_indexes_unique_constraint_added_by_alter(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int primary key, code varchar)")
+    dcur.execute("alter table example add constraint example_code_uq unique (code)")
+
+    dcur.execute("show indexes in table example")
+
+    assert [row["columns"] for row in dcur.fetchall()] == ["[ID]", "[CODE]"]
+
+
+def test_show_indexes_qualified_table(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (code varchar primary key)")
+    dcur.execute("create schema other")
+    dcur.execute("create hybrid table other.example (id int primary key)")
+
+    dcur.execute('show indexes in table db1."OTHER".example')
+
+    assert dcur.fetchall() == [_index("EXAMPLE", "SYS_INDEX_EXAMPLE_PRIMARY", "[ID]", schema="OTHER")]
+
+
+def test_show_indexes_in_schema(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int primary key)")
+    dcur.execute("create schema other")
+    dcur.execute("create hybrid table other.example2 (id int primary key)")
+
+    dcur.execute("show indexes in schema other")
+
+    assert [row["table"] for row in dcur.fetchall()] == ["EXAMPLE2"]
+
+
+def test_show_indexes_defaults_to_current_database(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int primary key)")
+    dcur.execute("create database db2")
+    dcur.execute("create schema db2.schema2")
+    dcur.execute("create hybrid table db2.schema2.example2 (id int primary key)")
+    # create database switched the current database to db2
+    dcur.execute("use database db1")
+
+    dcur.execute("show indexes")
+    in_database = [row["table"] for row in dcur.fetchall()]
+    dcur.execute("show indexes in account")
+    in_account = [row["table"] for row in dcur.fetchall()]
+
+    assert in_database == ["EXAMPLE"]
+    assert in_account == ["EXAMPLE", "EXAMPLE2"]
+
+
+def test_show_indexes_like_not_implemented(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError, match="not implemented"):
+        dcur.execute("show indexes like '%example%'")

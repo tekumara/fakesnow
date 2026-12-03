@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 import sqlglot
@@ -295,6 +296,84 @@ def show_keys(
                 raise NotImplementedError(f"SHOW PRIMARY KEYS with {scope_kind}")
         return sqlglot.parse_one(statement)
     return expression
+
+
+_SHOW_INDEXES = re.compile(
+    r"\s*INDEXES(?:\s+IN\s+(ACCOUNT|DATABASE|SCHEMA|TABLE)(?:\s+(.+?))?)?\s*;?\s*", re.IGNORECASE
+)
+
+
+def show_indexes(expression: Expr, current_database: str | None, current_schema: str | None) -> Expr:
+    """Transform SHOW INDEXES to a query against the duckdb_constraints meta-table.
+
+    Primary key and unique constraints are listed as the indexes that back them on hybrid tables.
+
+    See https://docs.snowflake.com/en/sql-reference/sql/show-indexes
+    """
+    if not (
+        isinstance(expression, exp.Command)
+        and isinstance(expression.this, str)
+        and expression.this.upper() == "SHOW"
+        and isinstance(expression.expression, str)
+        and expression.expression.upper().lstrip().startswith("INDEXES")
+    ):
+        return expression
+
+    if not (match := _SHOW_INDEXES.fullmatch(expression.expression)):
+        raise NotImplementedError(expression.sql(dialect="snowflake"))
+    scope_kind = (match[1] or "DATABASE").upper()
+    parts = (
+        [
+            p.name if p.quoted else p.name.upper()
+            for p in exp.to_table(match[2], dialect="snowflake").parts
+            if isinstance(p, exp.Identifier)
+        ]
+        if match[2]
+        else []
+    )
+
+    catalog, schema, table = current_database, current_schema, None
+    if scope_kind == "ACCOUNT":
+        catalog = schema = None
+    elif scope_kind == "DATABASE":
+        catalog, schema = (parts or [current_database])[-1], None
+    elif scope_kind == "SCHEMA":
+        *db, schema = parts or [current_schema]
+        catalog = db[-1] if db else current_database
+    else:
+        if not parts:
+            raise ValueError("SHOW INDEXES IN TABLE requires a table")
+        *qualifiers, table = parts
+        schema = qualifiers[-1] if qualifiers else current_schema
+        catalog = qualifiers[-2] if len(qualifiers) > 1 else current_database
+
+    where = ["constraint_type IN ('PRIMARY KEY', 'UNIQUE')", "table_name NOT LIKE '_fs_%'"]
+    for column, value in (("database_name", catalog), ("schema_name", schema), ("table_name", table)):
+        if value:
+            where.append(f"{column} = {exp.Literal.string(value).sql(dialect='duckdb')}")
+
+    query = f"""
+        SELECT
+            to_timestamp(0)::timestamptz AS created_on,
+            CASE WHEN constraint_type = 'PRIMARY KEY' THEN 'SYS_INDEX_' || table_name || '_PRIMARY'
+                 ELSE 'SYS_INDEX_' || table_name || '_UNIQUE_' || array_to_string(constraint_column_names, '_')
+            END AS name,
+            'KEY_VALUE_INDEX' AS kind,
+            'Y' AS is_unique,
+            '[' || array_to_string(constraint_column_names, ',') || ']' AS columns,
+            '[]' AS included_columns,
+            'ACTIVE' AS status,
+            table_name AS "table",
+            database_name,
+            schema_name,
+            'SYSADMIN' AS owner,
+            'ROLE' AS owner_role_type,
+            NULL::VARCHAR AS status_info
+        FROM duckdb_constraints()
+        WHERE {" AND ".join(where)}
+        ORDER BY database_name, schema_name, table_name, constraint_type, name
+    """
+    return sqlglot.parse_one(query, read="duckdb")
 
 
 SQL_CREATE_VIEW_SHOW_PROCEDURES = """

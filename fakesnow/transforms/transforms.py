@@ -324,8 +324,8 @@ SELECT
     'COLUMN' AS "kind",
     CASE WHEN is_nullable = 'YES' THEN 'Y' ELSE 'N' END AS "null?",
     column_default AS "default",
-    'N' AS "primary key",
-    'N' AS "unique key",
+    ${key_flag_primary} AS "primary key",
+    ${key_flag_unique} AS "unique key",
     NULL::VARCHAR AS "check",
     NULL::VARCHAR AS "expression",
     NULL::VARCHAR AS "comment",
@@ -338,6 +338,15 @@ ORDER BY ordinal_position
 )
 
 
+def _key_flag(constraint_type: str) -> str:
+    """Y when the column is part of a constraint of this type, as DESCRIBE TABLE reports it."""
+    return f"""CASE WHEN EXISTS (
+        SELECT 1 FROM duckdb_constraints() c
+        WHERE c.database_name = table_catalog AND c.schema_name = table_schema AND c.table_name = table_name
+          AND c.constraint_type = '{constraint_type}' AND list_contains(c.constraint_column_names, column_name)
+    ) THEN 'Y' ELSE 'N' END"""
+
+
 def describe_table_sql(
     catalog: str | None,
     schema: str | None,
@@ -347,6 +356,8 @@ def describe_table_sql(
 ) -> str:
     return SQL_DESCRIBE_TABLE.substitute(
         source=source,
+        key_flag_primary=_key_flag("PRIMARY KEY"),
+        key_flag_unique=_key_flag("UNIQUE"),
         catalog=exp.Literal.string(catalog or "").sql(dialect="duckdb"),
         schema=exp.Literal.string(schema or "").sql(dialect="duckdb"),
         table=exp.Literal.string(table).sql(dialect="duckdb"),

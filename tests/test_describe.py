@@ -171,6 +171,51 @@ def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
     assert "002003 (42S02): Catalog Error: Table with name THIS_DOES_NOT_EXIST does not exist!" in str(excinfo.value)
 
 
+def test_describe_table_primary_key(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table example (id int primary key, name varchar)")
+
+    cur.execute("describe table example")
+
+    assert [(row[0], row[5]) for row in cur.fetchall()] == [("ID", "Y"), ("NAME", "N")]
+
+
+def test_describe_table_multi_column_primary_key(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table example (id int, version int, name varchar, primary key (id, version))")
+
+    cur.execute("describe table example")
+
+    assert [(row[0], row[5]) for row in cur.fetchall()] == [("ID", "Y"), ("VERSION", "Y"), ("NAME", "N")]
+
+
+def test_describe_table_unique_key(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table example (id int primary key, code varchar unique, name varchar)")
+
+    cur.execute("describe table example")
+
+    assert [(row[0], row[6]) for row in cur.fetchall()] == [("ID", "N"), ("CODE", "Y"), ("NAME", "N")]
+
+
+def test_describe_table_unique_key_added_by_alter(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table example (id int, code varchar)")
+    cur.execute("alter table example add constraint example_code_uq unique (code)")
+
+    cur.execute("describe table example")
+
+    assert [(row[0], row[6]) for row in cur.fetchall()] == [("ID", "N"), ("CODE", "Y")]
+
+
+def test_describe_table_keys_ignore_same_named_table_in_other_schema(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table example (id int, code varchar)")
+    cur.execute("create schema other")
+    cur.execute("create table other.example (id int primary key, code varchar unique)")
+
+    cur.execute("describe table schema1.example")
+
+    assert [(row[0], row[5], row[6]) for row in cur.fetchall()] == [("ID", "N", "N"), ("CODE", "N", "N")]
+
+
 def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """
