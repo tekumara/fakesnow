@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple, TypeVar
 
@@ -328,7 +329,8 @@ class ColumnCase(NamedTuple):
 ColumnsOf = Callable[[exp.Table], Sequence[str] | None]
 
 
-# a source's column names in order, with None for a column whose name isn't known, eg: a CTE's 3 + 0
+# a source's column names in order: "" for a column named by an expression's text, which can't be a plain
+# identifier, eg: a CTE's 3 + 0, and None for one whose name isn't known and may be, eg: CURRENT_DATE
 Names = list[str | None]
 # a query level's sources, by name, and each one's column names, or None when none of them are known
 Sources = dict[str, Names | None]
@@ -387,15 +389,25 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
 
 
 def _reads_a_missing_table(expression: Expr, columns_of: ColumnsOf) -> bool:
-    """Whether a statement names, anywhere, a table that doesn't exist: not a CTE, as Snowflake or DuckDB binds
-    the name, nor one of INFORMATION_SCHEMA's views."""
-    return any(
-        isinstance(table.this, exp.Identifier)
+    """Whether a statement reads a table that doesn't exist, which DuckDB then fails on: one that isn't a CTE,
+    as Snowflake or DuckDB binds the name, nor one of INFORMATION_SCHEMA's views, outside a CTE that DuckDB
+    doesn't read."""
+    missing = [
+        table
+        for table in expression.find_all(exp.Table)
+        if isinstance(table.this, exp.Identifier)
         and cte_named(table) is None
         and cte_named(table, duckdb=True) is None
         and not _is_information_schema_view(table)
         and columns_of(table) is None
-        for table in expression.find_all(exp.Table)
+    ]
+    if not missing:
+        return False
+    read = _reached_ctes(expression, _duckdb_reads)
+    return any(
+        (cte := next((node for node in _ancestors(table) if isinstance(node, exp.CTE)), None)) is None
+        or id(cte) in read
+        for table in missing
     )
 
 
@@ -406,30 +418,41 @@ def _shadowed(table: exp.Table) -> bool:
 
 
 def _ctes_named_around(table: exp.Table) -> list[exp.CTE]:
-    """The CTEs named exactly like a table reference in the WITHs around it, innermost first."""
-    with_clauses: dict[int, exp.With] = {}
-    for node in _ancestors(table):
-        with_ = node if isinstance(node, exp.With) else node.args.get("with_")
-        if isinstance(with_, exp.With):
-            with_clauses[id(with_)] = with_
-    return [cte for with_ in with_clauses.values() for cte in with_.expressions if cte.alias == table.name]
+    """The CTEs named exactly like a table reference that it can see, innermost first: in each WITH around it,
+    a CTE's definition sees the CTEs before it, and itself, and the query after the WITH sees them all, as
+    cte_named looks for them."""
+    found: list[exp.CTE] = []
+    child: Expr = table
+    node = table.parent
+    while node is not None:
+        if isinstance(node, exp.With) and isinstance(child, exp.CTE) and child.index is not None:
+            ctes = node.expressions[: child.index + 1]
+        elif isinstance(with_ := node.args.get("with_"), exp.With) and child is not with_:
+            ctes = with_.expressions
+        else:
+            ctes = []
+        found += [cte for cte in ctes if cte.alias == table.name]
+        child, node = node, node.parent
+    return found
 
 
 def _evaluated_ctes(expression: Expr, cte_of: Callable[[exp.Table], exp.CTE | None]) -> set[int]:
     """The CTEs, by id, that both Snowflake and DuckDB evaluate, so that a binding in them can change the answer.
-    Where they read different CTEs, eg: a nested CTE named like an enclosing one, which Snowflake reads, the
-    answer already differs, see cte_named."""
+    Where they read different CTEs, eg: a nested CTE named like an enclosing one, of which Snowflake reads the
+    outermost, the answer already differs, see cte_named."""
 
     def snowflake_reads(table: exp.Table) -> list[exp.CTE]:
         if (cte := cte_of(table)) is None:
             return []
+        # Snowflake reads the outermost CTE of a name that nested ones reuse
         named = _ctes_named_around(table)
-        return named[1:] if len(named) > 1 else [cte]
+        return [named[-1]] if len(named) > 1 else [cte]
 
-    def duckdb_reads(table: exp.Table) -> list[exp.CTE]:
-        return [cte] if (cte := cte_named(table, duckdb=True)) is not None else []
+    return _reached_ctes(expression, snowflake_reads) & _reached_ctes(expression, _duckdb_reads)
 
-    return _reached_ctes(expression, snowflake_reads) & _reached_ctes(expression, duckdb_reads)
+
+def _duckdb_reads(table: exp.Table) -> list[exp.CTE]:
+    return [cte] if (cte := cte_named(table, duckdb=True)) is not None else []
 
 
 def _reached_ctes(expression: Expr, reads_of: Callable[[exp.Table], list[exp.CTE]]) -> set[int]:
@@ -680,8 +703,8 @@ class _Core:
         return None
 
     def _output(self, select: exp.Select) -> Names | None:
-        """A core SELECT's output column names, with None for those that aren't known, eg: 3 + 0, or for any
-        number of them, from a star over unknown columns. None when it isn't a core SELECT."""
+        """A core SELECT's output column names, see Names, with None for any number of them from a star over
+        unknown columns. None when it isn't a core SELECT."""
         if (entries := self.entries(select)) is None:
             return None
         names: Names = []
@@ -717,12 +740,24 @@ def _star(item: Expr) -> exp.Star | None:
 
 def _projection_name(item: Expr) -> str | None:
     """The name of the column a select list item selects: its alias, or a column's name, also in parentheses,
-    eg: ("n"), or None for another expression, eg: 'a' or CAST(a AS INT), whose name isn't worked out."""
+    eg: ("n"). For another expression, whose name, its text, isn't worked out: "" where that can't be a plain
+    identifier, eg: id + 0, 'a' or f(x), else None, eg: CURRENT_DATE or TRUE."""
     if isinstance(item, exp.Alias):
         return item.alias
     while isinstance(item, exp.Paren):
         item = item.this
-    return item.name if isinstance(item, exp.Column) and isinstance(item.this, exp.Identifier) else None
+    if isinstance(item, exp.Column) and isinstance(item.this, exp.Identifier):
+        return item.name
+    return None if _PLAIN_IDENTIFIER.fullmatch(item.sql(dialect="snowflake")) else ""
+
+
+_PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def _may_be_named(names: Names, name: str) -> bool:
+    """Whether a column whose name isn't known may be named `name`: one that may be a plain identifier, or, for a
+    name that isn't one, any."""
+    return None in names or ("" in names and not _PLAIN_IDENTIFIER.fullmatch(name))
 
 
 def _miscased_column_list(expression: exp.Insert | exp.Copy, columns_of: ColumnsOf) -> ColumnCase | None:
@@ -807,17 +842,21 @@ def _judge(
             # a source with two columns named alike in different cases leaves DuckDB to pick one
             return ColumnCase(column, invalid=False) if _count_in_any_case(name, known) > 1 else None
         # a column whose name isn't known may be it
-        return ColumnCase(column, invalid=True) if _has_in_any_case(name, known) and None not in names else None
+        return (
+            ColumnCase(column, invalid=True)
+            if _has_in_any_case(name, known) and not _may_be_named(names, name)
+            else None
+        )
 
     alias_exact = name in aliases
     alias_similar = [alias for alias in aliases if fold_case(alias) == fold_case(name)]
     known = {key: _known(names or []) for key, names in sources.items()}
-    # a column whose name isn't known may bind it
+    # a column whose name isn't known, and may be a plain identifier, may be one DuckDB binds in another case
     unknown = any(names is None or None in names for names in sources.values())
     exact = [key for key, names in known.items() if name in names]
     similar = [key for key, names in known.items() if _has_in_any_case(name, names)]
     if not exact and not alias_exact:
-        if unknown:
+        if any(names is None or _may_be_named(names, name) for names in sources.values()):
             # not judged, unless DuckDB may bind a select alias in another case, where Snowflake binds a column
             # or fails
             other_case_alias = any(alias != name for alias in alias_similar)
@@ -968,7 +1007,7 @@ def _group_by_alias(column: exp.Column, select: exp.Select, core: _Core) -> tupl
     sources = [core.columns(entry) for entry in core.entries(select) or []]
     if any(_has_in_any_case(column.name, _known(names or [])) for names in sources):
         return True, None
-    if any(names is None or None in names for names in sources):
+    if any(names is None or _may_be_named(names, column.name) for names in sources):
         # a column whose name isn't known may be it
         return False, None
     if len(aliases) > 1:
@@ -1008,7 +1047,7 @@ def _projection(select: exp.Select, core: _Core) -> list[Expr | str | None]:
 
 
 def _known(names: Names) -> list[str]:
-    return [name for name in names if name is not None]
+    return [name for name in names if name]
 
 
 def _alike(left: str, right: str) -> bool:

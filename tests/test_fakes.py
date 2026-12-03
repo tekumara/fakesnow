@@ -1708,6 +1708,49 @@ def test_nested_cte_named_like_an_enclosing_one_is_not_judged(
     assert cur.execute(sql).fetchall() == [(1,)]
 
 
+def test_cte_declared_later_is_not_seen(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # B sees the enclosing A, not the A declared after it, so its column ID is the enclosing A's "id"
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(
+            'with a as (select 1 as "id") select * from '
+            "(with b as (select id from a), a as (select 2 as id) select * from b) q"
+        )
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+    assert "invalid identifier 'ID'" in str(excinfo.value)
+
+
+def test_cte_declared_later_beside_a_collision_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # fakesnow-specific: B reads the enclosing A, whose columns are "id" and ID: Snowflake returns [(1,)], DuckDB
+    # could bind either
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(
+            'with a as (select 2 as "id", 1 as id) select * from '
+            "(with b as (select a.id from a), a as (select 3 as id) select * from b) q"
+        )
+
+    assert "not implemented" in str(excinfo.value)
+
+
+def test_collision_in_a_cte_snowflake_does_not_read(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # Snowflake reads the outermost A from C, so the A with "id" and ID that B's own query reads is the only one
+    # DuckDB and Snowflake both read, and its column ID isn't a collision there
+    sql = (
+        'with a as (select 2 as id), b as (with a as (select q.id from (select 2 as id, 3 as "id") q), '
+        "c as (with a as (select 4 as id) select count(id) as n from a) select c.n, a.id from c, a) select n, id from b"
+    )
+    assert cur.execute(sql).fetchall() == [(1, 2)]
+
+
+def test_missing_table_in_an_unread_cte_leaves_columns_judged(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # fakesnow-specific: Snowflake fails with 002003 for the missing table, DuckDB doesn't read the CTE, and could
+    # bind either of "id" and ID
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute('with unused as (select 1 from nosuch) select q.id from (select 2 as "id", 1 as id) q')
+
+    assert "not implemented" in str(excinfo.value)
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -1963,12 +2006,29 @@ def test_having_column_grouped_in_other_forms_beside_an_alias_in_other_case(
 
 
 @pytest.mark.parametrize(
+    "sql,rows",
+    [
+        ("select val as total from (select 20 as val, 1) q order by total + 1", [(20,)]),
+        ("with agg as (select 1 as g, 20 + 0) select g as bucket from agg order by -bucket", [(1,)]),
+        # GROUP BY K names the alias of ID, as no column, named by its text, eg: 1, can be K
+        ('select id as k, max(val) as "id" from (select 1 as id, 10 as val, 1) q group by k having id > 0', [(1, 10)]),
+    ],
+)
+def test_alias_beside_a_column_named_by_an_expression(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+):
+    # an expression's column is named by its text, eg: 20 + 0, which can't be a plain identifier like the alias
+    assert cur.execute(sql).fetchall() == rows
+
+
+@pytest.mark.parametrize(
     "column,sql",
     [
         ('"id"', "select g, max(val) as id from t group by g having id > 50"),
         ("id", 'select g, max(val) as "id" from t group by g having "id" > 50'),
         ("id", 'select g, max(val) as "id" from t group by g having "id" + 1 > 50'),
         ("id", 'select g as k, max(val) as "id" from t group by k having "id" > 50'),
+        ("id", 'select g, max(val) as "id" from (select id, g, val, id + 0 from t) q group by g having "id" > 50'),
     ],
 )
 def test_having_alias_beside_an_ungrouped_column_in_other_case(
@@ -2039,8 +2099,6 @@ def test_having_column_or_alias_whose_grouping_differs_is_not_supported(
         'select q."id" from (select 1 as id, 2 as "id", 3 + 0) q',
         # Snowflake returns [(1, 100)], binding the alias, where DuckDB binds the grouped column
         'select q.id, max(val) as "id" from (select id, val, id + 0 from t) q group by q.id having "id" > 50',
-        # Snowflake returns [(10, 100)], but a column whose name isn't known could be one DuckDB binds
-        'select g, max(val) as "id" from (select id, g, val, id + 0 from t) q group by g having "id" > 50',
     ],
 )
 def test_collision_beside_columns_whose_names_are_not_known_is_not_supported(
