@@ -319,8 +319,9 @@ class ColumnCase(NamedTuple):
     # binds it to a column or alias that matches exactly, but DuckDB, which matches regardless of case,
     # could bind it to a different one.
     invalid: bool
-    # where an invalid column is, which decides Snowflake's error: "column", or "qualifier" for the qualifier
-    # of a t.*
+    # what it is, which decides Snowflake's error or the refusal: "column"; "qualifier" for the qualifier of
+    # a t.*; "ambiguous" for a select alias given more than once; or "cte" for a reference to a CTE name that
+    # nested CTEs reuse, which Snowflake and DuckDB bind to different CTEs
     kind: str = "column"
 
 
@@ -353,6 +354,8 @@ def miscased_column(expression: Expr, columns_of: ColumnsOf) -> ColumnCase | Non
         return None
 
     core = _Core(columns_of)
+    if (rebound := _rebound_cte(expression, core)) is not None:
+        return ColumnCase(rebound, invalid=False, kind="cte")
     for scope in traverse_scope(expression):
         select = scope.expression
         if _sees_outer_query(scope) or (entries := core.entries(select)) is None:
@@ -435,18 +438,34 @@ def _ctes_named_around(table: exp.Table) -> list[exp.CTE]:
 
 
 def _evaluated_ctes(expression: Expr, cte_of: Callable[[exp.Table], exp.CTE | None]) -> set[int]:
-    """The CTEs, by id, that both Snowflake and DuckDB evaluate, so that a binding in them can change the answer.
-    Where they read different CTEs, eg: a nested CTE named like an enclosing one, of which Snowflake reads the
-    outermost, the answer already differs, see cte_named."""
+    """The CTEs, by id, that Snowflake or DuckDB evaluates, so that a binding in them can change an answer."""
+    return _reached_ctes(expression, _snowflake_reads(cte_of)) | _reached_ctes(expression, _duckdb_reads)
 
-    def snowflake_reads(table: exp.Table) -> list[exp.CTE]:
+
+def _snowflake_reads(cte_of: Callable[[exp.Table], exp.CTE | None]) -> Callable[[exp.Table], list[exp.CTE]]:
+    def reads(table: exp.Table) -> list[exp.CTE]:
         if (cte := cte_of(table)) is None:
             return []
         # Snowflake reads the outermost CTE of a name that nested ones reuse
         named = _ctes_named_around(table)
         return [named[-1]] if len(named) > 1 else [cte]
 
-    return _reached_ctes(expression, snowflake_reads) & _reached_ctes(expression, _duckdb_reads)
+    return reads
+
+
+def _rebound_cte(expression: Expr, core: _Core) -> exp.Table | None:
+    """A reference, in a level Snowflake or DuckDB evaluates, to a CTE name that nested CTEs reuse, which
+    Snowflake binds to the outermost and DuckDB to the innermost it can see, so that their answers differ."""
+    evaluated: set[int] | None = None
+    for table in expression.find_all(exp.Table):
+        if len(named := _ctes_named_around(table)) < 2 or named[-1] is cte_named(table, duckdb=True):
+            continue
+        if evaluated is None:
+            evaluated = _evaluated_ctes(expression, core.cte)
+        owner = next((node for node in _ancestors(table) if isinstance(node, exp.CTE)), None)
+        if owner is None or id(owner) in evaluated:
+            return table
+    return None
 
 
 def _duckdb_reads(table: exp.Table) -> list[exp.CTE]:
@@ -676,8 +695,8 @@ class _Core:
         return False
 
     def evaluated(self, select: Expr, expression: Expr) -> bool:
-        """Whether Snowflake and DuckDB both evaluate a query level: it's in no CTE, or in one that a level they
-        evaluate reads. Snowflake compiles a CTE nothing reads, but doesn't run it."""
+        """Whether Snowflake or DuckDB evaluates a query level: it's in no CTE, or in one that a level it
+        evaluates reads. Snowflake compiles a CTE nothing reads, but doesn't run it."""
         if self._evaluated is None:
             self._evaluated = _evaluated_ctes(expression, self.cte)
         cte = next((node for node in [select, *_ancestors(select)] if isinstance(node, exp.CTE)), None)
@@ -838,6 +857,10 @@ def _judge(
     unknown = any(names is None or None in names for names in sources.values())
     exact = [key for key, names in known.items() if name in names]
     similar = [key for key, names in known.items() if _has_in_any_case(name, names)]
+    if aliases.count(name) > 1 and (ordering or (not exact and not unknown)):
+        # Snowflake binds an alias given more than once: in ORDER BY before a column, elsewhere where no column
+        # matches
+        return ColumnCase(column, invalid=True, kind="ambiguous")
     if not exact and not alias_exact:
         if unknown:
             # not judged, unless DuckDB may bind a select alias in another case, where Snowflake binds a column

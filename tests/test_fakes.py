@@ -1131,8 +1131,6 @@ def test_cte_reading_itself_beside_an_enclosing_cte_named_in_other_case_is_not_s
 @pytest.mark.parametrize(
     "sql,rows",
     [
-        # an enclosing CTE named exactly like it is read, as Snowflake does
-        ("with c as (select 10 as n) select * from (with c as (select n from c) select n from c)", [(10,)]),
         # D, which reads the table C, isn't evaluated
         ('with "c" as (select 1 as n), d as (select n from c) select 42', [(42,)]),
         (
@@ -1315,27 +1313,31 @@ def test_cte_reading_itself_beside_a_cte_differing_in_non_ascii_case_is_not_supp
 
 
 @pytest.mark.parametrize(
-    "sql,rows",
+    "sql",
     [
-        ("with c as (select 11 as n) select * from (with c as (select * from c) select * from c)", [(11,)]),
-        ("with c as (select 1 as id) select * from (with c as (select id from c) select id from c)", [(1,)]),
-        ("with c as (select 1 as id), d as (with c as (select id from c) select id from c) select * from d", [(1,)]),
-        (
-            "with c as (select 10 as id) select * from t_same where exists "
-            "(with c as (select id from c) select 1 from c where id = 10)",
-            [(99,)],
-        ),
+        # Snowflake returns [(11,)]
+        "with c as (select 11 as n) select * from (with c as (select * from c) select * from c)",
+        # Snowflake returns [(1,)]
+        "with c as (select 1 as id) select * from (with c as (select id from c) select id from c)",
+        "with c as (select 1 as id), d as (with c as (select id from c) select id from c) select * from d",
+        # Snowflake returns [(99,)]
+        "with c as (select 10 as id) select * from t_same where exists "
+        "(with c as (select id from c) select 1 from c where id = 10)",
     ],
 )
-def test_nested_cte_reading_an_enclosing_cte_of_its_name(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, rows: list
+def test_nested_cte_reading_an_enclosing_cte_of_its_name_is_not_supported(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
 ):
     cur.execute("create table t_same (id int)")
     cur.execute("insert into t_same values (99)")
     cur.execute("create table c (id int)")
 
-    # the nested C's definition reads the enclosing C, not the table C
-    assert cur.execute(sql).fetchall() == rows
+    # fakesnow-specific: the nested C's definition reads the enclosing C, not the table C, but the query after it
+    # reads the nested C in DuckDB and the outermost C in Snowflake, so their answers can differ
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "whose name a nested CTE reuses" in str(excinfo.value)
 
 
 @pytest.mark.xfail(
@@ -1689,23 +1691,31 @@ def test_column_beside_one_in_other_case_in_an_unused_cte(cur: snowflake.connect
 @pytest.mark.parametrize(
     "sql",
     [
+        # Snowflake returns [(1,)]
         'with a as (select 1 as id), b as (with a as (select 2 as "id") select count(id) as n from a) select n from b',
         'with a as (select 1 as id), b as (with a as (select 2 as "id") select count(a.id) as n from a) '
         "select n from b",
         'with a as (select 1 as id) select n from (with a as (select 2 as "id") select count(id) as n from a) q',
-        # Snowflake doesn't read the nested A, so which of its columns DuckDB binds isn't refused
         'with a as (select 1 as id), b as (with a as (select q.id from (select 2 as id, 3 as "id") q) '
         "select count(id) as n from a) select n from b",
-        # DuckDB doesn't read the enclosing A, so which of its columns it would bind isn't refused
         'with a as (select q.id from (select 1 as id, 2 as "id") q), b as (with a as (select 3 as id) '
         "select count(id) as n from a) select n from b",
+        # Snowflake returns [(10,)], from the outer C, as DuckDB does through the inner C, which reads it
+        "with c as (select 10 as n) select * from (with c as (select n from c) select n from c)",
+        # Snowflake plans Result 11, reading the outer C, where DuckDB reads the inner C and returns 12
+        "with c as (select 11 as n) select * from (with c as (select n + 1 as n from c) select * from c)",
+        # Snowflake plans Result 2, 2, reading the outermost A from B and C
+        'with a as (select 2 as id), b as (with a as (select q.id from (select 3 as "id", 2 as id) q), '
+        "c as (with a as (select 4 as id) select id as n from a) select c.n, a.id from c, a) select n, id from b",
     ],
 )
-def test_nested_cte_named_like_an_enclosing_one_is_not_judged(
-    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
-):
-    # Snowflake binds A to the enclosing CTE, DuckDB to the nested one, so their columns aren't judged
-    assert cur.execute(sql).fetchall() == [(1,)]
+def test_cte_name_a_nested_cte_reuses_is_not_supported(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    # fakesnow-specific: Snowflake reads the outermost CTE of a name that nested CTEs reuse, DuckDB the innermost
+    # one it can see, so their answers can differ
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert "whose name a nested CTE reuses" in str(excinfo.value)
 
 
 def test_cte_declared_later_is_not_seen(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1730,16 +1740,6 @@ def test_cte_declared_later_beside_a_collision_is_not_supported(cur: snowflake.c
         )
 
     assert "not implemented" in str(excinfo.value)
-
-
-def test_collision_in_a_cte_snowflake_does_not_read(cur: snowflake.connector.cursor.SnowflakeCursor):
-    # Snowflake reads the outermost A from C, so the A with "id" and ID that B's own query reads is the only one
-    # DuckDB and Snowflake both read, and its column ID isn't a collision there
-    sql = (
-        'with a as (select 2 as id), b as (with a as (select q.id from (select 2 as id, 3 as "id") q), '
-        "c as (with a as (select 4 as id) select count(id) as n from a) select c.n, a.id from c, a) select n, id from b"
-    )
-    assert cur.execute(sql).fetchall() == [(1, 2)]
 
 
 def test_missing_table_in_an_unread_cte_leaves_columns_judged(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1977,6 +1977,26 @@ def test_having_qualify_and_order_by_column_beside_an_alias_in_other_case(
 @pytest.mark.parametrize(
     "sql",
     [
+        "select 1 as x, 2 as x from (select 3 as x) t order by x",
+        "select 1 as x, 2 as x from (select 3 as x) t order by x + 0",
+        "select 1 as x, 2 as x from (select 3 as y) t where x > 0",
+        "select 1 as x, 2 as x from (select 3 as y) t group by x",
+        "select max(y) as x, min(y) as x from (select 3 as y) t having x > 0",
+        'select y as x, y as x, max(y) as "id" from (select 3 as y) t group by x having x > 0',
+    ],
+)
+def test_select_alias_given_twice_is_ambiguous(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    # Snowflake binds the alias in ORDER BY before a column, and elsewhere where no column matches
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(sql)
+
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2028, "42601")
+    assert "SQL compilation error:\nambiguous column name 'X'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
         # Snowflake returns [(1,), (2,)]
         'select id as "id" from t order by id',
         # Snowflake returns [(1, 10), (2, 20)], or 002028 ambiguous column name where the aliases repeat
@@ -2116,8 +2136,6 @@ def test_having_alias_beside_an_ungrouped_column_without_group_by(
         'select id, max(val) as "id" from t group by id having "id" > 50',
         # which columns GROUP BY ALL groups by isn't worked out: Snowflake returns [(1, 100)]
         'select id, max(val) as "id" from t group by all having "id" > 50',
-        # which K is grouped by isn't worked out: Snowflake fails with 002028 ambiguous column name 'K'
-        'select g as k, g as k, max(val) as "id" from t group by k having id > 50',
     ],
 )
 def test_having_column_or_alias_whose_grouping_differs_is_not_supported(

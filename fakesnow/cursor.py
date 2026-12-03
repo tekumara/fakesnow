@@ -459,6 +459,9 @@ class FakeSnowflakeCursor:
 
         if found := checks.miscased_column(expression, columns_of):
             name = found.column.sql(dialect="snowflake")
+            if found.kind == "cte":
+                # Snowflake binds a CTE name that nested CTEs reuse to the outermost, DuckDB to the innermost
+                raise NotImplementedError(f"reading CTE {name}, whose name a nested CTE reuses,")
             if not found.invalid:
                 # Snowflake binds it exactly, where DuckDB matches regardless of case, so it would bind elsewhere
                 raise NotImplementedError(
@@ -473,6 +476,8 @@ class FakeSnowflakeCursor:
                     if isinstance(part := column.args.get(key), exp.Identifier)
                 )
                 msg, errno, sqlstate = f"Object '{qualifier}' does not exist or not authorized.", 2001, "02000"
+            elif found.kind == "ambiguous":
+                msg, errno, sqlstate = f"ambiguous column name '{column.name}'", 2028, "42601"
             else:
                 msg, errno, sqlstate = f"invalid identifier '{name}'", 904, "42000"
             raise snowflake.connector.errors.ProgrammingError(
