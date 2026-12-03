@@ -29,7 +29,7 @@ from fakesnow.expr import normalise_ident
 from fakesnow.fakes import FakeSnowflakeConnection
 from fakesnow.instance import FakeSnow
 from fakesnow.rowtype import ColumnInfo, describe_as_rowtype
-from fakesnow.sql_api import SqlApi
+from fakesnow.sql_api import SqlApi, to_json_rows
 from fakesnow.statement_type import DML_TYPE_IDS, statement_type_id
 from fakesnow.transforms import SERVER_VERSION, stage
 
@@ -45,6 +45,8 @@ class ServerSession:
     # JDBC can request upload URLs concurrently on one connection. DuckDB cannot
     # execute multiple statements concurrently on that connection.
     query_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Snowflake returns JSON results to clients that can't read Arrow, eg: the Node.js connector
+    json_results: bool = False
 
 
 shared_fs = FakeSnow()
@@ -89,7 +91,10 @@ async def login_request(request: Request) -> JSONResponse:
         fs = shared_fs
     token = secrets.token_urlsafe(32)
     logger.info(f"Session login {database=} {schema=} {nop_regexes=}")
-    sessions[token] = ServerSession(fs.connect(database, schema, nop_regexes=nop_regexes, autocommit=autocommit))
+    sessions[token] = ServerSession(
+        fs.connect(database, schema, nop_regexes=nop_regexes, autocommit=autocommit),
+        json_results=body_json["data"].get("CLIENT_APP_ID") == "JavaScript",
+    )
     return JSONResponse(
         {
             "data": {
@@ -123,12 +128,13 @@ async def query_request(request: Request) -> JSONResponse:
     try:
         session = to_session(to_token(request))
         async with session.query_lock:
-            return await _query_request(request, session.conn)
+            return await _query_request(request, session)
     except ServerError as e:
         return e.response()
 
 
-async def _query_request(request: Request, conn: FakeSnowflakeConnection) -> JSONResponse:
+async def _query_request(request: Request, session: ServerSession) -> JSONResponse:
+    conn = session.conn
     body = await request.body()
     if request.headers.get("Content-Encoding") == "gzip":
         body = gzip.decompress(body)
@@ -189,7 +195,7 @@ async def _query_request(request: Request, conn: FakeSnowflakeConnection) -> JSO
         assert sfqid
         cached = conn.results_cache[sfqid]
         metadata = QueryResultMetadata(type_id, batch_rowcount if batch is not None else None)
-        response = query_result_response(conn, sfqid, cached, metadata)
+        response = query_result_response(conn, sfqid, cached, metadata, json_results=session.json_results)
 
     except (snowflake.connector.errors.ProgrammingError, snowflake.connector.errors.OperationalError) as e:
         logger.info(f"{sql_text=} {type(e).__name__} {e}")
@@ -218,7 +224,11 @@ async def _query_request(request: Request, conn: FakeSnowflakeConnection) -> JSO
 
 
 def query_result_response(
-    conn: FakeSnowflakeConnection, sfqid: str, cached: CachedQueryResult, metadata: QueryResultMetadata
+    conn: FakeSnowflakeConnection,
+    sfqid: str,
+    cached: CachedQueryResult,
+    metadata: QueryResultMetadata,
+    json_results: bool = False,
 ) -> JSONResponse:
     arrow_table = cached.table
     rowtype = cached.rowtype()
@@ -235,18 +245,26 @@ def query_result_response(
                 for row in zip(*[c.to_pylist() for c in arrow_table.columns], strict=True)
             ],
         }
+    elif arrow_table and json_results:
+        result = {"queryResultFormat": "json", "rowset": to_json_rows(arrow_table, rowtype, nullable=True)}
+    elif json_results:
+        result = {"queryResultFormat": "json", "rowset": []}
     elif arrow_table:
         batch_bytes = to_ipc(to_sf(arrow_table, rowtype))
         result = {"queryResultFormat": "arrow", "rowsetBase64": b64encode(batch_bytes).decode("utf-8")}
     else:
         result = {"queryResultFormat": "arrow", "rowsetBase64": ""}
 
+    total = 1 if batch_rowcount is not None else arrow_table.num_rows if arrow_table else 0
     return JSONResponse(
         {
             "data": {
                 "parameters": [{"name": "TIMEZONE", "value": "Etc/UTC"}],
                 "rowtype": rowtype,
-                "total": 1 if batch_rowcount is not None else arrow_table.num_rows if arrow_table else 0,
+                "total": total,
+                # results are never chunked, so every row is returned inline. The Node.js connector
+                # waits forever for rows when this is missing.
+                "returned": total,
                 "queryId": sfqid,
                 "statementTypeId": metadata.type_id,
                 "finalDatabaseName": conn.database,
@@ -260,12 +278,13 @@ def query_result_response(
 
 def query_result(request: Request) -> JSONResponse:
     try:
-        conn = to_conn(to_token(request))
+        session = to_session(to_token(request))
+        conn = session.conn
         sfqid = request.path_params["sfqid"]
         cached = conn.results_cache.get(sfqid)
         if cached is None or cached.metadata is None:
             raise ServerError(status_code=404, code="000709", message=f"Statement {sfqid} not found")
-        return query_result_response(conn, sfqid, cached, cached.metadata)
+        return query_result_response(conn, sfqid, cached, cached.metadata, json_results=session.json_results)
     except ServerError as e:
         return e.response()
 

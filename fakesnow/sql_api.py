@@ -247,7 +247,7 @@ class SqlApi:
             assert sfqid
             result = connection.results_cache[sfqid]
             rowtype = result.rowtype()
-            rows = _rows(result.table, rowtype, nullable)
+            rows = to_json_rows(result.table, rowtype, nullable)
             partitions = [rows[i : i + PARTITION_ROWS] for i in range(0, len(rows), PARTITION_ROWS)] or [[]]
             partition_info = [{"rowCount": len(part), "uncompressedSize": 0} for part in partitions]
             metadata = {
@@ -333,7 +333,8 @@ def _json_bytes(value: dict[str, Any]) -> bytes:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
 
-def _rows(table: pa.Table, rowtype: list[ColumnInfo], nullable: bool) -> list[list[str | None]]:
+def to_json_rows(table: pa.Table, rowtype: list[ColumnInfo], nullable: bool) -> list[list[str | None]]:
+    """Format rows as Snowflake's JSON result format, ie: every value as a string."""
     columns = [column.to_pylist() for column in table.columns]
     result: list[list[str | None]] = []
     for index in range(table.num_rows):
