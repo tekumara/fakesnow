@@ -43,6 +43,7 @@ from fakesnow.transforms import (
     split,
     tag,
     timestamp_ntz,
+    to_char_tz_offset,
     to_date,
     to_decimal,
     to_timestamp,
@@ -854,6 +855,18 @@ def test_try_to_decimal() -> None:
     assert (
         sqlglot.parse_one("SELECT try_to_decimal('1.245',10,2)", read="snowflake").transform(to_decimal).sql()
         == "SELECT TRY_CAST('1.245' AS DECIMAL(10, 2))"
+    )
+
+
+def test_to_char_tz_offset() -> None:
+    assert (
+        sqlglot.parse_one(
+            "SELECT TO_VARCHAR(CONVERT_TIMEZONE('America/New_York', ts), 'HH24:MI TZH:TZM')", read="snowflake"
+        )
+        .transform(to_char_tz_offset)
+        .sql(dialect="duckdb")
+        == "SELECT STRFTIME(CAST(ts AS TIMESTAMPTZ) AT TIME ZONE 'America/New_York', '%H:%M ') || "
+        "_FS_TZ_OFFSET(CAST(ts AS TIMESTAMPTZ), 'America/New_York', ':')"
     )
 
 
