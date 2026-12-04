@@ -371,6 +371,7 @@ class FakeSnowflakeCursor:
             .transform(transforms.sequence_nextval, copy=False)
             .transform(transforms.values_columns, copy=False)
             .transform(transforms.to_date, copy=False)
+            .transform(transforms.to_char_tz_offset, copy=False)
             .transform(transforms.timestamp_offsets, copy=False)
             .transform(transforms.to_decimal, copy=False)
             .transform(transforms.to_timestamp, copy=False)
