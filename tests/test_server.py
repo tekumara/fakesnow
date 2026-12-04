@@ -5,7 +5,6 @@ import datetime
 import gzip
 import os
 import tempfile
-from base64 import b64decode
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -15,7 +14,6 @@ from typing import Protocol
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
 import pytest
 import pytz
 import requests
@@ -293,6 +291,54 @@ def test_server_query_reports_output_format_parameters(server_query: ServerQuery
     assert params["TIMESTAMP_NTZ_OUTPUT_FORMAT"] == "YYYY-MM-DD HH24:MI:SS.FF3"
 
 
+@pytest.mark.parametrize(
+    ("client_app_id", "client_app_version", "session_parameters", "expected_format"),
+    [
+        ("PythonConnector", None, {}, "arrow"),
+        ("JDBC", None, {}, "arrow"),
+        ("Go", None, {}, "arrow"),
+        ("ODBC", None, {}, "arrow"),
+        ("PythonConnector", "5.2.0", {"PYTHON_CONNECTOR_QUERY_RESULT_FORMAT": "json"}, "json"),
+        ("PythonConnector", "5.2.0", {"QUERY_RESULT_FORMAT": "JSON"}, "arrow"),
+        ("Go", "2.4.0", {"GO_QUERY_RESULT_FORMAT": "JSON"}, "json"),
+        (".NET", "6.5.0", {}, "json"),
+        (".NET", "6.5.0", {"DOTNET_QUERY_RESULT_FORMAT": "ARROW"}, "arrow"),
+        (".NET", "2.1.2", {"DOTNET_QUERY_RESULT_FORMAT": "ARROW"}, "json"),
+        (".NET", None, {"DOTNET_QUERY_RESULT_FORMAT": "ARROW"}, "json"),
+        ("JavaScript", "3.4.1", {}, "json"),
+        ("JavaScript", "3.4.1", {"JS_QUERY_RESULT_FORMAT": "ARROW"}, "json"),
+        ("JavaScript", "4.0.0-beta.0", {}, "arrow"),
+        ("JavaScript", "4.0.0", {"JS_QUERY_RESULT_FORMAT": "JSON"}, "json"),
+        ("PHP_PDO", "3.0.0", {}, "json"),
+        (None, None, {}, "json"),
+    ],
+)
+def test_server_query_result_format_selection(
+    server: dict,
+    client_app_id: str | None,
+    client_app_version: str | None,
+    session_parameters: dict[str, str],
+    expected_format: str,
+) -> None:
+    base_url = f"http://{server['host']}:{server['port']}"
+    login_data: dict = {"SESSION_PARAMETERS": server["session_parameters"] | session_parameters}
+    if client_app_id is not None:
+        login_data["CLIENT_APP_ID"] = client_app_id
+    if client_app_version is not None:
+        login_data["CLIENT_APP_VERSION"] = client_app_version
+    login = requests.post(f"{base_url}/session/v1/login-request", json={"data": login_data}, timeout=5)
+    login.raise_for_status()
+    headers = {"Authorization": 'Snowflake Token="' + login.json()["data"]["token"] + '"'}
+    try:
+        response = requests.post(
+            f"{base_url}/queries/v1/query-request", headers=headers, json={"sqlText": "select 1 as a"}, timeout=5
+        )
+        response.raise_for_status()
+        assert response.json()["data"]["queryResultFormat"] == expected_format
+    finally:
+        requests.post(f"{base_url}/session?delete=true", headers=headers, timeout=5).raise_for_status()
+
+
 def test_server_executemany_qmark(server: dict) -> None:
     with (
         snowflake.connector.connect(**server, database="db1", schema="schema1", paramstyle="qmark") as conn,
@@ -325,8 +371,8 @@ def test_server_result_scan_of_array_binding_returns_aggregate_count(server_quer
 
     scan = server_query(f"select * from table(result_scan('{original['data']['queryId']}'))")
     assert scan["success"]
-    table = pa.ipc.open_stream(b64decode(scan["data"]["rowsetBase64"])).read_all()
-    assert table.to_pylist() == [{"number of rows inserted": 3}]
+    assert [col["name"] for col in scan["data"]["rowtype"]] == ["number of rows inserted"]
+    assert scan["data"]["rowset"] == [["3"]]
 
 
 def test_server_merge_response_total(server_query: ServerQuery) -> None:
@@ -624,8 +670,8 @@ def test_server_put_presigned_url(server_query: ServerQuery, user_agent: str, fi
     assert uploaded.status_code == 200
 
     listed = server_query("LIST @presigned_stage")
-    table = pa.ipc.open_stream(b64decode(listed["data"]["rowsetBase64"])).read_all()
-    assert [row["name"] for row in table.to_pylist()] == [f"presigned_stage/{filename}"]
+    assert listed["data"]["rowtype"][0]["name"] == "name"
+    assert [row[0] for row in listed["data"]["rowset"]] == [f"presigned_stage/{filename}"]
 
 
 @pytest.mark.parametrize(

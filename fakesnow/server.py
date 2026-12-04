@@ -6,6 +6,7 @@ import gzip
 import json
 import logging
 import os
+import re
 import secrets
 from base64 import b64encode
 from dataclasses import dataclass, field
@@ -39,14 +40,40 @@ logger.handlers = logging.getLogger("uvicorn").handlers
 logger.setLevel(logging.INFO)
 
 
+# Clients that support Arrow results: CLIENT_APP_ID -> (session parameter, default, minimum Arrow version).
+# Other clients (eg: PHP_PDO or omitted CLIENT_APP_ID) always receive JSON.
+_ARROW_CLIENTS: dict[str, tuple[str, str, tuple[int, int, int] | None]] = {
+    "PythonConnector": ("PYTHON_CONNECTOR_QUERY_RESULT_FORMAT", "ARROW", None),
+    "JDBC": ("JDBC_QUERY_RESULT_FORMAT", "ARROW", None),
+    "Go": ("GO_QUERY_RESULT_FORMAT", "ARROW", None),
+    "ODBC": ("ODBC_QUERY_RESULT_FORMAT", "ARROW", None),
+    ".NET": ("DOTNET_QUERY_RESULT_FORMAT", "JSON", (2, 1, 3)),
+    "JavaScript": ("JS_QUERY_RESULT_FORMAT", "ARROW", (4, 0, 0)),
+}
+
+
+def _parse_version(version: object) -> tuple[int, int, int] | None:
+    if not isinstance(version, str) or not (m := re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", version)):
+        return None
+    return (int(m[1]), int(m[2]), int(m[3] or 0))
+
+
+def _use_json_results(data: dict[str, Any], session_params: dict[str, Any]) -> bool:
+    if not (rule := _ARROW_CLIENTS.get(data.get("CLIENT_APP_ID") or "")):
+        return True
+    param, default, min_version = rule
+    if min_version and ((ver := _parse_version(data.get("CLIENT_APP_VERSION"))) is None or ver < min_version):
+        return True
+    return str(session_params.get(param) or default).upper() != "ARROW"
+
+
 @dataclass
 class ServerSession:
     conn: FakeSnowflakeConnection
     # JDBC can request upload URLs concurrently on one connection. DuckDB cannot
     # execute multiple statements concurrently on that connection.
     query_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # Snowflake returns JSON results to clients that can't read Arrow, eg: the Node.js connector
-    json_results: bool = False
+    json_results: bool = True
 
 
 shared_fs = FakeSnow()
@@ -93,7 +120,7 @@ async def login_request(request: Request) -> JSONResponse:
     logger.info(f"Session login {database=} {schema=} {nop_regexes=}")
     sessions[token] = ServerSession(
         fs.connect(database, schema, nop_regexes=nop_regexes, autocommit=autocommit),
-        json_results=body_json["data"].get("CLIENT_APP_ID") == "JavaScript",
+        json_results=_use_json_results(body_json["data"], session_params),
     )
     return JSONResponse(
         {
