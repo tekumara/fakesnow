@@ -227,10 +227,10 @@ def _node_query(server: dict, sql: str) -> dict:
 
 def test_server_node_connector_gets_json_results(server: dict) -> None:
     # the Node.js connector can't read Arrow, so Snowflake sends it rows as JSON strings
-    data = _node_query(server, "select 1 as a, 'x' as b, null as c, true as d")
+    data = _node_query(server, "select 1 as a, 'x' as b, null as c, true as d, false as e")
 
     assert data["queryResultFormat"] == "json"
-    assert data["rowset"] == [["1", "x", None, "true"]]
+    assert data["rowset"] == [["1", "x", None, "1", "0"]]
 
 
 def test_server_node_connector_gets_json_for_empty_results(server: dict) -> None:

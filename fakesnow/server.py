@@ -246,7 +246,10 @@ def query_result_response(
             ],
         }
     elif arrow_table and json_results:
-        result = {"queryResultFormat": "json", "rowset": to_json_rows(arrow_table, rowtype, nullable=True)}
+        result = {
+            "queryResultFormat": "json",
+            "rowset": to_json_rows(arrow_table, rowtype, nullable=True, bool_as_int=True),
+        }
     elif json_results:
         result = {"queryResultFormat": "json", "rowset": []}
     elif arrow_table:

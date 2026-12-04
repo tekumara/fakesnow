@@ -333,7 +333,9 @@ def _json_bytes(value: dict[str, Any]) -> bytes:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
 
 
-def to_json_rows(table: pa.Table, rowtype: list[ColumnInfo], nullable: bool) -> list[list[str | None]]:
+def to_json_rows(
+    table: pa.Table, rowtype: list[ColumnInfo], nullable: bool = True, *, bool_as_int: bool = False
+) -> list[list[str | None]]:
     """Format rows as Snowflake's JSON result format, ie: every value as a string."""
     columns = [column.to_pylist() for column in table.columns]
     result: list[list[str | None]] = []
@@ -344,7 +346,7 @@ def to_json_rows(table: pa.Table, rowtype: list[ColumnInfo], nullable: bool) -> 
             if value is None:
                 row.append(None if nullable else "null")
             elif info["type"] == "boolean":
-                row.append(str(value).lower())
+                row.append(("1" if value else "0") if bool_as_int else str(value).lower())
             elif info["type"] == "binary":
                 row.append(value.hex().upper())
             elif info["type"] == "date":
