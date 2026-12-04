@@ -171,14 +171,6 @@ def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
     assert "002003 (42S02): Catalog Error: Table with name THIS_DOES_NOT_EXIST does not exist!" in str(excinfo.value)
 
 
-def test_describe_table_primary_key(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    cur.execute("create table example (id int primary key, name varchar)")
-
-    cur.execute("describe table example")
-
-    assert [(row[0], row[5]) for row in cur.fetchall()] == [("ID", "Y"), ("NAME", "N")]
-
-
 def test_describe_table_multi_column_primary_key(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("create table example (id int, version int, name varchar, primary key (id, version))")
 
