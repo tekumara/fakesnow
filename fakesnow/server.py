@@ -195,7 +195,7 @@ async def _query_request(request: Request, session: ServerSession) -> JSONRespon
         assert sfqid
         cached = conn.results_cache[sfqid]
         metadata = QueryResultMetadata(type_id, batch_rowcount if batch is not None else None)
-        response = query_result_response(conn, sfqid, cached, metadata, json_results=session.json_results)
+        response = query_result_response(session, sfqid, cached, metadata)
 
     except (snowflake.connector.errors.ProgrammingError, snowflake.connector.errors.OperationalError) as e:
         logger.info(f"{sql_text=} {type(e).__name__} {e}")
@@ -224,11 +224,10 @@ async def _query_request(request: Request, session: ServerSession) -> JSONRespon
 
 
 def query_result_response(
-    conn: FakeSnowflakeConnection,
+    session: ServerSession,
     sfqid: str,
     cached: CachedQueryResult,
     metadata: QueryResultMetadata,
-    json_results: bool = False,
 ) -> JSONResponse:
     arrow_table = cached.table
     rowtype = cached.rowtype()
@@ -236,29 +235,16 @@ def query_result_response(
     if batch_rowcount is not None and arrow_table and metadata.type_id in DML_TYPE_IDS:
         # the batch ran as multiple statements, but the client sent one, so report the total
         result: dict[str, Any] = {"queryResultFormat": "json", "rowset": [[str(batch_rowcount)]]}
-    elif arrow_table and metadata.type_id in DML_TYPE_IDS:
+    elif session.json_results or metadata.type_id in DML_TYPE_IDS:
         # DML results are returned as json, because clients read the affected row counts from rowset.
-        result = {
-            "queryResultFormat": "json",
-            "rowset": [
-                [None if v is None else str(v) for v in row]
-                for row in zip(*[c.to_pylist() for c in arrow_table.columns], strict=True)
-            ],
-        }
-    elif arrow_table and json_results:
-        result = {
-            "queryResultFormat": "json",
-            "rowset": to_json_rows(arrow_table, rowtype, nullable=True, bool_as_int=True),
-        }
-    elif json_results:
-        result = {"queryResultFormat": "json", "rowset": []}
+        result = {"queryResultFormat": "json", "rowset": to_json_rows(arrow_table, rowtype, bool_as_int=True)}
     elif arrow_table:
         batch_bytes = to_ipc(to_sf(arrow_table, rowtype))
         result = {"queryResultFormat": "arrow", "rowsetBase64": b64encode(batch_bytes).decode("utf-8")}
     else:
         result = {"queryResultFormat": "arrow", "rowsetBase64": ""}
 
-    total = 1 if batch_rowcount is not None else arrow_table.num_rows if arrow_table else 0
+    total = 1 if batch_rowcount is not None else arrow_table.num_rows
     return JSONResponse(
         {
             "data": {
@@ -270,8 +256,8 @@ def query_result_response(
                 "returned": total,
                 "queryId": sfqid,
                 "statementTypeId": metadata.type_id,
-                "finalDatabaseName": conn.database,
-                "finalSchemaName": conn.schema,
+                "finalDatabaseName": session.conn.database,
+                "finalSchemaName": session.conn.schema,
                 **result,
             },
             "success": True,
@@ -282,12 +268,11 @@ def query_result_response(
 def query_result(request: Request) -> JSONResponse:
     try:
         session = to_session(to_token(request))
-        conn = session.conn
         sfqid = request.path_params["sfqid"]
-        cached = conn.results_cache.get(sfqid)
+        cached = session.conn.results_cache.get(sfqid)
         if cached is None or cached.metadata is None:
             raise ServerError(status_code=404, code="000709", message=f"Statement {sfqid} not found")
-        return query_result_response(conn, sfqid, cached, cached.metadata, json_results=session.json_results)
+        return query_result_response(session, sfqid, cached, cached.metadata)
     except ServerError as e:
         return e.response()
 
