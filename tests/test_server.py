@@ -260,6 +260,21 @@ def test_server_node_connector_gets_json_when_fetching_result(node_session: tupl
     assert data["rowset"] == [["1"]]
 
 
+def test_server_node_connector_gets_json_for_describe_only(node_session: tuple[str, dict[str, str]]) -> None:
+    base_url, headers = node_session
+    response = requests.post(
+        f"{base_url}/queries/v1/query-request",
+        headers=headers,
+        json={"sqlText": "select 1 as a", "describeOnly": True},
+        timeout=5,
+    )
+    response.raise_for_status()
+    data = response.json()["data"]
+
+    assert data["queryResultFormat"] == "json"
+    assert data["rowset"] == []
+
+
 def test_server_query_reports_returned_rows(server_query: ServerQuery) -> None:
     # the Node.js connector reads the inline row count from returned and never completes without it
     data = server_query("select * from (values (1), (2)) as t(a)")["data"]

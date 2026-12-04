@@ -176,7 +176,7 @@ async def _query_request(request: Request, session: ServerSession) -> JSONRespon
             body_json.get("describeOnly")
             and (described := await run_in_threadpool(cur._describe_only, sql_text)) is not None  # noqa: SLF001
         ):
-            return describe_only_response(conn, cur, describe_as_rowtype(described), expr, type_id)
+            return describe_only_response(session, cur, describe_as_rowtype(described), expr, type_id)
         # Statements without a describe-only shortcut are described by executing them.
 
         # only a single sql statement is sent at a time by the python snowflake connector
@@ -358,7 +358,7 @@ async def bucket_upload(request: Request) -> Response:
 
 
 def describe_only_response(
-    conn: FakeSnowflakeConnection,
+    session: ServerSession,
     cur: FakeSnowflakeCursor,
     rowtype: list[ColumnInfo],
     expr: Expr,
@@ -369,7 +369,7 @@ def describe_only_response(
     # snowflake returns json for everything but a query
     result = (
         {"queryResultFormat": "arrow", "rowsetBase64": ""}
-        if type_id == statement_type.SELECT
+        if type_id == statement_type.SELECT and not session.json_results
         else {"queryResultFormat": "json", "rowset": []}
     )
     return JSONResponse(
@@ -384,8 +384,8 @@ def describe_only_response(
                 # clients read this to decide whether they can send the batch as an array binding.
                 # snowflake only supports it for inserts.
                 "arrayBindSupported": type_id == statement_type.INSERT,
-                "finalDatabaseName": conn.database,
-                "finalSchemaName": conn.schema,
+                "finalDatabaseName": session.conn.database,
+                "finalSchemaName": session.conn.schema,
                 **result,
             },
             "success": True,
