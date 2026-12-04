@@ -274,6 +274,7 @@ class SessionCatalog:
                 t.schema,
                 t.table,
                 source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}",
+                constraint_target=(TEMP_CATALOG, TEMP_SCHEMA, t.physical_name),
             )
         return bound.expression.transform(lambda e: describe_table(e, current_database, current_schema)).sql(
             dialect="duckdb"

@@ -216,6 +216,18 @@ def test_describe_table_keys_ignore_same_named_table_in_other_schema(
     assert [(row[0], row[5], row[6]) for row in cur.fetchall()] == [("ID", "N", "N"), ("CODE", "N", "N")]
 
 
+def test_describe_table_temporary_table_keys(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create temporary table example (id int primary key, code varchar unique, name varchar)")
+
+    cur.execute("describe table example")
+
+    assert [(row[0], row[5], row[6]) for row in cur.fetchall()] == [
+        ("ID", "Y", "N"),
+        ("CODE", "N", "Y"),
+        ("NAME", "N", "N"),
+    ]
+
+
 def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """
