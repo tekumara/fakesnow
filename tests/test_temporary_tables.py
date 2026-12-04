@@ -588,3 +588,105 @@ def test_temporary_view_isolated_between_sessions(_fakesnow: None) -> None:
         cur2.execute("SELECT v FROM sess_v")
         assert cur1.fetchall() == [(1,)]
         assert cur2.fetchall() == [(2,)]
+
+
+def test_unquoted_name_reads_temporary_table_not_quoted_lower_case_permanent_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TABLE "case_shadow_t" (src VARCHAR)')
+    cur.execute("CREATE TEMP TABLE case_shadow_t (src VARCHAR)")
+    cur.execute("INSERT INTO case_shadow_t VALUES ('temp')")
+
+    cur.execute("SELECT src FROM case_shadow_t")
+    assert cur.fetchall() == [("temp",)]
+
+
+def test_unqualified_lookup_falls_back_to_public_past_table_named_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE SCHEMA db1.public")
+    cur.execute("CREATE TABLE db1.public.case_fallback_t (src VARCHAR)")
+    cur.execute("INSERT INTO db1.public.case_fallback_t VALUES ('public')")
+    cur.execute('CREATE TABLE db1.schema1."case_fallback_t" (src VARCHAR)')
+
+    cur.execute("USE SCHEMA db1.schema1")
+    cur.execute("SELECT src FROM case_fallback_t")
+    assert cur.fetchall() == [("public",)]
+
+
+def test_unquoted_name_does_not_match_quoted_lower_case_temporary_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TEMP TABLE "tmp_customers" (id INT)')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("SELECT * FROM tmp_customers")
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'TMP_CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
+
+
+def test_quoted_lower_case_name_does_not_match_unquoted_temporary_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TEMP TABLE tmp_customers (id INT)")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute('SELECT * FROM "tmp_customers"')
+
+    assert (
+        "002003 (42S02): SQL compilation error:\nObject '\"tmp_customers\"' does not exist or not authorized."
+        in str(excinfo.value)
+    )
+
+
+def test_qualified_name_does_not_match_temporary_table_named_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TEMP TABLE db1.schema1."tmp_customers" (id INT)')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("SELECT * FROM db1.schema1.tmp_customers")
+
+    assert (
+        "002003 (42S02): SQL compilation error:\nObject 'DB1.SCHEMA1.TMP_CUSTOMERS' does not exist or not authorized."
+        in str(excinfo.value)
+    )
+
+
+def test_insert_target_does_not_match_temporary_table_named_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TEMP TABLE "tmp_customers" (id INT)')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("INSERT INTO tmp_customers VALUES (1)")
+
+    assert "002003 (42S02): SQL compilation error:\nTable 'TMP_CUSTOMERS' does not exist or not authorized." in str(
+        excinfo.value
+    )
+
+
+def test_unquoted_name_does_not_match_quoted_lower_case_temporary_view(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TEMPORARY VIEW "tmp_view" AS SELECT 1 AS id')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("SELECT * FROM tmp_view")
+
+    assert "002003 (42S02): SQL compilation error:\nObject 'TMP_VIEW' does not exist or not authorized." in str(
+        excinfo.value
+    )
+
+
+def test_temporary_table_is_not_created_in_schema_named_in_other_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE SCHEMA db1."tmp_schema"')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("CREATE TEMP TABLE db1.tmp_schema.t1 (id INT)")
+
+    assert "Schema 'DB1.TMP_SCHEMA' does not exist or not authorized." in str(excinfo.value)

@@ -32,6 +32,15 @@ def key_command(expression: Expr) -> str:
     return key
 
 
+_ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+
+def fold_case(name: str) -> str:
+    """A name upper-cased the way DuckDB matches names regardless of case: its ASCII letters only, so "é"
+    and "É", or "ß" and "SS", stay distinct. Snowflake's unquoted identifiers are ASCII only."""
+    return name.translate(_ASCII_UPPER)
+
+
 def normalise_ident(name: str) -> str:
     """
     Strip double quotes if present else return uppercased.
