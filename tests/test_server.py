@@ -206,7 +206,8 @@ def test_server_login_reports_server_version(server: dict) -> None:
     assert response.json()["data"]["serverVersion"] == "10.0.0"
 
 
-def _node_session(server: dict) -> tuple[str, dict]:
+@pytest.fixture
+def node_session(server: dict) -> Iterator[tuple[str, dict[str, str]]]:
     """Log in over HTTP the way the Node.js connector does, ie: as CLIENT_APP_ID JavaScript."""
     base_url = f"http://{server['host']}:{server['port']}"
     login = requests.post(
@@ -215,34 +216,36 @@ def _node_session(server: dict) -> tuple[str, dict]:
         timeout=5,
     )
     login.raise_for_status()
-    return base_url, {"Authorization": 'Snowflake Token="' + login.json()["data"]["token"] + '"'}
+    headers = {"Authorization": 'Snowflake Token="' + login.json()["data"]["token"] + '"'}
+    yield base_url, headers
+    requests.post(f"{base_url}/session?delete=true", headers=headers, timeout=5).raise_for_status()
 
 
-def _node_query(server: dict, sql: str) -> dict:
-    base_url, headers = _node_session(server)
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        pytest.param(
+            "select 1 as a, 'x' as b, null as c, true as d, false as e", [["1", "x", None, "1", "0"]], id="rows"
+        ),
+        pytest.param("select 1 as a where false", [], id="empty"),
+    ],
+)
+def test_server_node_connector_gets_json_results(
+    node_session: tuple[str, dict[str, str]], sql: str, expected: list[list[str | None]]
+) -> None:
+    # the Node.js connector can't read Arrow, so Snowflake sends it rows as JSON strings
+    base_url, headers = node_session
     response = requests.post(f"{base_url}/queries/v1/query-request", headers=headers, json={"sqlText": sql}, timeout=5)
     response.raise_for_status()
-    return response.json()["data"]
-
-
-def test_server_node_connector_gets_json_results(server: dict) -> None:
-    # the Node.js connector can't read Arrow, so Snowflake sends it rows as JSON strings
-    data = _node_query(server, "select 1 as a, 'x' as b, null as c, true as d, false as e")
+    data = response.json()["data"]
 
     assert data["queryResultFormat"] == "json"
-    assert data["rowset"] == [["1", "x", None, "1", "0"]]
+    assert data["rowset"] == expected
 
 
-def test_server_node_connector_gets_json_for_empty_results(server: dict) -> None:
-    data = _node_query(server, "select 1 as a where false")
-
-    assert data["queryResultFormat"] == "json"
-    assert data["rowset"] == []
-
-
-def test_server_node_connector_gets_json_when_fetching_result(server: dict) -> None:
+def test_server_node_connector_gets_json_when_fetching_result(node_session: tuple[str, dict[str, str]]) -> None:
     # the Node.js connector fetches results by query id, eg: when polling an async query
-    base_url, headers = _node_session(server)
+    base_url, headers = node_session
     query = requests.post(
         f"{base_url}/queries/v1/query-request", headers=headers, json={"sqlText": "select 1 as a"}, timeout=5
     )
