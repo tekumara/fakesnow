@@ -1292,7 +1292,7 @@ def to_timestamp(expression: Expr) -> Expr:
 
 
 # a utc offset in a strftime format, as sqlglot maps Snowflake's TZH:TZM (%:z) and TZHTZM (%z)
-STRFTIME_OFFSET = re.compile(r"%%|%:z|%z")
+STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
 
 
 def to_char_tz_offset(expression: Expr) -> Expr:
@@ -1319,29 +1319,24 @@ def to_char_tz_offset(expression: Expr) -> Expr:
     ):
         return expression
 
-    pieces = STRFTIME_OFFSET.split(fmt.this)
-    tokens = STRFTIME_OFFSET.findall(fmt.this)
-    if not any(token != "%%" for token in tokens):
+    chunks = STRFTIME_OFFSET.split(fmt.this)
+    if len(chunks) == 1:
         return expression
 
     target_tz = convert.args["target_tz"]
     ts = exp.cast(convert.args["timestamp"], exp.DataType.Type.TIMESTAMPTZ)
     local = exp.ConvertTimezone(target_tz=target_tz.copy(), timestamp=ts.copy())
 
-    parts: list[Expr] = []
-    text = pieces[0]
-    for token, piece in zip(tokens, pieces[1:], strict=True):
-        if token == "%%":
-            text += token + piece
-            continue
-        if text:
-            parts.append(exp.TimeToStr(this=local.copy(), format=exp.Literal.string(text)))
-        sep = exp.Literal.string(":" if token == "%:z" else "")
-        parts.append(exp.Anonymous(this="_fs_tz_offset", expressions=[ts.copy(), target_tz.copy(), sep]))
-        text = piece
-    if text:
-        parts.append(exp.TimeToStr(this=local.copy(), format=exp.Literal.string(text)))
-
+    parts: list[Expr] = [
+        exp.Anonymous(
+            this="_fs_tz_offset",
+            expressions=[ts.copy(), target_tz.copy(), exp.Literal.string(":" if chunk == "%:z" else "")],
+        )
+        if chunk in ("%:z", "%z")
+        else exp.TimeToStr(this=local.copy(), format=exp.Literal.string(chunk))
+        for chunk in chunks
+        if chunk
+    ]
     result = parts[0]
     for part in parts[1:]:
         result = exp.DPipe(this=result, expression=part)
