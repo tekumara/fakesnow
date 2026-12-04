@@ -1291,6 +1291,58 @@ def to_timestamp(expression: Expr) -> Expr:
     return expression
 
 
+# a utc offset in a strftime format, as sqlglot maps Snowflake's TZH:TZM (%:z) and TZHTZM (%z)
+STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
+
+
+def to_char_tz_offset(expression: Expr) -> Expr:
+    """Format the target zone's utc offset when formatting the result of CONVERT_TIMEZONE(<target_tz>, <ts>).
+
+    Snowflake returns a TIMESTAMP_TZ in the target zone, so TZH:TZM and TZHTZM give that zone's offset at the
+    instant. duckdb gives a naive timestamp, which formats as +00. So the offset is computed by _fs_tz_offset
+    and concatenated with the rest of the format:
+
+        SELECT TO_VARCHAR(CONVERT_TIMEZONE('America/New_York', ts), 'HH24:MI TZH:TZM')
+    becomes
+        SELECT STRFTIME(CAST(ts AS TIMESTAMPTZ) AT TIME ZONE 'America/New_York', '%H:%M ')
+            || _FS_TZ_OFFSET(CAST(ts AS TIMESTAMPTZ), 'America/New_York', ':')
+
+    The cast to TIMESTAMPTZ reads a TIMESTAMP_NTZ in the session time zone (UTC), as Snowflake does.
+    The three-argument form returns a TIMESTAMP_NTZ and is left unchanged.
+    """
+    if not (
+        isinstance(expression, exp.TimeToStr)
+        and isinstance(convert := expression.this, exp.ConvertTimezone)
+        and not convert.args.get("source_tz")
+        and isinstance(fmt := expression.args.get("format"), exp.Literal)
+        and fmt.is_string
+    ):
+        return expression
+
+    chunks = STRFTIME_OFFSET.split(fmt.this)
+    if len(chunks) == 1:
+        return expression
+
+    target_tz = convert.args["target_tz"]
+    ts = exp.cast(convert.args["timestamp"], exp.DataType.Type.TIMESTAMPTZ)
+    local = exp.ConvertTimezone(target_tz=target_tz.copy(), timestamp=ts.copy())
+
+    parts: list[Expr] = [
+        exp.Anonymous(
+            this="_fs_tz_offset",
+            expressions=[ts.copy(), target_tz.copy(), exp.Literal.string(":" if chunk == "%:z" else "")],
+        )
+        if chunk in ("%:z", "%z")
+        else exp.TimeToStr(this=local.copy(), format=exp.Literal.string(chunk))
+        for chunk in chunks
+        if chunk
+    ]
+    result = parts[0]
+    for part in parts[1:]:
+        result = exp.DPipe(this=result, expression=part)
+    return result
+
+
 def to_variant(expression: Expr) -> Expr:
     """Convert to_variant to to_json.
 

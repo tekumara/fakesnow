@@ -84,6 +84,21 @@ CREATE OR REPLACE MACRO ${catalog}._fs_to_timestamp(val, scale) AS (
 )
 
 
+# the UTC offset of a time zone at an instant, as Snowflake's TZH:TZM (sep = ':') or TZHTZM (sep = '')
+# format it, eg: -05:00, +0530, or Z for UTC (zero offset). timezone(zone, ts) is the instant's wall-clock time in zone.
+FS_TZ_OFFSET = Template(
+    """
+CREATE OR REPLACE MACRO ${catalog}._fs_tz_offset(ts, zone, sep) AS (
+    SELECT CASE
+        WHEN m = 0 THEN 'Z'
+        ELSE printf('%s%02d%s%02d', CASE WHEN m < 0 THEN '-' ELSE '+' END, abs(m) // 60, sep, abs(m) % 60)
+    END
+    FROM (SELECT date_diff('minute', timezone('UTC', ts), timezone(zone, ts)) AS m)
+);
+"""
+)
+
+
 FS_HAVERSINE = Template(
     """
 CREATE OR REPLACE MACRO ${catalog}._fs_haversine(lat1, lon1, lat2, lon2) AS (
@@ -103,4 +118,5 @@ def creation_sql(catalog: str) -> str:
         {FS_OBJECT_CONSTRUCT.substitute(catalog=catalog)};
         {FS_OBJECT_CONSTRUCT_STAR.substitute(catalog=catalog)};
         {FS_TO_TIMESTAMP.substitute(catalog=catalog)};
+        {FS_TZ_OFFSET.substitute(catalog=catalog)};
     """
