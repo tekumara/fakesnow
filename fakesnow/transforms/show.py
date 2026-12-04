@@ -307,12 +307,7 @@ def show_indexes(expression: Expr, current_database: str | None, current_schema:
     if not (isinstance(expression, exp.Show) and expression.name.upper() == "INDEXES"):
         return expression
 
-    if (
-        expression.args.get("like")
-        or expression.args.get("starts_with")
-        or expression.args.get("limit")
-        or expression.args.get("from_")
-    ):
+    if expression.args.get("starts_with") or expression.args.get("limit") or expression.args.get("from_"):
         raise NotImplementedError(expression.sql(dialect="snowflake"))
 
     scope_kind = expression.args.get("scope_kind")
@@ -338,6 +333,8 @@ def show_indexes(expression: Expr, current_database: str | None, current_schema:
     for column, value in (("database_name", catalog), ("schema_name", schema), ("table_name", table)):
         if value:
             where.append(f"{column} = {exp.Literal.string(value).sql(dialect='duckdb')}")
+    if (like := expression.args.get("like")) and isinstance(like, Expr):
+        where.append(f"name ILIKE {like.sql(dialect='duckdb')}")
 
     query = f"""
         SELECT

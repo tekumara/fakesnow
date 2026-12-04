@@ -812,6 +812,9 @@ def test_show_indexes_defaults_to_current_database(dcur: snowflake.connector.cur
     assert in_account == ["EXAMPLE", "EXAMPLE2"]
 
 
-def test_show_indexes_like_not_implemented(dcur: snowflake.connector.cursor.DictCursor) -> None:
-    with pytest.raises(snowflake.connector.errors.ProgrammingError, match="not implemented"):
-        dcur.execute("show indexes like '%example%'")
+def test_show_indexes_like(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int primary key, code varchar unique)")
+
+    dcur.execute("show indexes like '%unique%'")
+
+    assert [row["name"] for row in dcur.fetchall()] == ["SYS_INDEX_EXAMPLE_UNIQUE_CODE"]
