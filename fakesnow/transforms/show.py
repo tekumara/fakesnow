@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from typing import Literal
 
 import sqlglot
@@ -298,11 +297,6 @@ def show_keys(
     return expression
 
 
-_SHOW_INDEXES = re.compile(
-    r"\s*INDEXES(?:\s+IN\s+(ACCOUNT|DATABASE|SCHEMA|TABLE)(?:\s+(.+?))?)?\s*;?\s*", re.IGNORECASE
-)
-
-
 def show_indexes(expression: Expr, current_database: str | None, current_schema: str | None) -> Expr:
     """Transform SHOW INDEXES to a query against the duckdb_constraints meta-table.
 
@@ -310,42 +304,35 @@ def show_indexes(expression: Expr, current_database: str | None, current_schema:
 
     See https://docs.snowflake.com/en/sql-reference/sql/show-indexes
     """
-    if not (
-        isinstance(expression, exp.Command)
-        and isinstance(expression.this, str)
-        and expression.this.upper() == "SHOW"
-        and isinstance(expression.expression, str)
-        and expression.expression.upper().lstrip().startswith("INDEXES")
-    ):
+    if not (isinstance(expression, exp.Show) and expression.name.upper() == "INDEXES"):
         return expression
 
-    if not (match := _SHOW_INDEXES.fullmatch(expression.expression)):
+    if (
+        expression.args.get("like")
+        or expression.args.get("starts_with")
+        or expression.args.get("limit")
+        or expression.args.get("from_")
+    ):
         raise NotImplementedError(expression.sql(dialect="snowflake"))
-    scope_kind = (match[1] or "DATABASE").upper()
-    parts = (
-        [
-            p.name if p.quoted else p.name.upper()
-            for p in exp.to_table(match[2], dialect="snowflake").parts
-            if isinstance(p, exp.Identifier)
-        ]
-        if match[2]
-        else []
-    )
 
-    catalog, schema, table = current_database, current_schema, None
+    scope_kind = expression.args.get("scope_kind")
+    table_expr = expression.find(exp.Table)
+
     if scope_kind == "ACCOUNT":
-        catalog = schema = None
-    elif scope_kind == "DATABASE":
-        catalog, schema = (parts or [current_database])[-1], None
+        catalog = schema = table = None
+    elif scope_kind in (None, "DATABASE"):
+        catalog = (table_expr and table_expr.name) or current_database
+        schema = table = None
     elif scope_kind == "SCHEMA":
-        *db, schema = parts or [current_schema]
-        catalog = db[-1] if db else current_database
+        catalog = (table_expr and table_expr.db) or current_database
+        schema = (table_expr and table_expr.name) or current_schema
+        table = None
+    elif scope_kind == "TABLE":
+        catalog = (table_expr and table_expr.catalog) or current_database
+        schema = (table_expr and table_expr.db) or current_schema
+        table = table_expr.name if table_expr else None
     else:
-        if not parts:
-            raise ValueError("SHOW INDEXES IN TABLE requires a table")
-        *qualifiers, table = parts
-        schema = qualifiers[-1] if qualifiers else current_schema
-        catalog = qualifiers[-2] if len(qualifiers) > 1 else current_database
+        raise NotImplementedError(expression.sql(dialect="snowflake"))
 
     where = ["constraint_type IN ('PRIMARY KEY', 'UNIQUE')", "table_name NOT LIKE '_fs_%'"]
     for column, value in (("database_name", catalog), ("schema_name", schema), ("table_name", table)):
