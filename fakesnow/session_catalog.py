@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import NoReturn
 
 import snowflake.connector.errors
 import sqlglot
@@ -27,6 +29,7 @@ from fakesnow.catalog_store import (
     TableMetadataStore,
     TempTable,
 )
+from fakesnow.expr import fold_case
 from fakesnow.transforms.transforms import SUCCESS_NOP, describe_table, describe_table_sql
 
 __all__ = [
@@ -113,6 +116,211 @@ class SessionCatalog:
     def resolve_qualified(self, database: str, schema: str, table: str) -> TempTable | None:
         """Resolve an explicit (database, schema, table) against live session temp tables."""
         return self._store.resolve_qualified_temp(database, schema, table)
+
+    def check_reference_case(
+        self,
+        table: exp.Table,
+        current_database: str | None,
+        current_schema: str | None,
+        *,
+        kind: str = "Object",
+        qualified: bool = False,
+        copy_target: bool = False,
+        allow_public_fallback: bool = True,
+    ) -> None:
+        """Refuse a table a statement reads or writes that only matches a relation under another case.
+
+        Snowflake looks up an unquoted name upper-cased and a quoted one exactly, so `foo` and `"foo"` name
+        different relations, where DuckDB matches a permanent relation regardless of case. A name that
+        resolves to a temporary relation has already matched exactly. `kind` is how Snowflake names the
+        missing relation, eg: "Table" for an INSERT target, `qualified` whether it names it with its
+        database and schema, and `copy_target` whether it's a COPY INTO target, which has its own error.
+        Without `allow_public_fallback`, an unqualified name is looked up without SEARCH_PATH's fallback
+        to PUBLIC, see https://docs.snowflake.com/en/sql-reference/name-resolution
+        """
+        live = self._store.live_temp_tables()
+        resolved = self._resolve_table(
+            table, current_database, current_schema, live, allow_public_fallback=allow_public_fallback
+        )
+        if not isinstance(resolved, PermanentTable):
+            return
+        database, schema, name = resolved.logical_name
+        if fold_case(schema) == "_FS_INFORMATION_SCHEMA":
+            # fakesnow's own views, named in lower case, stand in for Snowflake's upper case ones
+            return
+        if fold_case(schema) == "INFORMATION_SCHEMA":
+            # Snowflake's INFORMATION_SCHEMA and its views are named in upper case: fakesnow stands in for
+            # them, so only one named in another case reaches here
+            schema_exists = schema == "INFORMATION_SCHEMA"
+            self._raise_not_found(
+                table, database, schema, kind, schema_exists=schema_exists, qualified=qualified, copy_target=copy_target
+            )
+
+        # where the name was looked up: an unqualified one along SEARCH_PATH, falling back to PUBLIC
+        locations = [(database, schema)]
+        if allow_public_fallback and not (table.args.get("catalog") or table.args.get("db")) and schema != "PUBLIC":
+            locations.append((database, "PUBLIC"))
+        found: list[LogicalName] = []
+        for location in locations:
+            folded = (fold_case(location[0]), fold_case(location[1]), fold_case(name))
+            found += [logical for logical in live if tuple(fold_case(part) for part in logical) == folded]
+            found += self._store.permanent_relations_ignoring_case(*location, name)
+            if resolved.logical_name in found:
+                return
+        if not found:
+            return
+
+        self._raise_not_found(
+            table,
+            database,
+            schema,
+            kind,
+            schema_exists=self._store.schema_exists(database, schema),
+            qualified=qualified,
+            copy_target=copy_target,
+        )
+
+    def _raise_not_found(
+        self,
+        table: exp.Table,
+        database: str,
+        schema: str,
+        kind: str,
+        *,
+        schema_exists: bool,
+        qualified: bool = False,
+        copy_target: bool = False,
+    ) -> NoReturn:
+        def name_sql(part: Expr | None, name: str) -> str:
+            # a name written in the statement keeps its quoting, a current one is quoted unless upper case
+            if not isinstance(part, exp.Identifier):
+                part = exp.Identifier(this=name, quoted=not re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name))
+            return part.sql(dialect="snowflake")
+
+        written = ".".join(part.sql(dialect="snowflake") for part in table.parts)
+        if copy_target:
+            # COPY INTO names its target as written, whichever part of it doesn't exist
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nTable '{written}' does not exist", errno=1757, sqlstate="42601"
+            )
+
+        # like Snowflake, name the first part of the path that doesn't exist under its exact name
+        database_sql = name_sql(table.args.get("catalog"), database)
+        schema_sql = f"{database_sql}.{name_sql(table.args.get('db'), schema)}"
+        if not self._store.database_exists(database):
+            kind, missing, sqlstate = "Database", database_sql, "02000"
+        elif not schema_exists:
+            kind, missing, sqlstate = "Schema", schema_sql, "02000"
+        elif qualified:
+            missing, sqlstate = f"{schema_sql}.{name_sql(table.this, table.name)}", "42S02"
+        else:
+            missing, sqlstate = written, "42S02"
+            if table.db and not table.catalog:
+                # Snowflake fills in the current database of a schema qualified name
+                missing = f"{database_sql}.{missing}"
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=f"SQL compilation error:\n{kind} '{missing}' does not exist or not authorized.",
+            errno=2003,
+            sqlstate=sqlstate,
+        )
+
+    def relation_exists_in_any_case(
+        self, table: exp.Table, current_database: str | None, current_schema: str | None
+    ) -> bool:
+        """Whether DuckDB, matching names regardless of case, could read a relation for an unqualified `table`:
+        a temporary or permanent one named like it in any case in a schema on SEARCH_PATH."""
+        if not current_database:
+            return False
+        schemas = self._search_path(current_schema)
+        names = {(fold_case(current_database), fold_case(schema), fold_case(table.name)) for schema in schemas}
+        return any(tuple(map(fold_case, logical)) in names for logical in self._store.live_temp_tables()) or any(
+            self._store.permanent_relations_ignoring_case(current_database, schema, table.name) for schema in schemas
+        )
+
+    def write_target_sql(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> str:
+        """DuckDB SQL naming the relation a statement writing `table` reaches, eg: a temporary table that shadows
+        a permanent one, without SEARCH_PATH's fallback to PUBLIC."""
+        resolved = self._resolve_table(
+            table, current_database, current_schema, self._store.live_temp_tables(), allow_public_fallback=False
+        )
+        target = table.copy()
+        if resolved is not None:
+            _rewrite_table_ref(target, resolved)
+            if not isinstance(resolved, TempTable):
+                _qualify_table(target, resolved.database, resolved.schema, resolved.table)
+        return target.sql(dialect="duckdb")
+
+    def write_schema_exists(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> bool:
+        """Whether the schema write_pandas loads `table` into is named exactly, see check_write_location."""
+        database, schema = _write_location(table, current_database, current_schema)
+        return database is not None and schema is not None and self._store.schema_exists(database, schema)
+
+    def check_write_location(
+        self,
+        table: exp.Table,
+        current_database: str | None,
+        current_schema: str | None,
+        *,
+        creates: bool,
+        replaces: bool = False,
+        appends: bool = False,
+    ) -> None:
+        """Refuse a table write_pandas loads whose database or schema isn't named exactly, eg: in another case, as
+        Snowflake fails to find it, before anything is created, dropped or truncated; where it only
+        `appends`, with COPY INTO's error, which a table that doesn't exist gets too. Where it `creates` the table,
+        refuse one that exists only in another case, which Snowflake creates beside it, but DuckDB can't; where it
+        `replaces` it, ie: drops it first, even behind a temporary table, which the drop removes."""
+        database, schema = _write_location(table, current_database, current_schema)
+        if database is None or schema is None:
+            return
+        if not self._store.schema_exists(database, schema):
+            self._raise_not_found(table, database, schema, "Table", schema_exists=False, copy_target=appends)
+        if appends:
+            resolved = self._resolve_table(
+                table, current_database, current_schema, self._store.live_temp_tables(), allow_public_fallback=False
+            )
+            if isinstance(resolved, PermanentTable) and not self._store.permanent_relation_exists(
+                *resolved.logical_name
+            ):
+                self._raise_not_found(table, database, schema, "Table", schema_exists=True, copy_target=True)
+        if not creates:
+            return
+        live_by_name = {} if replaces else self._store.live_temp_tables()
+        resolved = self._resolve_table(
+            table, current_database, current_schema, live_by_name, allow_public_fallback=False
+        )
+        if (
+            isinstance(resolved, PermanentTable)
+            and not self._store.permanent_relation_exists(*resolved.logical_name)
+            and self._store.permanent_relations_ignoring_case(*resolved.logical_name)
+        ):
+            raise NotImplementedError(f"creating table {table.sql(dialect='snowflake')} beside one in another case")
+
+    def permanent_relation_exists(
+        self, table: exp.Table, current_database: str | None, current_schema: str | None
+    ) -> bool:
+        """Whether a permanent relation is named exactly `table`, which CREATE TABLE IF NOT EXISTS leaves as it is."""
+        logical_name = _extract_logical_name(table, current_database, current_schema)
+        return logical_name is not None and self._store.permanent_relation_exists(*logical_name)
+
+    def relation_exists(self, table: exp.Table, current_database: str | None, current_schema: str | None) -> bool:
+        """Whether a query reading `table` finds a relation under its exact name."""
+        resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())
+        if isinstance(resolved, PermanentTable):
+            return self._store.permanent_relation_exists(*resolved.logical_name)
+        return resolved is not None
+
+    def column_names(
+        self, table: exp.Table, current_database: str | None, current_schema: str | None
+    ) -> list[str] | None:
+        """The column names, exactly as stored, of the relation a query would read for `table`.
+
+        None when that relation doesn't exist under its exact name, or is one of fakesnow's own views.
+        """
+        resolved = self._resolve_table(table, current_database, current_schema, self._store.live_temp_tables())
+        if resolved is None or fold_case(resolved.schema) == "_FS_INFORMATION_SCHEMA":
+            return None
+        return self._store.column_names(resolved) or None
 
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         """Return whether file_name was previously loaded into this table instance."""
@@ -806,6 +1014,13 @@ def _ident_name(identifier: Expr | None) -> str | None:
     if not isinstance(identifier, exp.Identifier):
         return None
     return identifier.name if identifier.quoted else identifier.name.upper()
+
+
+def _write_location(
+    table: exp.Table, current_database: str | None, current_schema: str | None
+) -> tuple[str | None, str | None]:
+    """The database and schema a write to `table` names."""
+    return table.catalog or current_database, table.db or current_schema
 
 
 def _extract_target_table(node: Expr | None) -> exp.Table | None:

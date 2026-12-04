@@ -27,6 +27,7 @@ import fakesnow.info_schema as info_schema
 import fakesnow.macros as macros
 import fakesnow.transforms as transforms
 from fakesnow import logger
+from fakesnow.catalog_store import SCHEMA_NAME, fold_case_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, syntax_error
 from fakesnow.params import MutableParams
@@ -134,6 +135,8 @@ class FakeSnowflakeCursor:
         self._sfqid = None
         self._converter = _Converter()
         self._prefetch_hook: Callable[[], None] | None = None
+        # a statement whose identifier case couldn't be checked yet, see _transform
+        self._unchecked_case: Expr | None = None
 
     def __enter__(self) -> Self:
         return self
@@ -243,6 +246,8 @@ class FakeSnowflakeCursor:
 
             expression = parse_one(command)
             self.check_db_and_schema(expression)
+            # checked whole, before a statement split into several runs any of its parts
+            expression = self._resolve_identifiers(expression, params)
 
             for statement in self._transform_explode(expression):
                 transformed = self._transform(statement, params)
@@ -271,6 +276,9 @@ class FakeSnowflakeCursor:
         except NotImplementedError as e:
             msg = f"{e} not implemented. Please raise an issue via https://github.com/tekumara/fakesnow/issues/new"
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=9999, sqlstate="99999") from e
+        finally:
+            # a statement that failed before _execute took it doesn't leave its check behind
+            self._unchecked_case = None
 
     def execute_async(
         self,
@@ -321,28 +329,186 @@ class FakeSnowflakeCursor:
         assert self._sfqid and self._last_transformed is not None
         self._store_result(CachedQueryResult(table, table.num_rows, columns, self._last_transformed), self._sfqid)
 
-    def check_db_and_schema(self, expression: Expr) -> None:
+    def check_db_and_schema(self, expression: Expr, cmd: str | None = None) -> None:
+        """Refuse a name the session can't qualify, as it has no current database or schema. `cmd` is the command
+        Snowflake reports when it isn't the expression's, eg: CREATE TEMPSTAGE, which write_pandas runs first."""
         no_database, no_schema = checks.is_unqualified_table_expression(expression)
 
         if no_database and not self._conn.database_set:
-            cmd = expr.key_command(expression)
+            cmd = cmd or expr.key_command(expression)
             raise snowflake.connector.errors.ProgrammingError(
                 msg=f"Cannot perform {cmd}. This session does not have a current database. Call 'USE DATABASE', or use a qualified name.",  # noqa: E501
                 errno=90105,
                 sqlstate="22000",
             )
         elif no_schema and not self._conn.schema_set:
-            cmd = expr.key_command(expression)
+            cmd = cmd or expr.key_command(expression)
             raise snowflake.connector.errors.ProgrammingError(
                 msg=f"Cannot perform {cmd}. This session does not have a current schema. Call 'USE SCHEMA', or use a qualified name.",  # noqa: E501
                 errno=90106,
                 sqlstate="22000",
             )
 
+    def check_identifier_case(self, expression: Expr) -> None:
+        """Refuse a name that only matches an existing object under a different case.
+
+        Snowflake looks up an unquoted identifier as upper case and a quoted one exactly, so `foo` and
+        `"foo"` name different objects. DuckDB matches names regardless of case, so without this a
+        statement could reach an object that Snowflake wouldn't find. Call it once every identifier
+        holds the name Snowflake looks up, ie: after upper_case_unquoted_identifiers.
+        """
+        if (
+            isinstance(expression, exp.Use)
+            and isinstance(kind := expression.args.get("kind"), exp.Var)
+            and kind.name.upper() in ("DATABASE", "SCHEMA")
+            and isinstance(target := expression.this, exp.Table)
+        ):
+            if kind.name.upper() == "DATABASE":
+                found = self._duck_conn.execute(
+                    "select database_name from duckdb_databases() "
+                    f"where {fold_case_sql('database_name')} = {fold_case_sql('?')}",
+                    [target.name],
+                ).fetchall()
+                wanted: tuple = (target.name,)
+            else:
+                database = target.catalog or target.db or self._conn.database
+                found = self._duck_conn.execute(
+                    f"""select database_name, {SCHEMA_NAME} from duckdb_schemas()
+                    where {fold_case_sql("database_name")} = {fold_case_sql("?")}
+                    and {fold_case_sql("schema_name")} = {fold_case_sql("?")}""",
+                    [database, target.name],
+                ).fetchall()
+                wanted = (database, target.name)
+            if found and wanted not in found:
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="SQL compilation error:\nObject does not exist, or operation cannot be performed.",
+                    errno=2043,
+                    sqlstate="02000",
+                )
+            return
+
+        target = checks.statement_target(expression)
+        database, schema = self._conn.database, self._conn._schema
+        # A view's definition is resolved in the view's own schema, without SEARCH_PATH, as DuckDB does too,
+        # see https://docs.snowflake.com/en/sql-reference/name-resolution
+        in_view = isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "VIEW"
+        # a view with a column list, eg: CREATE VIEW v(x), is wrapped in a Schema
+        view = expression.this.this if in_view and isinstance(expression.this, exp.Schema) else expression.this
+        if in_view and isinstance(view, exp.Table):
+            database, schema = view.catalog or database, view.db or schema
+
+        for table in checks.referenced_tables(expression):
+            is_target = table is target
+            self._conn.catalog.check_reference_case(
+                table,
+                database,
+                schema,
+                kind="Table"
+                if is_target and isinstance(expression, (exp.Insert, exp.Copy, exp.TruncateTable))
+                else "Object",
+                # Snowflake names TRUNCATE's target, and a table a view's definition names, with its database and schema
+                qualified=in_view or (is_target and isinstance(expression, exp.TruncateTable)),
+                copy_target=is_target and isinstance(expression, exp.Copy),
+                # fakesnow looks up a statement's target in the current schema only, though Snowflake looks up
+                # an INSERT, UPDATE, DELETE, MERGE or COPY INTO target along SEARCH_PATH (not TRUNCATE's), as
+                # DuckDB would otherwise write a relation the current schema has in another case
+                allow_public_fallback=not (is_target or in_view),
+            )
+
+        # a reference DuckDB would bind to a CTE named in another case, where Snowflake reads another CTE, or
+        # a table, which matters only where DuckDB evaluates it, but Snowflake checks the table exists either way,
+        # and fails for a missing one before anything here is refused
+        refused: list[str] = []
+        for table, reads_cte, evaluated in checks.miscased_cte_references(expression):
+            if reads_cte or self._conn.catalog.relation_exists(table, database, schema):
+                if evaluated:
+                    refused.append(table.sql(dialect="snowflake"))
+                continue
+            name = table.sql(dialect="snowflake")
+            if in_view and database and schema:
+                # a table a view's definition names is named with its database and schema
+                name = ".".join([*(_identifier_sql(part) for part in (database, schema)), name])
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nObject '{name}' does not exist or not authorized.",
+                errno=2003,
+                sqlstate="42S02",
+            )
+
+        for table, duckdb_cte in checks.self_reading_ctes(expression):
+            # Snowflake takes the CTE for a recursive one, but DuckDB would read an enclosing CTE named like it in
+            # another case, or a table named like it, which it may look up in the current schema, or a view's
+            if duckdb_cte is not None or any(
+                self._conn.catalog.relation_exists_in_any_case(table, *location)
+                for location in {(self._conn.database, self._conn._schema), (database, schema)}
+            ):
+                raise NotImplementedError(
+                    f"CTE {table.sql(dialect='snowflake')} that reads itself outside a recursive term"
+                )
+
+        if refused:
+            raise NotImplementedError(f"reading table {refused[0]} that a CTE is named like")
+
+        # a statement can name a table many times, eg: through a chain of CTEs
+        columns: dict[tuple[str, str, str], list[str] | None] = {}
+
+        def columns_of(table: exp.Table) -> list[str] | None:
+            key = (table.catalog, table.db, table.name)
+            if key not in columns:
+                columns[key] = self._conn.catalog.column_names(table, database, schema)
+            return columns[key]
+
+        if found := checks.miscased_column(expression, columns_of):
+            name = found.column.sql(dialect="snowflake")
+            if found.kind == "cte":
+                # Snowflake binds a CTE name that nested CTEs reuse to the outermost, DuckDB to the innermost
+                raise NotImplementedError(f"reading CTE {name}, whose name a nested CTE reuses,")
+            if not found.invalid:
+                # Snowflake binds it exactly, where DuckDB matches regardless of case, so it would bind elsewhere
+                raise NotImplementedError(
+                    f"binding column {name} as Snowflake does where a column or alias differs from it only in case"
+                )
+            column = found.column
+            if found.kind == "qualifier" and isinstance(column.args.get("table"), exp.Identifier):
+                # the qualifier as written, eg: schema1."c"
+                qualifier = ".".join(
+                    part.sql(dialect="snowflake")
+                    for key in ("catalog", "db", "table")
+                    if isinstance(part := column.args.get(key), exp.Identifier)
+                )
+                msg, errno, sqlstate = f"Object '{qualifier}' does not exist or not authorized.", 2001, "02000"
+            elif found.kind == "ambiguous":
+                msg, errno, sqlstate = f"ambiguous column name '{column.name}'", 2028, "42601"
+            else:
+                msg, errno, sqlstate = f"invalid identifier '{name}'", 904, "42000"
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\n{msg}", errno=errno, sqlstate=sqlstate
+            )
+
+    def _resolve_identifiers(self, expression: Expr, params: MutableParams | None) -> Expr:
+        expression = expression.transform(lambda e: transforms.identifier(e, params), copy=False).transform(
+            transforms.upper_case_unquoted_identifiers, copy=False
+        )
+        if (
+            isinstance(expression, exp.Use)
+            and not expression.args.get("kind")
+            and isinstance(expression.this, exp.Table)
+        ):
+            # USE without an object type names a database, or a schema when qualified,
+            # see https://docs.snowflake.com/en/sql-reference/sql/use
+            expression.set("kind", exp.Var(this="SCHEMA" if expression.this.db else "DATABASE"))
+        self._unchecked_case = None
+        try:
+            self.check_identifier_case(expression)
+        except duckdb.TransactionException:
+            # An aborted transaction rejects the catalog reads, see #499. Outside autocommit, DDL ends the
+            # transaction before it runs, so _execute checks it then. Anything else fails as it would here.
+            self._unchecked_case = expression.copy()
+        return expression
+
     def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
         return (
-            expression.transform(lambda e: transforms.identifier(e, params), copy=False)
-            .transform(transforms.upper_case_unquoted_identifiers, copy=False)
+            # again, for the names a statement split into several adds, eg: autoincrement's sequence
+            expression.transform(transforms.upper_case_unquoted_identifiers, copy=False)
             .transform(transforms.alter_session, copy=False)
             .transform(transforms.update_variables, variables=self._conn.variables, copy=False)
             .transform(transforms.current_version, copy=False)
@@ -459,6 +625,7 @@ class FakeSnowflakeCursor:
         self._rowcount = None
         self._sfqid = None
 
+        unchecked_case, self._unchecked_case = self._unchecked_case, None
         cmd = expr.key_command(transformed)
 
         if (
@@ -505,6 +672,8 @@ class FakeSnowflakeCursor:
         if is_ddl and (self._conn._in_transaction or not self._conn._autocommit):
             self._duck_conn.commit()
             self._conn._in_transaction = False
+            if unchecked_case:
+                self.check_identifier_case(unchecked_case)
 
         bound = self._conn.catalog.prepare(transformed, self._conn.database, self._conn.schema)
         transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
@@ -914,3 +1083,8 @@ def _first_row(table: pyarrow.Table | None) -> tuple | None:
     if table is None or table.num_rows == 0:
         return None
     return tuple(column[0].as_py() for column in table.columns)
+
+
+def _identifier_sql(name: str) -> str:
+    """A name as Snowflake shows it: quoted unless it's an unquoted identifier's upper case."""
+    return exp.to_identifier(name, quoted=not re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name)).sql(dialect="snowflake")

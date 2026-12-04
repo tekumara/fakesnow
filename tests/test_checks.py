@@ -1,7 +1,7 @@
 import pytest
 import sqlglot
 
-from fakesnow.checks import is_unqualified_table_expression
+from fakesnow.checks import _Core, is_unqualified_table_expression
 
 
 def test_check_unqualified_select() -> None:
@@ -88,3 +88,17 @@ def test_check_table_function_does_not_require_current_database() -> None:
 )
 def test_check_unqualified_joins(sql: str, expected: tuple[bool, bool]) -> None:
     assert is_unqualified_table_expression(sqlglot.parse_one(sql)) == expected
+
+
+def test_core_check_gives_up_past_its_depth() -> None:
+    ctes = ", ".join(["c0 AS (SELECT 1 AS ID)", *(f"c{i} AS (SELECT ID FROM c{i - 1})" for i in range(1, 101))])
+    query = sqlglot.parse_one(f"WITH {ctes} SELECT ID FROM c100", read="snowflake")
+    selects = [cte.this for cte in query.args["with_"].expressions]
+
+    # worked out from the top, the chain is too deep, so the query isn't taken as a core SELECT
+    assert _Core(lambda _: None).entries(query) is None
+
+    # worked out a level at a time from the bottom, as levels are judged, it is
+    core = _Core(lambda _: None)
+    assert all(core.entries(select) is not None for select in selects)
+    assert core.entries(query) is not None
