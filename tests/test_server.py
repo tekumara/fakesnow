@@ -282,6 +282,17 @@ def test_server_query_reports_returned_rows(server_query: ServerQuery) -> None:
     assert data["returned"] == 2
 
 
+def test_server_query_reports_output_format_parameters(server_query: ServerQuery) -> None:
+    # the Node.js connector reads output formats from parameters and crashes on BINARY without BINARY_OUTPUT_FORMAT
+    params = {p["name"]: p["value"] for p in server_query("select 1")["data"]["parameters"]}
+
+    assert params["BINARY_OUTPUT_FORMAT"] == "HEX"
+    assert params["DATE_OUTPUT_FORMAT"] == "YYYY-MM-DD"
+    assert params["TIME_OUTPUT_FORMAT"] == "HH24:MI:SS"
+    assert params["TIMESTAMP_OUTPUT_FORMAT"] == "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM"
+    assert params["TIMESTAMP_NTZ_OUTPUT_FORMAT"] == "YYYY-MM-DD HH24:MI:SS.FF3"
+
+
 def test_server_executemany_qmark(server: dict) -> None:
     with (
         snowflake.connector.connect(**server, database="db1", schema="schema1", paramstyle="qmark") as conn,

@@ -248,7 +248,14 @@ def query_result_response(
     return JSONResponse(
         {
             "data": {
-                "parameters": [{"name": "TIMEZONE", "value": "Etc/UTC"}],
+                "parameters": [
+                    {"name": "TIMEZONE", "value": "Etc/UTC"},
+                    {"name": "BINARY_OUTPUT_FORMAT", "value": "HEX"},
+                    {"name": "DATE_OUTPUT_FORMAT", "value": "YYYY-MM-DD"},
+                    {"name": "TIME_OUTPUT_FORMAT", "value": "HH24:MI:SS"},
+                    {"name": "TIMESTAMP_OUTPUT_FORMAT", "value": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM"},
+                    {"name": "TIMESTAMP_NTZ_OUTPUT_FORMAT", "value": "YYYY-MM-DD HH24:MI:SS.FF3"},
+                ],
                 "rowtype": rowtype,
                 "total": total,
                 # results are never chunked, so every row is returned inline. The Node.js connector
