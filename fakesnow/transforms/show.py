@@ -358,17 +358,16 @@ def show_indexes(expression: Expr, current_database: str | None, current_schema:
             CASE WHEN constraint_type = 'PRIMARY KEY' THEN 'SYS_INDEX_' || table_name || '_PRIMARY'
                  ELSE 'SYS_INDEX_' || table_name || '_UNIQUE_' || array_to_string(constraint_column_names, '_')
             END AS name,
-            'KEY_VALUE_INDEX' AS kind,
             'Y' AS is_unique,
+            table_name AS "table",
             '[' || array_to_string(constraint_column_names, ',') || ']' AS columns,
             '[]' AS included_columns,
-            'ACTIVE' AS status,
-            table_name AS "table",
             database_name,
             schema_name,
             'SYSADMIN' AS owner,
-            'ROLE' AS owner_role_type,
-            NULL::VARCHAR AS status_info
+            'ACTIVE' AS status,
+            NULL::VARCHAR AS status_info,
+            'ROLE' AS owner_role_type
         FROM duckdb_constraints()
         WHERE {" AND ".join(where)}
         ORDER BY database_name, schema_name, table_name, constraint_type, name

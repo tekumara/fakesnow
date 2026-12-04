@@ -719,17 +719,16 @@ def _index(table: str, name: str, columns: str, schema: str = "SCHEMA1") -> dict
     return {
         "created_on": datetime.datetime(1970, 1, 1, 0, 0, tzinfo=pytz.utc),
         "name": name,
-        "kind": "KEY_VALUE_INDEX",
         "is_unique": "Y",
+        "table": table,
         "columns": columns,
         "included_columns": "[]",
-        "status": "ACTIVE",
-        "table": table,
         "database_name": "DB1",
         "schema_name": schema,
         "owner": "SYSADMIN",
-        "owner_role_type": "ROLE",
+        "status": "ACTIVE",
         "status_info": None,
+        "owner_role_type": "ROLE",
     }
 
 
@@ -739,6 +738,20 @@ def test_show_indexes_in_table(dcur: snowflake.connector.cursor.DictCursor) -> N
 
     dcur.execute("show indexes in table example")
 
+    assert [r.name for r in (dcur.description or ())] == [
+        "created_on",
+        "name",
+        "is_unique",
+        "table",
+        "columns",
+        "included_columns",
+        "database_name",
+        "schema_name",
+        "owner",
+        "status",
+        "status_info",
+        "owner_role_type",
+    ]
     assert dcur.fetchall() == [
         _index("EXAMPLE", "SYS_INDEX_EXAMPLE_PRIMARY", "[ID]"),
         _index("EXAMPLE", "SYS_INDEX_EXAMPLE_UNIQUE_CODE", "[CODE]"),
