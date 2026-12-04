@@ -81,6 +81,7 @@ from fakesnow.transforms.transforms import (
     tag as tag,
     timestamp_ntz as timestamp_ntz,
     timestamp_offsets as timestamp_offsets,
+    to_char_tz_offset as to_char_tz_offset,
     to_date as to_date,
     to_decimal as to_decimal,
     to_timestamp as to_timestamp,
