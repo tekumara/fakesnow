@@ -106,7 +106,7 @@ def test_timestamp_tz_with_unrecognised_zone(cur: snowflake.connector.cursor.Sno
         ("America/Chicago", "2024-01-15 15:00:00 +00:00", "2024-01-15T09:00:00-06:00"),
         ("America/Chicago", "2024-07-15 15:00:00 +00:00", "2024-07-15T10:00:00-05:00"),
         ("Asia/Kolkata", "2024-01-15 15:00:00 +00:00", "2024-01-15T20:30:00+05:30"),
-        ("UTC", "2024-01-15 15:00:00 +02:00", "2024-01-15T13:00:00+00:00"),
+        ("UTC", "2024-01-15 15:00:00 +02:00", "2024-01-15T13:00:00Z"),
     ],
 )
 def test_convert_timezone_to_char_offset(
@@ -138,6 +138,15 @@ def test_convert_timezone_to_char_offset_from_timestamp_ntz(cur: snowflake.conne
     assert cur.execute(sql).fetchall() == [("2024-01-15T10:00:00-05:00",)]
 
 
-def test_convert_timezone_to_char_offset_null(cur: snowflake.connector.cursor.SnowflakeCursor):
-    sql = "select to_varchar(convert_timezone('America/New_York', null::timestamp_tz), 'HH24:MI TZH:TZM')"
+@pytest.mark.parametrize(
+    ("zone", "instant", "fmt"),
+    [
+        ("'America/New_York'", "null::timestamp_tz", "HH24:MI TZH:TZM"),
+        ("null", "'2024-01-15 15:00:00 +00:00'::timestamp_tz", "TZH:TZM"),
+    ],
+)
+def test_convert_timezone_to_char_offset_null(
+    cur: snowflake.connector.cursor.SnowflakeCursor, zone: str, instant: str, fmt: str
+):
+    sql = f"select to_varchar(convert_timezone({zone}, {instant}), '{fmt}')"
     assert cur.execute(sql).fetchall() == [(None,)]
