@@ -171,6 +171,57 @@ def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
     assert "002003 (42S02): Catalog Error: Table with name THIS_DOES_NOT_EXIST does not exist!" in str(excinfo.value)
 
 
+def test_describe_table_multi_column_primary_key(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table example (id int, version int, name varchar, primary key (id, version))")
+
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["primary key"]) for row in dcur.fetchall()] == [
+        ("ID", "Y"),
+        ("VERSION", "Y"),
+        ("NAME", "N"),
+    ]
+
+
+def test_describe_table_unique_key(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table example (id int primary key, code varchar unique, name varchar)")
+
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("ID", "N"),
+        ("CODE", "Y"),
+        ("NAME", "N"),
+    ]
+
+
+def test_describe_table_keys_ignore_same_named_table_in_other_schema(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute("create table example (id int, code varchar)")
+    dcur.execute("create schema other")
+    dcur.execute("create table other.example (id int primary key, code varchar unique)")
+
+    dcur.execute("describe table schema1.example")
+
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("ID", "N", "N"),
+        ("CODE", "N", "N"),
+    ]
+
+
+def test_describe_table_temporary_table_keys(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create temporary table example (id int primary key, code varchar unique, name varchar)")
+
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("ID", "Y", "N"),
+        ("CODE", "N", "Y"),
+        ("NAME", "N", "N"),
+    ]
+
+
 def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """

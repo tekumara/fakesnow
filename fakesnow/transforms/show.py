@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Literal
 
+import snowflake.connector.errors
 import sqlglot
+from duckdb import DuckDBPyConnection
 from sqlglot import Expr, TokenType, exp
 
 
@@ -295,6 +297,111 @@ def show_keys(
                 raise NotImplementedError(f"SHOW PRIMARY KEYS with {scope_kind}")
         return sqlglot.parse_one(statement)
     return expression
+
+
+_SHOW_INDEXES_TERSE_SQL = """
+    SELECT
+        NULL::TIMESTAMPTZ AS created_on,
+        NULL::VARCHAR AS name,
+        NULL::VARCHAR AS kind,
+        NULL::VARCHAR AS database_name,
+        NULL::VARCHAR AS schema_name
+    WHERE FALSE
+"""
+
+_SHOW_INDEXES_SQL = """
+    SELECT
+        NULL::TIMESTAMPTZ AS created_on,
+        NULL::VARCHAR AS name,
+        NULL::VARCHAR AS is_unique,
+        NULL::VARCHAR AS "table",
+        NULL::VARCHAR AS columns,
+        NULL::VARCHAR AS included_columns,
+        NULL::VARCHAR AS database_name,
+        NULL::VARCHAR AS schema_name,
+        NULL::VARCHAR AS owner,
+        NULL::VARCHAR AS status,
+        NULL::VARCHAR AS status_info,
+        NULL::VARCHAR AS owner_role_type
+    WHERE FALSE
+"""
+
+_SHOW_INDEXES_IN_TABLE_SQL = """
+    SELECT
+        NULL::TIMESTAMPTZ AS created_on,
+        NULL::VARCHAR AS name,
+        NULL::VARCHAR AS is_unique,
+        NULL::VARCHAR AS "table",
+        NULL::VARCHAR AS key_expressions,
+        NULL::VARCHAR AS included_expressions,
+        NULL::VARCHAR AS database_name,
+        NULL::VARCHAR AS schema_name,
+        NULL::VARCHAR AS owner,
+        NULL::VARCHAR AS status,
+        NULL::VARCHAR AS status_info,
+        NULL::VARCHAR AS owner_role_type,
+        NULL::VARCHAR AS kind,
+        NULL::DECIMAL(9, 0) AS progress_percentage,
+        NULL::BIGINT AS storage_bytes
+    WHERE FALSE
+"""
+
+
+def show_indexes(expression: Expr, current_database: str | None, duck_conn: DuckDBPyConnection) -> Expr:
+    """Transform SHOW [TERSE] INDEXES for standard tables to a zero-row query with Snowflake's schema.
+
+    Standard tables have no indexes unless created explicitly via CREATE INDEX; constraints do not
+    produce rows here. Target validation matches live Snowflake errors for missing scopes or tables.
+
+    See https://docs.snowflake.com/en/sql-reference/sql/show-indexes
+    """
+    if not (isinstance(expression, exp.Show) and expression.name.upper() == "INDEXES"):
+        return expression
+
+    scope_kind = expression.args.get("scope_kind")
+    table_expr = expression.find(exp.Table)
+
+    if scope_kind not in (None, "ACCOUNT", "DATABASE", "SCHEMA", "TABLE"):
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=(
+                "SQL compilation error:\n"
+                f"Unsupported statement type 'Cannot show objects of type KEY VALUE TABLE INDEX in {scope_kind}'."
+            ),
+            errno=2041,
+            sqlstate="42601",
+        )
+
+    if scope_kind in ("DATABASE", "SCHEMA") and table_expr is not None:
+        if scope_kind == "DATABASE":
+            query = "SELECT 1 FROM _fs_global._fs_information_schema._fs_show_databases WHERE name = ? LIMIT 1"
+            params = None if table_expr.db else [table_expr.name]
+        else:
+            db = table_expr.db or current_database
+            schema = "information_schema" if table_expr.name == "INFORMATION_SCHEMA" else table_expr.name
+            query = (
+                "SELECT 1 FROM _fs_global._fs_information_schema._fs_show_schemas "
+                "WHERE database_name = ? AND name = ? LIMIT 1"
+            )
+            params = None if (table_expr.catalog or not db) else [db, schema]
+        with duck_conn.cursor() as cur:
+            if not params or not cur.execute(query, params).fetchone():
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="SQL compilation error:\nObject does not exist, or operation cannot be performed.",
+                    errno=2043,
+                    sqlstate="02000",
+                )
+
+    table = table_expr if scope_kind == "TABLE" else None
+    sql = (
+        _SHOW_INDEXES_TERSE_SQL
+        if expression.args.get("terse")
+        else (_SHOW_INDEXES_IN_TABLE_SQL if table else _SHOW_INDEXES_SQL)
+    )
+    select = sqlglot.parse_one(sql, read="duckdb")
+    if table:
+        assert isinstance(select, exp.Select)
+        select = select.from_(table.copy())
+    return select
 
 
 SQL_CREATE_VIEW_SHOW_PROCEDURES = """

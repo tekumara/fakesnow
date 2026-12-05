@@ -324,14 +324,26 @@ SELECT
     'COLUMN' AS "kind",
     CASE WHEN is_nullable = 'YES' THEN 'Y' ELSE 'N' END AS "null?",
     column_default AS "default",
-    'N' AS "primary key",
-    'N' AS "unique key",
+    CASE WHEN c.pk THEN 'Y' ELSE 'N' END AS "primary key",
+    CASE WHEN c.uq THEN 'Y' ELSE 'N' END AS "unique key",
     NULL::VARCHAR AS "check",
     NULL::VARCHAR AS "expression",
     NULL::VARCHAR AS "comment",
     NULL::VARCHAR AS "policy name",
     NULL::JSON AS "privacy domain",
 FROM ${source}
+LEFT JOIN (
+    SELECT
+        col,
+        bool_or(constraint_type = 'PRIMARY KEY') AS pk,
+        bool_or(constraint_type = 'UNIQUE') AS uq
+    FROM duckdb_constraints(), UNNEST(constraint_column_names) AS u(col)
+    WHERE database_name = ${constraint_catalog}
+      AND schema_name = ${constraint_schema}
+      AND table_name = ${constraint_table}
+      AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+    GROUP BY col
+) c ON c.col = column_name
 WHERE table_catalog = ${catalog} AND table_schema = ${schema} AND table_name = ${table}
 ORDER BY ordinal_position
 """
@@ -344,12 +356,17 @@ def describe_table_sql(
     table: str,
     *,
     source: str = "_fs_information_schema._fs_columns",
+    constraint_target: tuple[str, str, str] | None = None,
 ) -> str:
+    c_catalog, c_schema, c_table = constraint_target or (catalog or "", schema or "", table)
     return SQL_DESCRIBE_TABLE.substitute(
         source=source,
         catalog=exp.Literal.string(catalog or "").sql(dialect="duckdb"),
         schema=exp.Literal.string(schema or "").sql(dialect="duckdb"),
         table=exp.Literal.string(table).sql(dialect="duckdb"),
+        constraint_catalog=exp.Literal.string(c_catalog).sql(dialect="duckdb"),
+        constraint_schema=exp.Literal.string(c_schema).sql(dialect="duckdb"),
+        constraint_table=exp.Literal.string(c_table).sql(dialect="duckdb"),
     )
 
 
