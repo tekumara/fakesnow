@@ -580,6 +580,10 @@ class FakeSnowflakeCursor:
         except duckdb.CatalogException as e:
             # minimal processing to make it look like a snowflake exception, message content may differ
             msg = cast(str, e.args[0]).split("\n")[0]
+            if msg.endswith("already exists!"):
+                # eg: renaming a table to the name of another. Matching the end of the message
+                # keeps a missing object whose name contains "already exists" at 002003.
+                raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=2002, sqlstate="42710") from e
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=2003, sqlstate="42S02") from e
         except duckdb.TransactionException as e:
             if "cannot rollback - no transaction is active" in str(
