@@ -491,9 +491,7 @@ def date_trunc_date(expression: Expr) -> Expr:
                 not isinstance(projection, exp.Alias)
                 # a star, eg: * REPLACE (DATE_TRUNC(...) AS d), names each of its columns itself
                 and not projection.is_star
-                and any(
-                    _date_trunc_is_rewritten(trunc) for trunc in projection.find_all(exp.DateTrunc, exp.TimestampTrunc)
-                )
+                and projection.find(exp.DateTrunc, exp.TimestampTrunc)
             ):
                 # Name the projection as Snowflake does, the upper-cased expression, before the call is replaced.
                 # Otherwise the name would be the macro call, or "NULL" for each untyped NULL, and dict-based row
@@ -502,7 +500,7 @@ def date_trunc_date(expression: Expr) -> Expr:
                 projection.replace(exp.alias_(projection, name.upper(), quoted=True))
         return expression
 
-    if not isinstance(expression, (exp.DateTrunc, exp.TimestampTrunc)) or not _date_trunc_is_rewritten(expression):
+    if not isinstance(expression, (exp.DateTrunc, exp.TimestampTrunc)):
         return expression
 
     input_ = expression.this
@@ -529,16 +527,6 @@ def _trunc_as_written(expression: Expr) -> Expr:
     if "start" in meta and "end" in meta and meta["end"] - meta["start"] + 1 == len("DATE_TRUNC"):
         return exp.TimestampTrunc(this=expression.this, unit=exp.var(expression.text("unit").upper()))
     return exp.Trunc(this=expression.this, decimals=expression.args["unit"])
-
-
-def _date_trunc_is_rewritten(trunc: exp.DateTrunc | exp.TimestampTrunc) -> bool:
-    """Whether date_trunc_date replaces this call: its input is NULL, a DATE, or of a type not known until binding."""
-    input_ = trunc.this
-    return (
-        isinstance(input_, exp.Null)
-        or not input_.type
-        or input_.is_type(exp.DataType.Type.UNKNOWN, exp.DataType.Type.DATE)
-    )
 
 
 def dateadd_string_literal_timestamp_cast(expression: Expr) -> Expr:

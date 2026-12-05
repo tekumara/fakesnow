@@ -257,15 +257,6 @@ def test_date_trunc_date() -> None:
     )
 
 
-def test_date_trunc_date_timestamp_noop() -> None:
-    assert (
-        sqlglot.parse_one("SELECT DATE_TRUNC('month', ts::timestamp_ntz) FROM t", read="snowflake")
-        .transform(date_trunc_date)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(DATE_TRUNC('MONTH', CAST(ts AS TIMESTAMP)) AS TIMESTAMP) FROM t"
-    )
-
-
 def test_date_trunc_date_untyped_null() -> None:
     assert (
         sqlglot.parse_one("SELECT DATE_TRUNC('month', NULL)", read="snowflake")
