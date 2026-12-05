@@ -53,7 +53,8 @@ def alter_table_add_multiple_columns(
 
     for action in actions:
         new_alter = exp.Alter(
-            this=expression.this,
+            # each statement gets its own table, which binding can rewrite, eg: to a temporary table's storage
+            this=expression.this.copy(),
             kind=expression.args.get("kind"),
             exists=expression.args.get("exists"),
             actions=[action],

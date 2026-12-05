@@ -49,7 +49,6 @@ def test_describe(cur: snowflake.connector.cursor.SnowflakeCursor):
         ResultMetadata(name='XTIMESTAMP_NTZ', type_code=8, display_size=None, internal_size=None, precision=0, scale=9, is_nullable=True),
         ResultMetadata(name='XTIMESTAMP_NTZ9', type_code=8, display_size=None, internal_size=None, precision=0, scale=9, is_nullable=True),
         ResultMetadata(name='XTIMESTAMP_TZ', type_code=7, display_size=None, internal_size=None, precision=0, scale=9, is_nullable=True),
-        # TODO: TIMESTAMP_LTZ type_code=6
         ResultMetadata(name='XDATE', type_code=3, display_size=None, internal_size=None, precision=None, scale=None, is_nullable=True),
         ResultMetadata(name='XTIME', type_code=12, display_size=None, internal_size=None, precision=0, scale=9, is_nullable=True),
         ResultMetadata(name='XBINARY', type_code=11, display_size=None, internal_size=8388608, precision=None, scale=None, is_nullable=True),
@@ -84,6 +83,87 @@ def test_describe_semi_structured_access(cur: snowflake.connector.cursor.Snowfla
     # fmt: on
 
 
+def test_describe_timestamp_ltz_cast(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # duckdb has one type for both, snowflake describes them with their own type codes, see
+    # https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-api#label-python-connector-type-codes
+    cur.execute("select '2026-10-26 01:02:03'::timestamp_ltz as l, '2026-10-26 01:02:03'::timestamp_tz as z")
+
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("L", 6), ("Z", 7)]
+
+
+def test_describe_current_timestamp(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # see https://docs.snowflake.com/en/sql-reference/functions/current_timestamp
+    cur.execute("select current_timestamp as c, getdate() as g, systimestamp() as s")
+
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("C", 6), ("G", 6), ("S", 6)]
+
+
+def test_describe_timestamp_ltz_column(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (l timestamp_ltz, z timestamp_tz)")
+
+    assert [(d.name, d.type_code) for d in (cur.describe("select * from example") or ())] == [("L", 6), ("Z", 7)]
+
+
+@pytest.mark.parametrize("table", ["example", "db1.schema1.example"])
+def test_describe_timestamp_ltz_temporary_column(cur: snowflake.connector.cursor.SnowflakeCursor, table: str):
+    cur.execute("create temporary table example (l timestamp_ltz, z timestamp_tz)")
+    cur.execute(f"select l, z from {table}")
+
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("L", 6), ("Z", 7)]
+
+
+def test_describe_timestamp_ltz_temporary_shadows_permanent(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # The temporary table takes precedence over a permanent table of the same name.
+    cur.execute("create table example (ts timestamp_tz)")
+    cur.execute("create temporary table example (ts timestamp_ltz)")
+    cur.execute("select ts from example")
+
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("TS", 6)]
+
+
+@pytest.mark.parametrize("current_schema", ["schema1", "other"])
+@pytest.mark.parametrize(
+    "permanent_type,temporary_type,expected",
+    [("timestamp_tz", "timestamp_ltz", 7), ("timestamp_ltz", "timestamp_tz", 6)],
+)
+def test_describe_timestamp_ltz_permanent_beside_temporary_in_another_schema(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    current_schema: str,
+    permanent_type: str,
+    temporary_type: str,
+    expected: int,
+):
+    cur.execute(f"create table example (ts {permanent_type})")
+    cur.execute("create schema other")
+    cur.execute(f"create temporary table other.example (ts {temporary_type})")
+    cur.execute(f"use schema {current_schema}")
+    cur.execute("select ts from db1.schema1.example")
+
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("TS", expected)]
+
+
+def test_describe_timestamp_ltz_cte_shadows_temporary(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create temporary table example (ts timestamp_ltz)")
+    cur.execute("with example as (select null::timestamp_tz as ts) select * from example")
+
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("TS", 7)]
+
+
+@pytest.mark.parametrize("table", ['"MiXeD"', 'db1.schema1."MiXeD"'])
+def test_describe_timestamp_ltz_temporary_quoted(cur: snowflake.connector.cursor.SnowflakeCursor, table: str):
+    cur.execute('create temporary table "MiXeD" ("lColumn" timestamp_ltz)')
+    cur.execute(f'select "lColumn" from {table}')
+
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("lColumn", 6)]
+
+
+def test_describe_table_timestamp_ltz(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (l timestamp_ltz, z timestamp_tz)")
+
+    cur.execute("describe table example")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [("L", "TIMESTAMP_LTZ(9)"), ("Z", "TIMESTAMP_TZ(9)")]
+
+
 def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """
@@ -93,7 +173,7 @@ def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
             XINT INT, XINTEGER INTEGER, XBIGINT BIGINT, XSMALLINT SMALLINT, XTINYINT TINYINT, XBYTEINT BYTEINT,
             XVARCHAR20 VARCHAR(20), XVARCHAR VARCHAR, XTEXT TEXT,
             XTIMESTAMP TIMESTAMP, XTIMESTAMP_NTZ TIMESTAMP_NTZ, XTIMESTAMP_NTZ9 TIMESTAMP_NTZ(9), XTIMESTAMP_TZ TIMESTAMP_TZ, XDATE DATE, XTIME TIME,
-            XBINARY BINARY, /* XARRAY ARRAY, XOBJECT OBJECT */ XVARIANT VARIANT
+            XBINARY BINARY, XARRAY ARRAY, XOBJECT OBJECT, XVARIANT VARIANT
         )
         """
     )
@@ -136,6 +216,8 @@ def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
         {"name": "XDATE", "type": "DATE", **common},
         {"name": "XTIME", "type": "TIME(9)", **common},
         {"name": "XBINARY", "type": "BINARY(8388608)", **common},
+        {"name": "XARRAY", "type": "ARRAY", **common},
+        {"name": "XOBJECT", "type": "OBJECT", **common},
         {"name": "XVARIANT", "type": "VARIANT", **common},
     ]
 
@@ -369,3 +451,118 @@ def test_description_update(dcur: snowflake.connector.cursor.DictCursor):
         ResultMetadata(name='number of multi-joined rows updated', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True)
     ]
     # fmt: on
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select l from example",
+        "select * from (select * from example)",
+        "with c as (select * from example) select * from c",
+        "select dateadd(day, 1, l) from example",
+    ],
+)
+def test_describe_timestamp_ltz_projection(cur: snowflake.connector.cursor.SnowflakeCursor, query: str):
+    cur.execute("create table example (l timestamp_ltz)")
+    cur.execute(query)
+    assert [d.type_code for d in (cur.description or ())] == [6]
+
+
+def test_describe_timestamp_ltz_quoted(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("""create table "MiXeD" ("l'Column" timestamp_ltz)""")
+    cur.execute("""select "l'Column" from "MiXeD" """)
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("l'Column", 6)]
+
+
+@pytest.mark.parametrize(
+    "ddl,query",
+    [
+        ("create table if not exists example (l timestamp_tz)", "select l from example"),
+        ("alter table example add column if not exists l timestamp_tz", "select l from example"),
+        ("alter table example rename column l to m", "select m from example"),
+        ("alter table example rename to renamed", "select l from renamed"),
+    ],
+)
+def test_describe_timestamp_ltz_preserved(cur: snowflake.connector.cursor.SnowflakeCursor, ddl: str, query: str):
+    cur.execute("create table example (l timestamp_ltz)")
+    cur.execute(ddl)
+    cur.execute(query)
+    assert [d.type_code for d in (cur.description or ())] == [6]
+
+
+def test_describe_timestamp_ltz_replaced(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (l timestamp_ltz)")
+    cur.execute("create or replace table example (l timestamp_tz)")
+    cur.execute("select l from example")
+    assert [d.type_code for d in (cur.description or ())] == [7]
+
+
+def test_describe_timestamp_ltz_dropped_column(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (l timestamp_ltz, n int)")
+    cur.execute("alter table example drop column l")
+    cur.execute("alter table example add column l timestamp_tz")
+    cur.execute("select l from example")
+    assert [d.type_code for d in (cur.description or ())] == [7]
+
+
+@pytest.mark.parametrize("kind", ["table", "view"])
+def test_describe_timestamp_ltz_created_as_cast(cur: snowflake.connector.cursor.SnowflakeCursor, kind: str):
+    cur.execute(f"create {kind} example as select '2026-10-26'::timestamp_ltz as l")
+    cur.execute("select l from example")
+    assert [d.type_code for d in (cur.description or ())] == [6]
+
+
+def test_describe_timestamp_ltz_renamed_view(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create view example as select '2026-10-26'::timestamp_ltz as l")
+    cur.execute("alter view example rename to renamed")
+    cur.execute("select l from renamed")
+    assert [d.type_code for d in (cur.description or ())] == [6]
+
+
+def test_describe_timestamp_ltz_temporary_table_added_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create temporary table example (id int)")
+    cur.execute("alter table example add column l1 timestamp_ltz, l2 timestamp_ltz")
+    cur.execute("select l1, l2 from example")
+    assert [(d.name, d.type_code) for d in (cur.description or ())] == [("L1", 6), ("L2", 6)]
+
+
+def test_describe_timestamp_ltz_set_data_type(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # local-only: Snowflake rejects changing TIMESTAMP_LTZ to TIMESTAMP_NTZ, see
+    # https://docs.snowflake.com/en/sql-reference/sql/alter-table-column, but where fakesnow allows it
+    # the column mustn't keep describing as LTZ.
+    cur.execute("create table example (l timestamp_ltz)")
+    cur.execute("alter table example alter column l set data type timestamp_ntz")
+    cur.execute("select coalesce(l, '2026-10-26'::timestamp_tz) c from example")
+    assert [d.type_code for d in (cur.description or ())] == [7]
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        ['create schema "lower_s"', 'use schema "lower_s"'],
+        ['create database "lower_d"', 'use database "lower_d"', "create schema s", "use schema s"],
+    ],
+    ids=["schema", "database"],
+)
+def test_describe_timestamp_ltz_quoted_current_namespace(
+    cur: snowflake.connector.cursor.SnowflakeCursor, setup: list[str]
+):
+    for statement in setup:
+        cur.execute(statement)
+    cur.execute("create table example (l timestamp_ltz)")
+    cur.execute("select l from example")
+    assert [d.type_code for d in (cur.description or ())] == [6]
+
+
+def test_describe_timestamp_ltz_temporary_without_executing(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create temporary table example (l timestamp_ltz, z timestamp_tz)")
+
+    assert [(d.name, d.type_code) for d in (cur.describe("select * from example") or ())] == [("L", 6), ("Z", 7)]
+
+
+@pytest.mark.parametrize("kind", ["table", "view"])
+def test_describe_timestamp_ltz_rename_of_missing_source(cur: snowflake.connector.cursor.SnowflakeCursor, kind: str):
+    cur.execute("create table example (l timestamp_ltz)")
+    cur.execute(f"alter {kind} if exists missing rename to example")
+    cur.execute("select l from example")
+    assert [d.type_code for d in (cur.description or ())] == [6]

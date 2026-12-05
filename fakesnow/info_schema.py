@@ -18,6 +18,7 @@ create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
     ext_column_name varchar,
     ext_character_maximum_length integer,
     ext_character_octet_length integer,
+    ext_data_type varchar,
     PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
 )
 """
@@ -76,6 +77,7 @@ def columns_projection_sql(
     table_name: str,
     char_max_length: str,
     char_octet_length: str,
+    data_type: str,
 ) -> str:
     """Shared Snowflake INFORMATION_SCHEMA.COLUMNS SELECT projection for permanent and temp views."""
     return f"""    {table_catalog} AS TABLE_CATALOG,
@@ -91,8 +93,8 @@ def columns_projection_sql(
         WHEN columns.data_type = 'DOUBLE' THEN 'FLOAT'
         WHEN columns.data_type = 'BLOB' THEN 'BINARY'
         WHEN columns.data_type = 'TIMESTAMP' THEN 'TIMESTAMP_NTZ'
-        WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN 'TIMESTAMP_TZ'
-        WHEN columns.data_type = 'JSON' THEN 'VARIANT'
+        WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN coalesce({data_type}, 'TIMESTAMP_TZ')
+        WHEN columns.data_type = 'JSON' THEN coalesce({data_type}, 'VARIANT')
         ELSE columns.data_type
     END AS DATA_TYPE,
     {char_max_length} AS CHARACTER_MAXIMUM_LENGTH,
@@ -178,6 +180,7 @@ select
         table_name="columns.table_name",
         char_max_length="ext.ext_character_maximum_length",
         char_octet_length="ext.ext_character_octet_length",
+        data_type="ext.ext_data_type",
     )
 }
 from system.information_schema.columns columns

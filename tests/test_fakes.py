@@ -196,6 +196,45 @@ def test_create_table_as(dcur: snowflake.connector.cursor.SnowflakeCursor) -> No
     assert dindent(dcur.fetchall()) == [{"ID": 1, "PAYLOAD": '{\n  "a": 1\n}'}]
 
 
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "create table example as select x, x::array from source",
+        "create view example as select x, x::array from source",
+        "create temporary table example as select count(*) from source",
+        "create table example as (select x + 1 from source)",
+    ],
+)
+def test_create_as_select_unnamed_expression(cur: snowflake.connector.cursor.SnowflakeCursor, statement: str) -> None:
+    cur.execute("create table source (x variant)")
+    with pytest.raises(ProgrammingError) as excinfo:
+        cur.execute(statement)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (2022, "42601")
+    assert excinfo.value.raw_msg == "SQL compilation error:\nMissing column specification"
+
+
+@pytest.mark.parametrize(
+    ("statement", "columns"),
+    [
+        ("create view example (a) as select x::array from source", [("A",)]),
+        ("create table example as select (x) from source", [("X",)]),
+        ("create view example as select s.* from source s", [("X",)]),
+        ("create table example as select identifier('x') from source", [("X",)]),
+        ("create table example as select x from source union all select x::array from source", [("X",)]),
+    ],
+    ids=["column-list", "parenthesised-column", "qualified-star", "identifier", "union"],
+)
+def test_create_as_select_named_columns(
+    cur: snowflake.connector.cursor.SnowflakeCursor, statement: str, columns: list[tuple[str]]
+) -> None:
+    cur.execute("create table source (x variant)")
+    cur.execute(statement)
+    cur.execute(
+        "select column_name from information_schema.columns where table_name = 'EXAMPLE' order by ordinal_position"
+    )
+    assert cur.fetchall() == columns
+
+
 def test_dateadd_date_cast(dcur: snowflake.connector.DictCursor):
     q = """
     SELECT

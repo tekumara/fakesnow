@@ -15,6 +15,9 @@ from fakesnow.variables import Variables
 
 SUCCESS_NOP = sqlglot.parse_one("SELECT 'Statement executed successfully.' as status")
 
+# the meta key of a transformed data type that holds the snowflake type it was declared as
+SNOWFLAKE_TYPE = "snowflake_type"
+
 # the version fakesnow reports as the snowflake server version, both from CURRENT_VERSION() and in
 # the login response. clients gate on the major version, eg: flyway won't run below snowflake 3.
 SERVER_VERSION = "10.0.0"
@@ -318,6 +321,7 @@ SELECT
          WHEN data_type = 'TEXT' THEN 'VARCHAR(' || coalesce(character_maximum_length,16777216)  || ')'
          WHEN data_type = 'TIMESTAMP_NTZ' THEN 'TIMESTAMP_NTZ(9)'
          WHEN data_type = 'TIMESTAMP_TZ' THEN 'TIMESTAMP_TZ(9)'
+         WHEN data_type = 'TIMESTAMP_LTZ' THEN 'TIMESTAMP_LTZ(9)'
          WHEN data_type = 'TIME' THEN 'TIME(9)'
          WHEN data_type = 'BINARY' THEN 'BINARY(8388608)'
         ELSE data_type END AS "type",
@@ -1448,7 +1452,10 @@ def semi_structured_types(expression: Expr) -> Expr:
         exp.DataType.Type.OBJECT,
         exp.DataType.Type.VARIANT,
     ]:
-        return exp.DataType(this=exp.DataType.Type.JSON, nested=False)
+        json = exp.DataType(this=exp.DataType.Type.JSON, nested=False)
+        # keep the declared type, which DuckDB doesn't, for the column metadata the session catalog records
+        json.meta[SNOWFLAKE_TYPE] = expression.this.value
+        return json
 
     return expression
 
