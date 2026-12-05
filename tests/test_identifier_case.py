@@ -3,12 +3,14 @@ from __future__ import annotations
 import os
 import tempfile
 
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import snowflake.connector
 import snowflake.connector.cursor
 import snowflake.connector.errors
+import snowflake.connector.pandas_tools
 
 import fakesnow
 from tests.utils import dindent
@@ -452,6 +454,62 @@ def test_connect_schema_main_does_not_bind_to_duckdb_builtin_main(_fakesnow_no_a
         assert excinfo.value.errno == 90106
 
 
+def test_public_search_path_fallback_skips_miscased_table_in_current_schema(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE SCHEMA PUBLIC")
+    cur.execute("CREATE TABLE PUBLIC.t (v INT)")
+    cur.execute("INSERT INTO PUBLIC.t VALUES (2)")
+    cur.execute("USE SCHEMA schema1")
+    cur.execute('CREATE TABLE "t" (v INT)')
+    cur.execute('INSERT INTO "t" VALUES (1)')
+
+    cur.execute("SELECT v FROM t")
+    assert cur.fetchall() == [(2,)]
+
+    cur.execute('SELECT v FROM "t"')
+    assert cur.fetchall() == [(1,)]
+
+
+def test_temp_table_shadowing_respects_identifier_case(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TABLE t (id INT)")
+    cur.execute("INSERT INTO t VALUES (1)")
+    cur.execute('CREATE TABLE "t" ("id" INT)')
+    cur.execute('INSERT INTO "t" VALUES (2)')
+
+    cur.execute('CREATE TEMP TABLE "t" ("id" INT)')
+    cur.execute('INSERT INTO "t" VALUES (20)')
+
+    # Lowercase temp "t" shadows permanent "t" without shadowing uppercase T.
+    cur.execute("SELECT id FROM t")
+    assert cur.fetchall() == [(1,)]
+    cur.execute('SELECT "id" FROM "t"')
+    assert cur.fetchall() == [(20,)]
+
+    # Column case follows the resolved table.
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute('SELECT id FROM "t"')
+    assert excinfo.value.errno == 904
+
+
+def test_information_schema_quoted_lowercase_schema_rejected(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute('SELECT * FROM "information_schema".tables')
+    assert excinfo.value.errno == 2003
+
+
+def test_information_schema_quoted_lowercase_table_rejected(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute('SELECT * FROM information_schema."tables"')
+    assert excinfo.value.errno == 2003
+
+
 def test_table_alias_column_qualifier_case_sensitivity(
     dcur: snowflake.connector.cursor.DictCursor,
 ) -> None:
@@ -481,3 +539,79 @@ def test_table_alias_qualified_star_case_sensitivity(
     dcur.execute('SELECT "a".* FROM "foo" AS "a"')
     assert dcur.fetchall() == [{"id": 5}]
 
+
+def test_server_login_preserves_quoted_lowercase_database_and_schema(server: dict) -> None:
+    with snowflake.connector.connect(**server, database='"mydb"', schema='"myschema"') as conn:
+        assert conn.database == "mydb"
+        assert conn.schema == "myschema"
+        with conn.cursor() as cur:
+            cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")
+            assert cur.fetchall() == [("mydb", "myschema")]
+
+
+def test_connect_quoted_lowercase_schema_does_not_bind_to_uppercase(_fakesnow_no_auto_create: None) -> None:
+    with snowflake.connector.connect() as conn, conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db1")
+        cur.execute("CREATE SCHEMA db1.my_s")
+
+    with snowflake.connector.connect(database="db1", schema='"my_s"') as conn, conn.cursor() as cur:
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            cur.execute("CREATE TABLE t (id INT)")
+        assert excinfo.value.errno == 90106
+
+
+def test_write_pandas_quote_identifiers_true_preserves_lowercase(
+    conn: snowflake.connector.SnowflakeConnection,
+) -> None:
+    df = pd.DataFrame({"id": [1], "name": ["Ada"]})
+    snowflake.connector.pandas_tools.write_pandas(conn, df, "customers", auto_create_table=True, quote_identifiers=True)
+
+    with conn.cursor(snowflake.connector.cursor.DictCursor) as dcur:
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            dcur.execute("SELECT * FROM customers")
+        assert excinfo.value.errno == 2003
+
+        dcur.execute('SELECT "id", "name" FROM "customers"')
+        assert dcur.fetchall() == [{"id": 1, "name": "Ada"}]
+
+
+def test_write_pandas_quote_identifiers_false_uppercases_names(
+    conn: snowflake.connector.SnowflakeConnection,
+) -> None:
+    df = pd.DataFrame({"id": [1], "name": ["Ada"]})
+    snowflake.connector.pandas_tools.write_pandas(
+        conn, df, "customers", auto_create_table=True, quote_identifiers=False
+    )
+
+    with conn.cursor(snowflake.connector.cursor.DictCursor) as dcur:
+        dcur.execute("SELECT id, name FROM customers")
+        assert dcur.fetchall() == [{"ID": 1, "NAME": "Ada"}]
+
+
+def test_non_ascii_case_differing_identifiers_stay_distinct(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE t ("café" INT, "CAFÉ" INT)')
+    dcur.execute('INSERT INTO t ("café", "CAFÉ") VALUES (1, 2)')
+
+    dcur.execute('SELECT "café", "CAFÉ" FROM t')
+    assert dcur.fetchall() == [{"café": 1, "CAFÉ": 2}]
+
+
+def test_truncate_table_case_mismatch_raises_2003(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TABLE "customers" (id INT)')
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("TRUNCATE TABLE customers")
+    assert excinfo.value.errno == 2003
+    assert excinfo.value.sqlstate == "42S02"
+
+
+def test_use_schema_case_mismatch_rejected(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE SCHEMA "lower_s"')
+    cur.execute("USE SCHEMA schema1")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cur.execute("USE SCHEMA lower_s")
