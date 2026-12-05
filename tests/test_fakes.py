@@ -281,6 +281,113 @@ def test_datediff_string_literal_timestamp_cast(cur: snowflake.connector.cursor.
     assert cur.fetchall() == [(datetime.datetime(2023, 4, 2, 0, 0), datetime.datetime(2023, 3, 2, 0, 0), -44640)]
 
 
+@pytest.mark.parametrize(
+    ("part", "expected"),
+    [
+        ("year", datetime.date(2024, 1, 1)),
+        ("month", datetime.date(2024, 5, 1)),
+        ("week", datetime.date(2024, 5, 6)),
+        ("day", datetime.date(2024, 5, 9)),
+        ("hour", datetime.date(2024, 5, 9)),
+    ],
+)
+def test_date_trunc_date(cur: snowflake.connector.cursor.SnowflakeCursor, part: str, expected: datetime.date):
+    # see https://docs.snowflake.com/en/sql-reference/functions/date_trunc#examples
+    # Snowflake also tests the hour alias 'hh' with a DATE in snowpark-python's
+    # tests/integ/scala/test_function_suite.py::test_date_trunc.
+    cur.execute(f"select date_trunc('{part}', mydate) from (select '2024-05-09'::date as mydate)")
+    assert cur.fetchall() == [(expected,)]
+    assert cur.description[0].type_code == 3  # DATE
+
+
+@pytest.mark.parametrize(
+    ("part", "expected"),
+    [("month", datetime.datetime(2024, 5, 1)), ("hour", datetime.datetime(2024, 5, 9, 8))],
+)
+def test_date_trunc_timestamp(cur: snowflake.connector.cursor.SnowflakeCursor, part: str, expected: datetime.datetime):
+    cur.execute(
+        f"select date_trunc('{part}', mytimestamp) from (select '2024-05-09 08:50:57.891'::timestamp_ntz as mytimestamp)"
+    )
+    assert cur.fetchall() == [(expected,)]
+    assert cur.description[0].type_code == 8  # TIMESTAMP_NTZ
+
+
+def test_date_trunc_date_null(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select date_trunc('month', NULL::date)")
+    assert cur.fetchall() == [(None,)]
+    assert cur.description[0].type_code == 3  # DATE
+
+
+@pytest.mark.parametrize("sql", ["date_trunc('month', NULL)", "trunc(NULL, 'month')"])
+def test_date_trunc_untyped_null(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    # An untyped NULL isn't a DATE; Snowflake describes the result as TEXT.
+    cur.execute(f"select {sql} as d")
+    assert cur.fetchall() == [(None,)]
+    assert cur.description[0].name == "D"
+    assert cur.description[0].type_code == 2  # TEXT
+
+
+@pytest.mark.parametrize("star", ["*", "example.*"])
+def test_date_trunc_star_replace(cur: snowflake.connector.cursor.SnowflakeCursor, star: str):
+    cur.execute(
+        f"select {star} replace (date_trunc('month', d) as d) from (select '2024-05-09'::date as d, 42 as n) as example"
+    )
+    assert cur.fetchall() == [(datetime.date(2024, 5, 1), 42)]
+    assert cur.description
+    assert [d.name for d in cur.description] == ["D", "N"]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "date_trunc('month', d)",
+        "date_trunc('month', cast(d as date))",
+        "trunc(d, 'month')",
+        "trunc(trunc(d, 'month'), 'year')",
+        "date_trunc('month', NULL)",
+        "trunc(NULL, 'month')",
+        "date_trunc('month', NULL) = d",
+    ],
+)
+def test_date_trunc_column_name(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
+    cur.execute(f"select {sql} from (select '2024-05-09'::date as d)")
+    assert cur.description[0].name == sql.upper()
+
+
+def test_date_trunc_untyped_null_distinct_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # Rewriting both projections to an unaliased NULL loses a column when fetching rows.
+    cur.execute("select date_trunc('month', NULL), trunc(NULL, 'month'), date_trunc('hour', NULL)")
+    assert cur.fetchall() == [(None, None, None)]
+
+
+def test_date_trunc_untyped_null_coalesce(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select coalesce(date_trunc('month', NULL), '2024-05-09'::date) as d")
+    assert cur.fetchall() == [(datetime.date(2024, 5, 9),)]
+    assert cur.description[0].type_code == 3  # DATE
+
+
+def test_date_trunc_date_nested(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select date_trunc('year', date_trunc('month', d)) from (select '2024-05-09'::date as d)")
+    assert cur.fetchall() == [(datetime.date(2024, 1, 1),)]
+    assert cur.description[0].type_code == 3  # DATE
+
+
+def test_date_trunc_date_subquery(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select date_trunc('month', (select max(d) from (select '2024-05-09'::date as d)))")
+    assert cur.fetchall() == [(datetime.date(2024, 5, 1),)]
+
+
+def test_date_trunc_date_no_database():
+    with fakesnow.patch(), snowflake.connector.connect() as conn:
+        cur = conn.cursor()
+        cur.execute("select date_trunc('month', current_date()), current_date()")
+        row = cur.fetchone()
+        assert row is not None
+        truncated, today = row
+        assert truncated == today.replace(day=1)
+        assert cur.description[0].type_code == 3  # DATE
+
+
 def test_equal_null(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select equal_null(NULL, NULL), equal_null(1, 1), equal_null(1, 2), equal_null(1, NULL)")
     assert cur.fetchall() == [(True, True, False, False)]
@@ -569,6 +676,21 @@ def test_to_decimal(cur: snowflake.connector.cursor.SnowflakeCursor):
         ("12.3456", 12, Decimal("12.3"), Decimal("12.34560000")),
         ("98.76546", 99, Decimal("98.8"), Decimal("98.76546000")),
     ]
+
+
+@pytest.mark.parametrize(
+    ("part", "expected"),
+    [
+        ("year", datetime.date(2024, 1, 1)),
+        ("month", datetime.date(2024, 5, 1)),
+        ("day", datetime.date(2024, 5, 9)),
+        ("hour", datetime.date(2024, 5, 9)),
+    ],
+)
+def test_trunc_date(cur: snowflake.connector.cursor.SnowflakeCursor, part: str, expected: datetime.date):
+    # see https://docs.snowflake.com/en/sql-reference/functions/trunc2#examples
+    cur.execute(f"select trunc(mydate, '{part}') from (select '2024-05-09'::date as mydate)")
+    assert cur.fetchall() == [(expected,)]
 
 
 def test_truncate(dcur: snowflake.connector.cursor.DictCursor):

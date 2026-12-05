@@ -14,6 +14,7 @@ from fakesnow.transforms import (
     array_size,
     create_clone,
     create_database,
+    date_trunc_date,
     dateadd_date_cast,
     dateadd_string_literal_timestamp_cast,
     datediff_string_literal_timestamp_cast,
@@ -245,6 +246,16 @@ def test_drop_schema_cascade() -> None:
     assert (
         sqlglot.parse_one("drop schema schema1").transform(drop_schema_cascade).sql() == "DROP SCHEMA schema1 CASCADE"
     )
+
+
+def test_date_trunc_date_nested() -> None:
+    sql = "d"
+    for _ in range(8):
+        sql = f"DATE_TRUNC('month', {sql})"
+    expression = sqlglot.parse_one(sql, read="snowflake").transform(date_trunc_date, copy=False)
+    # Each input must occur only once, otherwise nested truncation grows the query exponentially.
+    assert expression.sql(dialect="duckdb").count("_FS_DATE_TRUNC") == 8
+    assert_unique_nodes_with_correct_parents(expression)
 
 
 def test_dateadd_date_cast() -> None:
