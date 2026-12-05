@@ -332,6 +332,33 @@ def test_alter_temporary_table_add_column(cur: snowflake.connector.cursor.Snowfl
     ]
 
 
+def test_alter_temporary_table_add_multiple_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TEMP TABLE alter_t (id INT)")
+    cur.execute("ALTER TABLE alter_t ADD COLUMN a ARRAY, b OBJECT, s VARCHAR(3)")
+
+    cur.execute(
+        """
+        SELECT column_name, data_type, character_maximum_length
+        FROM information_schema.columns
+        WHERE table_name = 'ALTER_T'
+        ORDER BY ordinal_position
+        """
+    )
+    assert cur.fetchall() == [("ID", "NUMBER", None), ("A", "ARRAY", None), ("B", "OBJECT", None), ("S", "TEXT", 3)]
+
+    cur.execute("DESCRIBE TABLE alter_t")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("ID", "NUMBER(38,0)"),
+        ("A", "ARRAY"),
+        ("B", "OBJECT"),
+        ("S", "VARCHAR(3)"),
+    ]
+
+    # local-only: the temporary table's metadata isn't recorded in fakesnow's shared permanent metadata
+    cur.execute("SELECT * FROM _fs_global._fs_information_schema._fs_columns_ext")
+    assert cur.fetchall() == []
+
+
 def test_create_temporary_table_like_and_clone(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("CREATE TEMP TABLE base_t (id INT, code VARCHAR(17))")
     cur.execute("INSERT INTO base_t VALUES (1, 'x')")
@@ -441,6 +468,99 @@ def test_describe_and_information_schema_columns_for_temporary_table(
     ]
 
 
+def test_describe_and_information_schema_columns_for_temporary_semi_structured_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TEMP TABLE semi_t (xarray ARRAY, xobject OBJECT, xvariant VARIANT)")
+
+    cur.execute("DESCRIBE TABLE semi_t")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("XARRAY", "ARRAY"),
+        ("XOBJECT", "OBJECT"),
+        ("XVARIANT", "VARIANT"),
+    ]
+
+    cur.execute(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE table_name = 'SEMI_T' ORDER BY ordinal_position"
+    )
+    assert cur.fetchall() == [("XARRAY", "ARRAY"), ("XOBJECT", "OBJECT"), ("XVARIANT", "VARIANT")]
+
+
+def test_temporary_table_keeps_shadowed_permanent_semi_structured_type(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TABLE shadowed_t (v ARRAY)")
+    cur.execute("CREATE TEMP TABLE shadowed_t (v OBJECT)")
+    cur.execute("DROP TABLE shadowed_t")
+
+    cur.execute("SELECT data_type FROM information_schema.columns WHERE table_name = 'SHADOWED_T'")
+    assert cur.fetchall() == [("ARRAY",)]
+
+
+def test_temporary_table_semi_structured_type_isolated_between_sessions(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        conn1.cursor() as cur1,
+        conn2.cursor() as cur2,
+    ):
+        cur1.execute("CREATE TEMP TABLE sess_t (v ARRAY)")
+        cur2.execute("CREATE TEMP TABLE sess_t (v OBJECT)")
+
+        for cur, data_type in [(cur1, "ARRAY"), (cur2, "OBJECT")]:
+            cur.execute("SELECT data_type FROM information_schema.columns WHERE table_name = 'SESS_T'")
+            assert cur.fetchall() == [(data_type,)]
+
+
+# Each case checks that a temporary table's column metadata follows one DDL lifecycle operation.
+@pytest.mark.parametrize(
+    ("statements", "expected"),
+    [
+        (
+            ["ALTER TABLE life_t RENAME COLUMN x TO y", "ALTER TABLE life_t RENAME COLUMN s TO t"],
+            [("ID", "NUMBER", None), ("Y", "ARRAY", None), ("T", "TEXT", 2)],
+        ),
+        (
+            [
+                "ALTER TABLE life_t DROP COLUMN x",
+                "ALTER TABLE life_t DROP COLUMN s",
+                "ALTER TABLE life_t ADD COLUMN x VARIANT",
+                "ALTER TABLE life_t ADD COLUMN s VARCHAR",
+            ],
+            [("ID", "NUMBER", None), ("X", "VARIANT", None), ("S", "TEXT", 16777216)],
+        ),
+        (
+            [
+                "ALTER TABLE life_t ADD COLUMN IF NOT EXISTS x OBJECT",
+                "ALTER TABLE life_t ADD COLUMN IF NOT EXISTS s VARCHAR",
+            ],
+            [("ID", "NUMBER", None), ("X", "ARRAY", None), ("S", "TEXT", 2)],
+        ),
+        (
+            ["CREATE TEMP TABLE IF NOT EXISTS life_t (id INT, x OBJECT, s VARCHAR)"],
+            [("ID", "NUMBER", None), ("X", "ARRAY", None), ("S", "TEXT", 2)],
+        ),
+        (
+            ["CREATE OR REPLACE TEMP TABLE life_t (id INT, x VARIANT, s VARCHAR)"],
+            [("ID", "NUMBER", None), ("X", "VARIANT", None), ("S", "TEXT", 16777216)],
+        ),
+    ],
+    ids=["rename-column", "drop-add-column", "add-noop", "create-noop", "replace"],
+)
+def test_temporary_table_column_metadata_lifecycle(
+    cur: snowflake.connector.cursor.SnowflakeCursor, statements: list[str], expected: list[tuple]
+) -> None:
+    cur.execute("CREATE TEMP TABLE life_t (id INT, x ARRAY, s VARCHAR(2))")
+    for statement in statements:
+        cur.execute(statement)
+    cur.execute(
+        "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns "
+        "WHERE table_name = 'LIFE_T' ORDER BY ordinal_position"
+    )
+    assert cur.fetchall() == expected
+
+
 def test_internal_temp_catalog_tables_hidden_from_show(dcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur.execute("CREATE TEMP TABLE visible_only_in_info_schema (id INT)")
 
@@ -529,6 +649,68 @@ def test_drop_schema_prunes_orphaned_temporary_view(cur: snowflake.connector.cur
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("SELECT id FROM db1.ephemeral.v1")
     assert excinfo.value.errno == 2003
+
+
+@pytest.mark.parametrize("shadowed", [False, True])
+@pytest.mark.parametrize(
+    ("create", "alter", "error"),
+    [
+        (
+            "CREATE TEMP TABLE kind_t (t INT)",
+            "ALTER VIEW kind_t RENAME TO renamed_t",
+            (900, "42601", "SQL compilation error:\nEmpty SQL statement."),
+        ),
+        (
+            "CREATE TEMPORARY VIEW kind_t AS SELECT 1 AS t",
+            "ALTER TABLE kind_t ADD COLUMN u INT",
+            (2203, "02000", "SQL compilation error: Object found is of type 'VIEW', not specified type 'TABLE'."),
+        ),
+    ],
+    ids=["alter-view-on-table", "add-column-on-view"],
+)
+def test_alter_of_the_other_kind_on_temporary_relation_errors(
+    cur: snowflake.connector.cursor.SnowflakeCursor, create: str, alter: str, error: tuple, shadowed: bool
+) -> None:
+    # The temporary relation takes precedence over a permanent one of its name, so ALTER finds it and rejects
+    # the other kind.
+    if shadowed:
+        # a permanent relation of the kind the ALTER names
+        cur.execute("CREATE VIEW kind_t AS SELECT 1 AS p" if "ALTER VIEW" in alter else "CREATE TABLE kind_t (p INT)")
+    cur.execute(create)
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(alter)
+    assert (excinfo.value.errno, excinfo.value.sqlstate, excinfo.value.raw_msg) == error
+
+
+@pytest.mark.parametrize("shadowed", [False, True])
+def test_alter_table_renames_temporary_view(cur: snowflake.connector.cursor.SnowflakeCursor, shadowed: bool) -> None:
+    # ALTER TABLE renames a view, the temporary one first
+    if shadowed:
+        cur.execute("CREATE TABLE kind_t (p INT)")
+    cur.execute("CREATE TEMPORARY VIEW kind_t AS SELECT 1 AS t")
+
+    cur.execute("ALTER TABLE kind_t RENAME TO renamed_t")
+    assert cur.fetchall() == [("Statement executed successfully.",)]
+
+    cur.execute("SELECT t FROM renamed_t")
+    assert cur.fetchall() == [(1,)]
+    if shadowed:
+        cur.execute("SELECT p FROM kind_t")
+        assert cur.fetchall() == []
+
+
+def test_alter_temporary_view_rename_keeps_column_metadata(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TEMPORARY VIEW before_v AS SELECT PARSE_JSON('[]')::ARRAY x, 'a'::VARCHAR(5) s")
+    cur.execute("ALTER VIEW before_v RENAME TO after_v")
+
+    cur.execute("SELECT x, s FROM after_v")
+    assert cur.fetchall() == [("[]", "a")]
+    cur.execute(
+        "SELECT column_name, data_type, character_maximum_length FROM information_schema.columns "
+        "WHERE table_name = 'AFTER_V' ORDER BY ordinal_position"
+    )
+    assert cur.fetchall() == [("X", "ARRAY", None), ("S", "TEXT", 5)]
 
 
 @pytest.mark.parametrize(

@@ -266,7 +266,7 @@ def test_info_schema_columns_other(cur: snowflake.connector.cursor.SnowflakeCurs
         """
         create or replace table example (
             XTIMESTAMP TIMESTAMP, XTIMESTAMP_NTZ TIMESTAMP_NTZ, XTIMESTAMP_NTZ9 TIMESTAMP_NTZ(9), XTIMESTAMP_TZ TIMESTAMP_TZ, XDATE DATE, XTIME TIME,
-            XBINARY BINARY, /* XARRAY ARRAY, XOBJECT OBJECT */ XVARIANT VARIANT
+            XBINARY BINARY, XARRAY ARRAY, XOBJECT OBJECT, XVARIANT VARIANT
         )
         """
     )
@@ -286,11 +286,258 @@ def test_info_schema_columns_other(cur: snowflake.connector.cursor.SnowflakeCurs
         ("XDATE", "DATE"),
         ("XTIME", "TIME"),
         ("XBINARY", "BINARY"),
-        # TODO: support these types https://github.com/tekumara/fakesnow/issues/27
-        # ("XARRAY", "ARRAY"),
-        # ("XOBJECT", "OBJECT"),
+        ("XARRAY", "ARRAY"),
+        ("XOBJECT", "OBJECT"),
         ("XVARIANT", "VARIANT"),
     ]
+
+
+def test_info_schema_columns_semi_structured_added(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create or replace table example (id int)")
+    cur.execute("alter table example add column xarray array, xobject object")
+
+    cur.execute(
+        """
+        select column_name,data_type
+        from information_schema.columns where table_name = 'EXAMPLE' order by ordinal_position
+        """
+    )
+
+    assert cur.fetchall() == [("ID", "NUMBER"), ("XARRAY", "ARRAY"), ("XOBJECT", "OBJECT")]
+
+
+def test_info_schema_columns_semi_structured_replaced(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create or replace table example (x array)")
+    cur.execute("create or replace table example (x variant)")
+
+    cur.execute("select data_type from information_schema.columns where table_name = 'EXAMPLE'")
+
+    assert cur.fetchall() == [("VARIANT",)]
+
+
+# Each case checks that the column's declared type follows one DDL lifecycle operation.
+@pytest.mark.parametrize(
+    ("statements", "column", "data_type"),
+    [
+        (["create or replace table example as select parse_json('[]') x"], "X", "VARIANT"),
+        (["drop table example", "create table example as select parse_json('[]') x"], "X", "VARIANT"),
+        (["alter table example drop column x", "alter table example add column x variant"], "X", "VARIANT"),
+        (["alter table example rename column x to y"], "Y", "ARRAY"),
+        (["alter table example rename to renamed", "alter table renamed rename to example"], "X", "ARRAY"),
+        (["create table if not exists example (x object)"], "X", "ARRAY"),
+        (["alter table example add column if not exists x object"], "X", "ARRAY"),
+    ],
+    ids=[
+        "replace-ctas",
+        "drop-recreate",
+        "drop-add-column",
+        "rename-column",
+        "rename-table",
+        "create-noop",
+        "add-noop",
+    ],
+)
+def test_info_schema_columns_semi_structured_lifecycle(
+    cur: snowflake.connector.cursor.SnowflakeCursor, statements: list[str], column: str, data_type: str
+):
+    cur.execute("create table example (id int, x array)")
+    for statement in statements:
+        cur.execute(statement)
+    cur.execute(
+        "select data_type from information_schema.columns where table_name = 'EXAMPLE' and column_name = %s",
+        (column,),
+    )
+    assert cur.fetchall() == [(data_type,)]
+
+
+def test_info_schema_columns_semi_structured_renamed_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (x array)")
+    cur.execute("alter table example rename to renamed")
+    cur.execute("select data_type from information_schema.columns where table_name = 'RENAMED'")
+    assert cur.fetchall() == [("ARRAY",)]
+
+
+def test_info_schema_columns_semi_structured_rename_reuses_name(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (x array, y variant)")
+    cur.execute("alter table example drop column x")
+    cur.execute("alter table example rename column y to x")
+    cur.execute("select data_type from information_schema.columns where table_name = 'EXAMPLE'")
+    assert cur.fetchall() == [("VARIANT",)]
+
+
+def test_info_schema_columns_semi_structured_failed_replace(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (x array)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cur.execute("create or replace table example as select missing_column")
+    cur.execute("select data_type from information_schema.columns where table_name = 'EXAMPLE'")
+    assert cur.fetchall() == [("ARRAY",)]
+
+
+@pytest.mark.parametrize("definition", ["as select null::array x", "(x array) as select null::array y"])
+def test_info_schema_columns_semi_structured_ctas(cur: snowflake.connector.cursor.SnowflakeCursor, definition: str):
+    cur.execute(f"create table example {definition}")
+    cur.execute("select column_name, data_type from information_schema.columns where table_name = 'EXAMPLE'")
+    assert cur.fetchall() == [("X", "ARRAY")]
+
+
+def test_info_schema_columns_semi_structured_quoted(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("""create table "example" ("x's" array)""")
+    cur.execute("select column_name, data_type from information_schema.columns where table_name = %s", ("example",))
+    assert cur.fetchall() == [("x's", "ARRAY")]
+
+
+@pytest.mark.parametrize("namespace", ["db1.schema2", "db2.schema1"])
+def test_info_schema_columns_semi_structured_namespace(cur: snowflake.connector.cursor.SnowflakeCursor, namespace: str):
+    cur.execute("create database if not exists db2")
+    cur.execute(f"create schema if not exists {namespace}")
+    cur.execute("create table db1.schema1.example (x array)")
+    cur.execute(f"create table {namespace}.example (x object)")
+    cur.execute(f"create or replace table {namespace}.example as select parse_json('[]') x")
+    cur.execute(
+        "select data_type from db1.information_schema.columns where table_schema = 'SCHEMA1' and table_name = 'EXAMPLE'"
+    )
+    assert cur.fetchall() == [("ARRAY",)]
+
+
+def test_info_schema_columns_semi_structured_like(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table source (x array, y object)")
+    cur.execute("create table example like source")
+    cur.execute("select column_name, data_type from information_schema.columns where table_name = 'EXAMPLE'")
+    assert cur.fetchall() == [("X", "ARRAY"), ("Y", "OBJECT")]
+
+
+@pytest.mark.parametrize(
+    ("statements", "data_type"),
+    [
+        (["create view example as select parse_json('[]')::array x"], "ARRAY"),
+        (
+            [
+                "create view example as select parse_json('[]')::array x",
+                "create view if not exists example as select 1 x",
+            ],
+            "ARRAY",
+        ),
+        (
+            [
+                "create view example as select parse_json('[]')::array x",
+                "create or replace view example as select parse_json('[]') x",
+            ],
+            "VARIANT",
+        ),
+        (
+            [
+                "create view example as select parse_json('[]')::array x",
+                "drop view example",
+                "create view example as select parse_json('[]') x",
+            ],
+            "VARIANT",
+        ),
+    ],
+    ids=["create", "create-noop", "replace", "drop-recreate"],
+)
+def test_info_schema_columns_semi_structured_view(
+    cur: snowflake.connector.cursor.SnowflakeCursor, statements: list[str], data_type: str
+):
+    for statement in statements:
+        cur.execute(statement)
+    cur.execute("select data_type from information_schema.columns where table_name = 'EXAMPLE'")
+    assert cur.fetchall() == [(data_type,)]
+
+
+def test_info_schema_columns_renamed_view(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create view example as select parse_json('[]')::array x, 'a'::varchar(5) s")
+    cur.execute("alter view example rename to renamed")
+    cur.execute(
+        "select column_name, data_type, character_maximum_length from information_schema.columns "
+        "where table_name = 'RENAMED' order by ordinal_position"
+    )
+    assert cur.fetchall() == [("X", "ARRAY", None), ("S", "TEXT", 5)]
+
+
+@pytest.mark.parametrize("kind", ["table", "view"])
+def test_info_schema_columns_rename_of_missing_source(cur: snowflake.connector.cursor.SnowflakeCursor, kind: str):
+    # renaming nothing leaves the existing destination's metadata as it is
+    cur.execute("create table example (x array, s varchar(5))")
+    cur.execute(f"alter {kind} if exists missing rename to example")
+    cur.execute(
+        "select column_name, data_type, character_maximum_length from information_schema.columns "
+        "where table_name = 'EXAMPLE' order by ordinal_position"
+    )
+    assert cur.fetchall() == [("X", "ARRAY", None), ("S", "TEXT", 5)]
+
+
+@pytest.mark.parametrize("if_exists", ["", "if exists "])
+def test_info_schema_columns_view_renamed_by_alter_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor, if_exists: str
+):
+    # ALTER TABLE renames a view too
+    cur.execute("create view example as select parse_json('[]')::array x, 'a'::varchar(5) s")
+    cur.execute(f"alter table {if_exists}example rename to renamed")
+    cur.execute(
+        "select table_name, column_name, data_type, character_maximum_length from information_schema.columns "
+        "where table_name in ('EXAMPLE', 'RENAMED') order by ordinal_position"
+    )
+    assert cur.fetchall() == [("RENAMED", "X", "ARRAY", None), ("RENAMED", "S", "TEXT", 5)]
+
+
+@pytest.mark.parametrize("if_exists", ["", "if exists "])
+def test_info_schema_columns_alter_view_rename_of_a_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor, if_exists: str
+):
+    cur.execute("create table example (x array)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"alter view {if_exists}example rename to renamed")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (900, "42601")
+    assert excinfo.value.raw_msg == "SQL compilation error:\nEmpty SQL statement."
+
+    # nothing was renamed, so the metadata stays with its table
+    cur.execute(
+        "select table_name, data_type from information_schema.columns where table_name in ('EXAMPLE', 'RENAMED')"
+    )
+    assert cur.fetchall() == [("EXAMPLE", "ARRAY")]
+
+
+def test_info_schema_columns_failed_view_rename(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create view example as select parse_json('[]')::array x")
+    cur.execute("create table taken (x int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cur.execute("alter view example rename to taken")
+    cur.execute("select data_type from information_schema.columns where table_name = 'EXAMPLE'")
+    assert cur.fetchall() == [("ARRAY",)]
+
+
+def test_info_schema_columns_set_data_type_drops_metadata(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # local-only: Snowflake rejects these type changes, see
+    # https://docs.snowflake.com/en/sql-reference/sql/alter-table-column, but where fakesnow allows them
+    # the column mustn't keep the old type's metadata.
+    cur.execute("create table example (x array, s varchar(5))")
+    cur.execute("alter table example alter column x set data type int")
+    cur.execute("alter table example alter column s set data type int")
+    cur.execute(
+        "select column_name, data_type, character_maximum_length from information_schema.columns "
+        "where table_name = 'EXAMPLE' order by ordinal_position"
+    )
+    assert cur.fetchall() == [("X", "NUMBER", None), ("S", "NUMBER", None)]
+    cur.execute("select * from _fs_global._fs_information_schema._fs_columns_ext where ext_table_name = 'EXAMPLE'")
+    assert cur.fetchall() == []
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "create view example (a) as select parse_json('[]')::array x",
+        "create view example (a comment 'only a comment') as select parse_json('[]')::array x",
+        "create table example as select (parse_json('[]')::array) a",
+        "create view example as select (parse_json('[]')::array) as a",
+    ],
+    ids=["view-column-list", "view-column-list-comment", "ctas-parenthesised", "view-parenthesised"],
+)
+def test_info_schema_columns_semi_structured_named_output(
+    cur: snowflake.connector.cursor.SnowflakeCursor, statement: str
+):
+    cur.execute(statement)
+    cur.execute("select column_name, data_type from information_schema.columns where table_name = 'EXAMPLE'")
+    assert cur.fetchall() == [("A", "ARRAY")]
 
 
 def test_info_schema_columns_text(cur: snowflake.connector.cursor.SnowflakeCursor):
