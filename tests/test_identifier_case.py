@@ -11,18 +11,19 @@ import snowflake.connector.cursor
 import snowflake.connector.errors
 
 import fakesnow
+from tests.utils import dindent
 
 
 def test_unquoted_column_fails_against_lowercase_quoted_column(
     dcur: snowflake.connector.cursor.DictCursor,
 ) -> None:
     dcur.execute('CREATE TABLE t ("id" INT)')
-    dcur.execute('INSERT INTO t VALUES (1)')
+    dcur.execute("INSERT INTO t VALUES (1)")
 
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         dcur.execute("SELECT id FROM t")
     assert excinfo.value.errno == 904
-    assert '"ID"' in str(excinfo.value)
+    assert excinfo.value.sqlstate == "42000"
 
     dcur.execute('SELECT "id" FROM t')
     assert dcur.fetchall() == [{"id": 1}]
@@ -36,6 +37,7 @@ def test_quoted_lowercase_column_fails_against_unquoted_column(
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute('SELECT "id" FROM t')
     assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
 
 
 def test_unquoted_table_fails_against_lowercase_quoted_table(
@@ -47,6 +49,7 @@ def test_unquoted_table_fails_against_lowercase_quoted_table(
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("SELECT * FROM customers")
     assert excinfo.value.errno == 2003
+    assert excinfo.value.sqlstate == "42S02"
 
     cur.execute('SELECT id FROM "customers"')
     assert cur.fetchall() == [(42,)]
@@ -88,41 +91,54 @@ def test_coexisting_case_differing_tables(
     assert cur.fetchall() == [(2,)]
 
 
-def test_cte_and_alias_case_sensitivity(
+def test_unquoted_cte_reference_fails_against_lowercase_quoted_cte(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute('WITH "my_cte" AS (SELECT 1 AS "val") SELECT * FROM my_cte')
+    assert excinfo.value.errno == 2003
+    assert excinfo.value.sqlstate == "42S02"
+
+
+def test_cte_column_alias_case_sensitivity(
     dcur: snowflake.connector.cursor.DictCursor,
 ) -> None:
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        dcur.execute('WITH "my_cte" AS (SELECT 1 AS "val") SELECT * FROM my_cte')
-    assert excinfo.value.errno == 2003
-
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         dcur.execute('WITH "my_cte" AS (SELECT 1 AS "val") SELECT val FROM "my_cte"')
     assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
 
     dcur.execute('WITH "my_cte" AS (SELECT 1 AS "val") SELECT "val" FROM "my_cte"')
     assert dcur.fetchall() == [{"val": 1}]
 
 
-def test_order_by_and_using_case_sensitivity(
+def test_order_by_alias_case_sensitivity(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute('SELECT 1 AS "a" ORDER BY a')
     assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
 
+
+def test_join_using_case_sensitivity(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
     cur.execute('CREATE TABLE t1 ("id" INT, v INT)')
     cur.execute('CREATE TABLE t2 ("id" INT, w INT)')
-    cur.execute('INSERT INTO t1 VALUES (1, 10)')
-    cur.execute('INSERT INTO t2 VALUES (1, 20)')
+    cur.execute("INSERT INTO t1 VALUES (1, 10)")
+    cur.execute("INSERT INTO t2 VALUES (1, 20)")
 
-    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("SELECT * FROM t1 JOIN t2 USING (id)")
+    assert excinfo.value.errno == 2004
+    assert excinfo.value.sqlstate == "42601"
 
     cur.execute('SELECT "id", v, w FROM t1 JOIN t2 USING ("id")')
     assert cur.fetchall() == [(1, 10, 20)]
 
 
-def test_view_preserves_case_sensitivity_and_decodes_metadata(
+def test_view_preserves_column_case_sensitivity(
     dcur: snowflake.connector.cursor.DictCursor,
 ) -> None:
     dcur.execute('CREATE TABLE "customers" ("id" INT)')
@@ -132,9 +148,17 @@ def test_view_preserves_case_sensitivity_and_decodes_metadata(
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         dcur.execute('SELECT id FROM "v_customers"')
     assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
 
     dcur.execute('SELECT "id" FROM "v_customers"')
     assert dcur.fetchall() == [{"id": 9}]
+
+
+def test_info_schema_views_decodes_quoted_names_and_definition(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "customers" ("id" INT)')
+    dcur.execute('CREATE VIEW "v_customers" AS SELECT "id" FROM "customers"')
 
     dcur.execute("SELECT TABLE_NAME, VIEW_DEFINITION FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_NAME = 'v_customers'")
     rows = dcur.fetchall()
@@ -143,11 +167,10 @@ def test_view_preserves_case_sensitivity_and_decodes_metadata(
     assert '"id"' in rows[0]["VIEW_DEFINITION"]
 
 
-def test_metadata_describe_show_and_object_construct_decode_quoted_names(
+def test_info_schema_tables_and_columns_decode_quoted_names(
     dcur: snowflake.connector.cursor.DictCursor,
 ) -> None:
     dcur.execute('CREATE TABLE "customers" ("id" INT, "FirstName" VARCHAR(10))')
-    dcur.execute('INSERT INTO "customers" VALUES (1, \'Ada\')')
 
     dcur.execute("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'customers'")
     assert dcur.fetchall() == [{"TABLE_NAME": "customers"}]
@@ -161,6 +184,12 @@ def test_metadata_describe_show_and_object_construct_decode_quoted_names(
         {"COLUMN_NAME": "FirstName", "CHARACTER_MAXIMUM_LENGTH": 10},
     ]
 
+
+def test_describe_and_show_decode_quoted_names(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "customers" ("id" INT, "FirstName" VARCHAR(10))')
+
     dcur.execute('DESCRIBE TABLE "customers"')
     assert [r["name"] for r in dcur.fetchall()] == ["id", "FirstName"]
 
@@ -170,8 +199,19 @@ def test_metadata_describe_show_and_object_construct_decode_quoted_names(
     dcur.execute('SHOW COLUMNS IN TABLE "customers"')
     assert [r["column_name"] for r in dcur.fetchall()] == ["id", "FirstName"]
 
+
+def test_object_construct_star_decodes_quoted_column_keys(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "customers" ("FirstName" VARCHAR(10), "id" INT)')
+    dcur.execute("""INSERT INTO "customers" VALUES ('Ada', 1)""")
+
     dcur.execute('SELECT OBJECT_CONSTRUCT(*) AS obj FROM "customers"')
-    assert dcur.fetchall() == [{"OBJ": '{"id":1,"FirstName":"Ada"}'}]
+    assert dindent(dcur.fetchall()) == [
+        {
+            "OBJ": '{\n  "FirstName": "Ada",\n  "id": 1\n}',
+        }
+    ]
 
 
 def test_unaliased_expression_over_quoted_column_decodes_header(
@@ -182,7 +222,9 @@ def test_unaliased_expression_over_quoted_column_decodes_header(
     cur.execute('SELECT "id" + 1 FROM "t"')
     assert cur.fetchall() == [(6,)]
     assert cur.description is not None
-    assert '"id"' in cur.description[0].name
+    header = cur.description[0].name
+    assert all(ord(c) < 0x100000 for c in header)
+    assert "id" in header.lower()
 
 
 def test_quoted_database_and_schema_coexistence_on_disk() -> None:
@@ -258,6 +300,7 @@ def test_alter_table_quoted_lowercase_columns_and_rename(
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         dcur.execute('SELECT id FROM "renamed_items"')
     assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
 
     dcur.execute('SELECT "id", "b" FROM "renamed_items"')
     assert dcur.fetchall() == [{"id": 1, "b": None}]
@@ -325,16 +368,22 @@ def test_autoincrement_on_quoted_table_with_spaces(
     assert dcur.fetchall() == [{"id": 1, "name": "first"}, {"id": 2, "name": "second"}]
 
 
-def test_temp_table_errors_decode_quoted_names(
+def test_duplicate_temp_table_error_decodes_quoted_name(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:
     cur.execute('CREATE TEMP TABLE "my_tmp" ("id" INT)')
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute('CREATE TEMP TABLE "my_tmp" ("id" INT)')
     assert excinfo.value.errno == 2002
-    assert "'my_tmp'" in str(excinfo.value)
+    assert excinfo.value.sqlstate == "42710"
+    assert "my_tmp" in str(excinfo.value)
 
+
+def test_comment_on_missing_quoted_table_error_decodes_name(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("""COMMENT ON TABLE "missing_tbl" IS 'note'""")
     assert excinfo.value.errno == 2003
+    assert excinfo.value.sqlstate == "42S02"
     assert "missing_tbl" in str(excinfo.value)

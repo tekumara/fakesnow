@@ -588,6 +588,8 @@ class FakeSnowflakeCursor:
                 errno, sqlstate = 2027, "42601"
             elif "Referenced column" in msg and "not found" in msg:
                 errno, sqlstate = 904, "42000"
+            elif "does not exist on left side of join" in msg or "does not exist on right side of join" in msg:
+                errno, sqlstate = 2004, "42601"
             else:
                 errno, sqlstate = 2043, "02000"
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate) from e
