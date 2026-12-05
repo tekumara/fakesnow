@@ -346,11 +346,11 @@ class FakeSnowflakeCursor:
             .transform(transforms.alter_session, copy=False)
             .transform(transforms.update_variables, variables=self._conn.variables, copy=False)
             .transform(transforms.current_version, copy=False)
-            .transform(transforms.set_schema, current_database=self._conn.database, copy=False)
+            .transform(transforms.set_schema, current_database=self._conn._database, copy=False)
             .transform(transforms.create_database, db_path=self._conn.db_path, copy=False)
             .transform(transforms.extract_comment_on_columns, copy=False)
             .transform(transforms.information_schema_fs, copy=False)
-            .transform(transforms.information_schema_databases, current_schema=self._conn.schema, copy=False)
+            .transform(transforms.information_schema_databases, current_schema=self._conn._logical_schema, copy=False)
             .transform(transforms.drop_schema_cascade, copy=False)
             .transform(transforms.tag, copy=False)
             .transform(transforms.semi_structured_types, copy=False)
@@ -396,16 +396,24 @@ class FakeSnowflakeCursor:
             .transform(transforms.show_procedures, copy=False)
             .transform(transforms.show_parameters, copy=False)
             .transform(transforms.show_warehouses, copy=False)
-            .transform(lambda e: transforms.show_schemas(e, self._conn.database), copy=False)
-            .transform(lambda e: transforms.show_tables_etc(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.show_columns(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.show_stages(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.show_sequences(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.show_indexes(e, self._conn.database, self._duck_conn), copy=False)
+            .transform(lambda e: transforms.show_schemas(e, self._conn._database), copy=False)
+            .transform(
+                lambda e: transforms.show_tables_etc(e, self._conn._database, self._conn._logical_schema), copy=False
+            )
+            .transform(
+                lambda e: transforms.show_columns(e, self._conn._database, self._conn._logical_schema), copy=False
+            )
+            .transform(
+                lambda e: transforms.show_stages(e, self._conn._database, self._conn._logical_schema), copy=False
+            )
+            .transform(
+                lambda e: transforms.show_sequences(e, self._conn._database, self._conn._logical_schema), copy=False
+            )
+            .transform(lambda e: transforms.show_indexes(e, self._conn._database, self._duck_conn), copy=False)
             # TODO collapse into a single show_keys function
-            .transform(lambda e: transforms.show_keys(e, self._conn.database, kind="PRIMARY"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, self._conn.database, kind="UNIQUE"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, self._conn.database, kind="FOREIGN"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="PRIMARY"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="UNIQUE"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="FOREIGN"), copy=False)
             .transform(transforms.show_users, copy=False)
             .transform(transforms.create_user, copy=False)
             .transform(transforms.haversine, copy=False)
@@ -416,15 +424,22 @@ class FakeSnowflakeCursor:
             .transform(transforms.alias_in_where, copy=False)
             .transform(transforms.alter_table_strip_cluster_by, copy=False)
             .transform(transforms.numeric_agg_implicit_cast, copy=False)
-            .transform(lambda e: transforms.create_stage(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.create_file_format(e, self._conn.database, self._conn.schema), copy=False)
             .transform(
-                lambda e: transforms.list_stage(e, self._conn.database, self._conn.schema, self._conn.table_stages),
+                lambda e: transforms.create_stage(e, self._conn._database, self._conn._logical_schema), copy=False
+            )
+            .transform(
+                lambda e: transforms.create_file_format(e, self._conn._database, self._conn._logical_schema),
+                copy=False,
+            )
+            .transform(
+                lambda e: transforms.list_stage(
+                    e, self._conn._database, self._conn._logical_schema, self._conn.table_stages
+                ),
                 copy=False,
             )
             .transform(
                 lambda e: transforms.put_stage(
-                    e, self._conn.database, self._conn.schema, params, self._conn.table_stages
+                    e, self._conn._database, self._conn._logical_schema, params, self._conn.table_stages
                 ),
                 copy=False,
             )
@@ -507,7 +522,7 @@ class FakeSnowflakeCursor:
             self._duck_conn.commit()
             self._conn._in_transaction = False
 
-        bound = self._conn.catalog.prepare(transformed, self._conn.database, self._conn.schema)
+        bound = self._conn.catalog.prepare(transformed, self._conn._database, self._conn._logical_schema)
         transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
         cmd = expr.key_command(transformed)
 
@@ -542,8 +557,8 @@ class FakeSnowflakeCursor:
                 assert bound.target is not None
                 sql = copy_into(
                     self._duck_conn,
-                    self._conn.database,
-                    self._conn.schema,
+                    self._conn._database,
+                    self._conn._logical_schema,
                     transformed,
                     self._conn.table_stages,
                     self._conn.catalog,
@@ -611,7 +626,7 @@ class FakeSnowflakeCursor:
         bound.commit(in_transaction=self._conn._in_transaction)
 
         if set_database := transformed.args.get("set_database"):
-            self._conn.database = set_database
+            self._conn._database = set_database
             self._conn.database_set = True
             self._conn.schema_set = False
             result_sql = SQL_SUCCESS
@@ -677,7 +692,7 @@ class FakeSnowflakeCursor:
         elif cmd in {"DESCRIBE TABLE", "DESCRIBE VIEW"}:
             # DESCRIBE TABLE/VIEW has already been run above to detect and error if the table exists
             # We now rerun DESCRIBE TABLE/VIEW but transformed with columns to match Snowflake
-            result_sql = self._conn.catalog.describe_sql(bound, self._conn.database, self._conn.schema)
+            result_sql = self._conn.catalog.describe_sql(bound, self._conn._database, self._conn._logical_schema)
 
         elif eid := transformed.find(exp.Identifier, bfs=False):
             raw_ident = bound.target.table if bound.target is not None else eid.name
@@ -685,11 +700,11 @@ class FakeSnowflakeCursor:
             if cmd == "CREATE SCHEMA" and ident:
                 table = transformed.find(exp.Table)
                 assert table and table.db
-                database = table.catalog or self._conn.database
+                database = table.catalog or self._conn._database
                 assert database
                 schema = table.db
                 self._duck_conn.execute(f"SET schema='{database}.{schema}'")
-                self._conn.database = database
+                self._conn._database = database
                 self._conn.database_set = True
                 self._conn._schema = schema
                 self._conn.schema_set = True
@@ -711,11 +726,11 @@ class FakeSnowflakeCursor:
                 result_sql = SQL_DROPPED.substitute(name=ident)
 
                 # if dropping the current database/schema then reset conn metadata
-                if cmd == "DROP DATABASE" and raw_ident == self._conn.database:
-                    self._conn.database = None
+                if cmd == "DROP DATABASE" and raw_ident == self._conn._database:
+                    self._conn._database = None
                     self._conn._schema = None
 
-                elif cmd == "DROP SCHEMA" and raw_ident == self._conn.schema:
+                elif cmd == "DROP SCHEMA" and raw_ident == self._conn._logical_schema:
                     self._conn._schema = None
         elif (
             cmd == "CREATE"

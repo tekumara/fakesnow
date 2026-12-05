@@ -207,3 +207,24 @@ def test_quoted_database_and_schema_coexistence_on_disk() -> None:
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             cur.execute('SELECT "id" FROM "t"')
         assert excinfo.value.errno == 2003
+
+
+def test_connection_database_and_schema_properties_decode_quoted_names(_fakesnow: None) -> None:
+    with snowflake.connector.connect(database='"mydb"', schema='"myschema"') as conn:
+        assert conn.database == "mydb"
+        assert conn.schema == "myschema"
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")
+            assert cur.fetchall() == [("mydb", "myschema")]
+
+            cur.execute('CREATE SCHEMA "other_schema"')
+            assert conn.schema == "other_schema"
+
+            cur.execute('DROP SCHEMA "other_schema"')
+            assert conn.schema is None
+
+            cur.execute('CREATE DATABASE "other_db"')
+            cur.execute('USE DATABASE "other_db"')
+            assert conn.database == "other_db"
+            assert conn.schema is None
