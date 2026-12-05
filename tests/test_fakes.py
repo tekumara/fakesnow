@@ -403,8 +403,11 @@ def test_date_trunc_untyped_null_coalesce(cur: snowflake.connector.cursor.Snowfl
 
 
 def test_date_trunc_date_nested(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select date_trunc('year', date_trunc('month', '2024-05-09'::date))")
+    cur.execute("create table dates (d date)")
+    cur.execute("insert into dates values ('2024-05-09')")
+    cur.execute("select date_trunc('year', date_trunc('month', d)) from dates")
     assert cur.fetchall() == [(datetime.date(2024, 1, 1),)]
+    assert cur.description[0].type_code == 3  # DATE
 
 
 def test_date_trunc_date_subquery(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -417,8 +420,12 @@ def test_date_trunc_date_subquery(cur: snowflake.connector.cursor.SnowflakeCurso
 def test_date_trunc_date_no_database():
     with fakesnow.patch(), snowflake.connector.connect() as conn:
         cur = conn.cursor()
-        cur.execute("select date_trunc('month', '2024-05-09'::date)")
-        assert cur.fetchall() == [(datetime.date(2024, 5, 1),)]
+        cur.execute("select date_trunc('month', current_date()), current_date()")
+        row = cur.fetchone()
+        assert row is not None
+        truncated, today = row
+        assert truncated == today.replace(day=1)
+        assert cur.description[0].type_code == 3  # DATE
 
 
 def test_equal_null(cur: snowflake.connector.cursor.SnowflakeCursor):
