@@ -572,7 +572,11 @@ class FakeSnowflakeCursor:
                 errno, sqlstate = 100103, "22000"
             elif "duplicate alias" in msg:
                 errno, sqlstate = 2027, "42601"
-            elif "Referenced column" in msg and "not found" in msg:
+            elif (
+                ("Referenced column" in msg and "not found" in msg)
+                or "does not have a column with name" in msg
+                or "Referenced update column" in msg
+            ):
                 errno, sqlstate = 904, "42000"
             elif "does not exist on left side of join" in msg or "does not exist on right side of join" in msg:
                 errno, sqlstate = 2004, "42601"

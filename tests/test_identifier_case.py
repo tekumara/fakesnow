@@ -387,3 +387,35 @@ def test_comment_on_missing_quoted_table_error_decodes_name(
     assert excinfo.value.errno == 2003
     assert excinfo.value.sqlstate == "42S02"
     assert "missing_tbl" in str(excinfo.value)
+
+
+def test_insert_column_list_case_mismatch_raises_904(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TABLE t ("id" INT)')
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("INSERT INTO t (id) VALUES (1)")
+    assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
+
+
+def test_update_set_column_case_mismatch_raises_904(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TABLE t ("id" INT)')
+    cur.execute('INSERT INTO t ("id") VALUES (1)')
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("UPDATE t SET id = 2")
+    assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
+
+
+def test_delete_where_column_case_mismatch_raises_904(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TABLE t ("id" INT)')
+    cur.execute('INSERT INTO t ("id") VALUES (1)')
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("DELETE FROM t WHERE id = 1")
+    assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
