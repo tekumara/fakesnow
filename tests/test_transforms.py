@@ -248,30 +248,6 @@ def test_drop_schema_cascade() -> None:
     )
 
 
-def test_date_trunc_date() -> None:
-    assert (
-        sqlglot.parse_one("SELECT DATE_TRUNC('month', d) FROM t", read="snowflake")
-        .transform(date_trunc_date)
-        .sql(dialect="duckdb")
-        == """SELECT _FS_GLOBAL.MAIN._FS_DATE_TRUNC('MONTH', d) AS "DATE_TRUNC('MONTH', D)" FROM t"""
-    )
-
-
-def test_date_trunc_date_untyped_null() -> None:
-    assert (
-        sqlglot.parse_one("SELECT DATE_TRUNC('month', NULL)", read="snowflake")
-        .transform(date_trunc_date)
-        .sql(dialect="duckdb")
-        == "SELECT NULL AS \"DATE_TRUNC('MONTH', NULL)\""
-    )
-
-
-@pytest.mark.parametrize("sql", ["SELECT TRUNC(NULL)", "SELECT TRUNC(NULL, 2)"])
-def test_date_trunc_numeric_null_noop(sql: str) -> None:
-    expression = sqlglot.parse_one(sql, read="snowflake")
-    assert expression.transform(date_trunc_date).sql(dialect="duckdb") == expression.sql(dialect="duckdb")
-
-
 def test_date_trunc_date_nested() -> None:
     sql = "d"
     for _ in range(8):

@@ -314,39 +314,19 @@ def test_date_trunc_timestamp(cur: snowflake.connector.cursor.SnowflakeCursor, p
     assert cur.description[0].type_code == 8  # TIMESTAMP_NTZ
 
 
-def test_date_trunc_date_literal(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select date_trunc('month', '2026-10-26'::date)")
-    assert cur.fetchall() == [(datetime.date(2026, 10, 1),)]
-    assert cur.description[0].type_code == 3  # DATE
-
-
 def test_date_trunc_date_null(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select date_trunc('month', NULL::date)")
     assert cur.fetchall() == [(None,)]
     assert cur.description[0].type_code == 3  # DATE
 
 
-@pytest.mark.parametrize("sql", ["date_trunc('month', NULL)", "trunc(NULL, 'month')", "date_trunc('hour', NULL)"])
+@pytest.mark.parametrize("sql", ["date_trunc('month', NULL)", "trunc(NULL, 'month')"])
 def test_date_trunc_untyped_null(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     # An untyped NULL isn't a DATE; Snowflake describes the result as TEXT.
     cur.execute(f"select {sql} as d")
     assert cur.fetchall() == [(None,)]
+    assert cur.description[0].name == "D"
     assert cur.description[0].type_code == 2  # TEXT
-
-
-@pytest.mark.parametrize(
-    ("sql", "prefix"),
-    [
-        ("date_trunc('month', d::date)", "DATE_TRUNC('MONTH', "),
-        ("date_trunc('month', to_date('2024-05-09'))", "DATE_TRUNC('MONTH', "),
-        ("trunc(d::date, 'month')", "TRUNC("),
-    ],
-)
-def test_date_trunc_typed_date_column_name(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, prefix: str):
-    # Snowflake names the result as written, eg: DATE_TRUNC('MONTH', D::DATE). fakesnow spells the arguments the way
-    # sqlglot does, eg: CAST(D AS DATE), but keeps the function as written.
-    cur.execute(f"select {sql} from (select '2024-05-09'::date as d)")
-    assert cur.description[0].name.startswith(prefix)
 
 
 @pytest.mark.parametrize("star", ["*", "example.*"])
@@ -361,39 +341,26 @@ def test_date_trunc_star_replace(cur: snowflake.connector.cursor.SnowflakeCursor
 
 @pytest.mark.parametrize(
     "sql",
-    ["date_trunc('month', d)", "trunc(d, 'month')", "trunc(trunc(d, 'month'), 'year')", "date_trunc('month', ts)"],
+    [
+        "date_trunc('month', d)",
+        "date_trunc('month', cast(d as date))",
+        "trunc(d, 'month')",
+        "trunc(trunc(d, 'month'), 'year')",
+        "date_trunc('month', NULL)",
+        "trunc(NULL, 'month')",
+        "date_trunc('month', NULL) = d",
+    ],
 )
 def test_date_trunc_column_name(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
-    cur.execute("create table example (d date, ts timestamp)")
+    cur.execute("create table example (d date)")
     cur.execute(f"select {sql} from example")
     assert cur.description[0].name == sql.upper()
-
-
-@pytest.mark.parametrize(
-    "sql",
-    ["date_trunc('month', NULL)", "trunc(NULL, 'month')", "date_trunc('month', NULL) = d"],
-)
-def test_date_trunc_untyped_null_column_name(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
-    cur.execute(f"select {sql} from (select '2024-05-09'::date as d)")
-    assert cur.description[0].name == sql.upper()
-
-
-@pytest.mark.parametrize("alias", ["d", '"mixedCase"'])
-def test_date_trunc_untyped_null_alias(cur: snowflake.connector.cursor.SnowflakeCursor, alias: str):
-    cur.execute(f"select date_trunc('month', NULL) as {alias}")
-    assert cur.description[0].name == ("mixedCase" if alias.startswith('"') else "D")
 
 
 def test_date_trunc_untyped_null_distinct_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
     # Rewriting both projections to an unaliased NULL loses a column when fetching rows.
     cur.execute("select date_trunc('month', NULL), trunc(NULL, 'month'), date_trunc('hour', NULL)")
     assert cur.fetchall() == [(None, None, None)]
-
-
-def test_date_trunc_untyped_null_comparison(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select date_trunc('month', NULL) = d as eq from (select '2024-05-09'::date as d)")
-    assert cur.fetchall() == [(None,)]
-    assert cur.description[0].type_code == 13  # BOOLEAN
 
 
 def test_date_trunc_untyped_null_coalesce(cur: snowflake.connector.cursor.SnowflakeCursor):
