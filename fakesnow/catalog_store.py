@@ -11,6 +11,7 @@ from duckdb import DuckDBPyConnection
 from sqlglot import exp
 
 from fakesnow import info_schema
+from fakesnow.expr import sql_decode
 
 TEMP_CATALOG = "temp"
 TEMP_SCHEMA = "main"
@@ -129,10 +130,10 @@ LEFT JOIN duckdb_columns() ddb_columns
 
 CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_LOAD_HISTORY_VIEW} AS
 SELECT
-    r.database_name AS DATABASE_NAME,
-    r.schema_name AS SCHEMA_NAME,
+    {sql_decode("r.database_name")} AS DATABASE_NAME,
+    {sql_decode("r.schema_name")} AS SCHEMA_NAME,
     lh.file_name AS FILE_NAME,
-    r.table_name AS TABLE_NAME,
+    {sql_decode("r.table_name")} AS TABLE_NAME,
     lh.last_load_time AS LAST_LOAD_TIME,
     lh.status AS STATUS,
     lh.row_count AS ROW_COUNT,
@@ -302,7 +303,7 @@ class TableMetadataStore:
             return bool(rows)
 
         rows = self._duck_conn.execute(
-            f"SELECT 1 FROM {target.database}._fs_information_schema._fs_load_history "
+            f'SELECT 1 FROM "{target.database}"._fs_information_schema._fs_load_history '
             "WHERE FILE_NAME = ? AND TABLE_NAME = ? AND SCHEMA_NAME = ? LIMIT 1",
             [file_name, target.table, target.schema],
         ).fetchall()
@@ -337,7 +338,7 @@ class TableMetadataStore:
             return
 
         self._duck_conn.executemany(
-            f"INSERT INTO {target.database}._fs_information_schema._fs_load_history "
+            f'INSERT INTO "{target.database}"._fs_information_schema._fs_load_history '
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [tuple(h) for h in records],
         )

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from duckdb import DuckDBPyConnection
 
 from fakesnow.conn import FakeSnowflakeConnection
+from fakesnow.expr import encode_ident
 
 if TYPE_CHECKING:
     # don't require pandas or numpy at import time
@@ -89,14 +90,20 @@ def write_pandas(
     use_logical_type: bool | None = None,
     **kwargs: Any,
 ) -> WritePandasResult:
-    name = table_name
+    def _fmt_ident(ident: str) -> str:
+        return f'"{ident}"' if quote_identifiers else ident
+
+    name = _fmt_ident(table_name)
     if schema:
-        name = f"{schema}.{name}"
+        name = f"{_fmt_ident(schema)}.{name}"
     if database:
-        name = f"{database}.{name}"
+        name = f"{_fmt_ident(database)}.{name}"
 
     if auto_create_table:
-        cols = [f"{c} {sql_type(t, use_logical_type=bool(use_logical_type))}" for c, t in df.dtypes.to_dict().items()]
+        cols = [
+            f"{_fmt_ident(str(c))} {sql_type(t, use_logical_type=bool(use_logical_type))}"
+            for c, t in df.dtypes.to_dict().items()
+        ]
 
         if overwrite:
             # overwrite drops and recreates the table, so its schema matches the dataframe
@@ -107,7 +114,7 @@ def write_pandas(
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    count = _insert_df(conn._duck_conn, df, name)  # noqa: SLF001
+    count = _insert_df(conn._duck_conn, df, table_name, database, schema, quote_identifiers)  # noqa: SLF001
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
@@ -116,7 +123,14 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
-def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str) -> int:
+def _insert_df(
+    duck_conn: DuckDBPyConnection,
+    df: pd.DataFrame,
+    table_name: str,
+    database: str | None = None,
+    schema: str | None = None,
+    quote_identifiers: bool = True,
+) -> int:
     import pandas as pd
 
     # Objects in dataframes are written as parquet structs, and snowflake loads parquet structs as json strings.
@@ -143,7 +157,15 @@ def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str)
         # don't jsonify string
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
-    escaped_cols = ",".join(f'"{col}"' for col in df.columns.to_list())
-    duck_conn.execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM df")
+    def _duck_ident(ident: str) -> str:
+        return f'"{encode_ident(ident)}"' if quote_identifiers else ident.upper()
+
+    target = _duck_ident(table_name)
+    if schema:
+        target = f"{_duck_ident(schema)}.{target}"
+    if database:
+        target = f"{_duck_ident(database)}.{target}"
+    escaped_cols = ",".join(_duck_ident(str(col)) for col in df.columns.to_list())
+    duck_conn.execute(f"INSERT INTO {target}({escaped_cols}) SELECT * FROM df")
 
     return duck_conn.fetchall()[0][0]

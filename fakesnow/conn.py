@@ -15,6 +15,7 @@ import fakesnow.info_schema as info_schema
 import fakesnow.macros as macros
 from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor
 from fakesnow.dialect import parse
+from fakesnow.expr import encode_ident, normalise_ident
 from fakesnow.session_catalog import SessionCatalog
 from fakesnow.transforms.stage import TableStages
 from fakesnow.variables import Variables
@@ -42,9 +43,11 @@ class FakeSnowflakeConnection:
         # they are as cased in information_schema.schemata, so when selecting from
         # information_schema.schemata below we use upper-case to match any existing duckdb
         # catalog or schemas like "information_schema"
-        self.database = database and database.upper()
+        self.database = database and encode_ident(normalise_ident(database))
         self._schema = schema and (
-            "_FS_INFORMATION_SCHEMA" if schema.upper() == "INFORMATION_SCHEMA" else schema.upper()
+            "_FS_INFORMATION_SCHEMA"
+            if normalise_ident(schema) == "INFORMATION_SCHEMA"
+            else encode_ident(normalise_ident(schema))
         )
 
         self.database_set = False
@@ -78,7 +81,7 @@ class FakeSnowflakeConnection:
                 db_file = ":memory:"
 
             # creates db file if it doesn't exist
-            duck_conn.execute(f"ATTACH DATABASE '{db_file}' AS {self.database}")
+            duck_conn.execute(f'ATTACH DATABASE \'{db_file}\' AS "{self.database}"')
             duck_conn.execute(info_schema.per_db_creation_sql(self.database))
             duck_conn.execute(macros.creation_sql(self.database))
 
@@ -92,7 +95,7 @@ class FakeSnowflakeConnection:
                 where upper(catalog_name) = '{self.database}' and upper(schema_name) = '{self._schema}'"""
             ).fetchall()
         ):
-            duck_conn.execute(f"CREATE SCHEMA {self.database}.{self._schema}")
+            duck_conn.execute(f'CREATE SCHEMA "{self.database}"."{self._schema}"')
 
         # set database and schema if both exist
         if (

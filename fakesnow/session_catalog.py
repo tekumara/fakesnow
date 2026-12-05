@@ -27,6 +27,7 @@ from fakesnow.catalog_store import (
     TableMetadataStore,
     TempTable,
 )
+from fakesnow.expr import decode_ident
 from fakesnow.transforms.transforms import SUCCESS_NOP, describe_table, describe_table_sql
 
 __all__ = [
@@ -737,7 +738,7 @@ class SessionCatalog:
         alias = table.args.get("alias")
         perm_ref = table.copy()
         perm_ref.set("alias", None)
-        catalog_lit = exp.Literal.string(catalog).sql(dialect="duckdb")
+        catalog_lit = exp.Literal.string(decode_ident(catalog)).sql(dialect="duckdb")
         if name == "_FS_LOAD_HISTORY":
             union_sql = (
                 f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "

@@ -566,20 +566,24 @@ class FakeSnowflakeCursor:
                 if relation is not None:
                     result, columns = _materialize_relation(relation)
         except duckdb.BinderException as e:
-            msg = e.args[0]
+            msg = expr.decode_ident(e.args[0])
             if "Duplicate struct entry name" in msg or "Duplicate named argument" in msg:
                 errno, sqlstate = 100103, "22000"
             elif "duplicate alias" in msg:
                 errno, sqlstate = 2027, "42601"
+            elif "Referenced column" in msg and "not found" in msg:
+                errno, sqlstate = 904, "42000"
             else:
                 errno, sqlstate = 2043, "02000"
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate) from e
         except duckdb.ResourceInUseException as e:
             # DuckDB reports a duplicate CREATE DATABASE as an attach conflict.
-            raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=2002, sqlstate="42710") from e
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=expr.decode_ident(e.args[0]), errno=2002, sqlstate="42710"
+            ) from e
         except duckdb.CatalogException as e:
             # minimal processing to make it look like a snowflake exception, message content may differ
-            msg = cast(str, e.args[0]).split("\n")[0]
+            msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=2003, sqlstate="42S02") from e
         except duckdb.TransactionException as e:
             if "cannot rollback - no transaction is active" in str(
@@ -624,7 +628,7 @@ class FakeSnowflakeCursor:
             # we created a new database, so create the info schema extensions
             self._duck_conn.execute(info_schema.per_db_creation_sql(create_db_name))
             self._duck_conn.execute(macros.creation_sql(create_db_name))
-            result_sql = SQL_CREATED_DATABASE.substitute(name=create_db_name)
+            result_sql = SQL_CREATED_DATABASE.substitute(name=expr.decode_ident(create_db_name))
 
         elif stage_name := transformed.args.get("create_stage_name"):
             affected_count = _affected_count(result)
@@ -676,7 +680,8 @@ class FakeSnowflakeCursor:
             result_sql = self._conn.catalog.describe_sql(bound, self._conn.database, self._conn.schema)
 
         elif eid := transformed.find(exp.Identifier, bfs=False):
-            ident = bound.target.table if bound.target is not None else eid.name
+            raw_ident = bound.target.table if bound.target is not None else eid.name
+            ident = expr.decode_ident(raw_ident)
             if cmd == "CREATE SCHEMA" and ident:
                 table = transformed.find(exp.Table)
                 assert table and table.db
@@ -706,11 +711,11 @@ class FakeSnowflakeCursor:
                 result_sql = SQL_DROPPED.substitute(name=ident)
 
                 # if dropping the current database/schema then reset conn metadata
-                if cmd == "DROP DATABASE" and ident == self._conn.database:
+                if cmd == "DROP DATABASE" and raw_ident == self._conn.database:
                     self._conn.database = None
                     self._conn._schema = None
 
-                elif cmd == "DROP SCHEMA" and ident == self._conn.schema:
+                elif cmd == "DROP SCHEMA" and raw_ident == self._conn.schema:
                     self._conn._schema = None
         elif (
             cmd == "CREATE"
@@ -902,8 +907,12 @@ class FakeResultBatch(ResultBatch):
 
 def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tuple[tuple[str, str], ...]]:
     # Arrow physical types alone lose DuckDB logical types such as JSON.
-    columns = tuple(zip(relation.columns, (str(type_) for type_ in relation.types), strict=True))
-    return relation.to_arrow_table(), columns
+    decoded_names = [expr.decode_ident(col) for col in relation.columns]
+    columns = tuple(zip(decoded_names, (str(type_) for type_ in relation.types), strict=True))
+    table = relation.to_arrow_table()
+    if any(a != b for a, b in zip(decoded_names, table.column_names, strict=True)):
+        table = table.rename_columns(decoded_names)
+    return table, columns
 
 
 def _affected_count(table: pyarrow.Table | None) -> int:

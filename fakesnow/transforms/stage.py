@@ -18,7 +18,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
-from fakesnow.expr import normalise_ident
+from fakesnow.expr import decode_ident, encode_ident, normalise_ident
 from fakesnow.params import MutableParams
 from fakesnow.transforms.options import parse_options
 
@@ -58,11 +58,16 @@ class TableStages:
         if not rows:
             raise not_found_error(f"{catalog}.{schema}.{stage_name}")
         owner = (catalog, schema, stage_name[1:])
-        if owner != target:
+        decoded_target = (
+            decode_ident(target[0]) if target[0] is not None else None,
+            decode_ident(target[1]) if target[1] is not None else None,
+            decode_ident(target[2]),
+        )
+        if owner != decoded_target:
             raise snowflake.connector.errors.ProgrammingError(
                 msg=(
                     f"SQL compilation error:\nAccess to the stage area of a table ({owner[2]}) "
-                    f"with the schema of another table ({target[2]}) is not allowed."
+                    f"with the schema of another table ({decoded_target[2]}) is not allowed."
                 ),
                 errno=1023,
                 sqlstate="42601",
@@ -75,14 +80,17 @@ class TableStages:
         A temporary table shadows a permanent table of the same name, but only in the schema it was created in.
         """
         table_name = stage_name[1:]
-        if temp := self._catalog.resolve_qualified(catalog, schema, table_name):
+        enc_catalog = encode_ident(catalog)
+        enc_schema = encode_ident(schema)
+        enc_table = encode_ident(table_name)
+        if temp := self._catalog.resolve_qualified(enc_catalog, enc_schema, enc_table):
             storage = exp.Literal.string(f"{self._session}.{temp.temp_id}.%").sql(dialect="duckdb")
             return f"SELECT {storage}"
 
         logical_name = exp.Literal.string(f"{catalog}.{schema}.{stage_name}").sql(dialect="duckdb")
-        catalog_lit = exp.Literal.string(catalog).sql(dialect="duckdb")
-        schema_lit = exp.Literal.string(schema).sql(dialect="duckdb")
-        table_lit = exp.Literal.string(table_name).sql(dialect="duckdb")
+        catalog_lit = exp.Literal.string(enc_catalog).sql(dialect="duckdb")
+        schema_lit = exp.Literal.string(enc_schema).sql(dialect="duckdb")
+        table_lit = exp.Literal.string(enc_table).sql(dialect="duckdb")
         return f"""
             SELECT {logical_name}
             FROM duckdb_tables()
@@ -117,9 +125,9 @@ def create_stage(
             sqlstate="42000",
         )
 
-    catalog = table.catalog or current_database
-    schema = table.db or current_schema
-    stage_name = ident.this
+    catalog = decode_ident(table.catalog or current_database or "") or None
+    schema = decode_ident(table.db or current_schema or "") or None
+    stage_name = decode_ident(ident.this)
     now = datetime.datetime.now(datetime.UTC).isoformat()
 
     is_temp = False
@@ -319,23 +327,24 @@ def parts_from_var(var: str, current_database: str | None, current_schema: str |
     parts = var.split(".")
     if len(parts) == 3:
         # Fully qualified name
-        database_name, schema_name, name = parts
+        database_name = normalise_ident(parts[0])
+        schema_name = normalise_ident(parts[1])
+        name = normalise_ident(parts[2])
     elif len(parts) == 2:
         # Schema + stage name
         assert current_database, "Current database must be set when stage name is not fully qualified"
-        database_name, schema_name, name = current_database, parts[0], parts[1]
+        database_name = decode_ident(current_database)
+        schema_name = normalise_ident(parts[0])
+        name = normalise_ident(parts[1])
     elif len(parts) == 1:
         # Stage name only
         assert current_database, "Current database must be set when stage name is not fully qualified"
         assert current_schema, "Current schema must be set when stage name is not fully qualified"
-        database_name, schema_name, name = current_database, current_schema, parts[0]
+        database_name = decode_ident(current_database)
+        schema_name = decode_ident(current_schema)
+        name = normalise_ident(parts[0])
     else:
         raise ValueError(f"Invalid stage name: {var}")
-
-    # Normalize names to uppercase if not wrapped in double quotes
-    database_name = normalise_ident(database_name)
-    schema_name = normalise_ident(schema_name)
-    name = normalise_ident(name)
 
     return database_name, schema_name, name
 

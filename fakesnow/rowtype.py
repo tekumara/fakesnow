@@ -6,6 +6,8 @@ from typing import TypedDict
 from snowflake.connector.constants import FIELD_ID_TO_NAME  # pyright: ignore[reportPrivateImportUsage]
 from snowflake.connector.cursor import ResultMetadata
 
+from fakesnow.expr import decode_ident
+
 _TYPE_CODE_BY_NAME = {name.lower(): code for code, name in FIELD_ID_TO_NAME.items()}
 
 
@@ -90,7 +92,9 @@ def columns_as_rowtype(columns: Iterable[tuple[str, str]]) -> list[ColumnInfo]:
 
 
 def describe_as_rowtype(describe_results: list) -> list[ColumnInfo]:
-    return columns_as_rowtype((name, type_) for name, type_, _null, _key, _default, _extra in describe_results)
+    return columns_as_rowtype(
+        (decode_ident(name), type_) for name, type_, _null, _key, _default, _extra in describe_results
+    )
 
 
 def rowtype_as_result_metadata(rowtype: Iterable[ColumnInfo]) -> list[ResultMetadata]:
