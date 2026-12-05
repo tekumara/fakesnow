@@ -359,7 +359,10 @@ def test_date_trunc_star_replace(cur: snowflake.connector.cursor.SnowflakeCursor
     assert [d.name for d in cur.description] == ["D", "N"]
 
 
-@pytest.mark.parametrize("sql", ["date_trunc('month', d)", "trunc(d, 'month')", "date_trunc('month', ts)"])
+@pytest.mark.parametrize(
+    "sql",
+    ["date_trunc('month', d)", "trunc(d, 'month')", "trunc(trunc(d, 'month'), 'year')", "date_trunc('month', ts)"],
+)
 def test_date_trunc_column_name(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     cur.execute("create table example (d date, ts timestamp)")
     cur.execute(f"select {sql} from example")

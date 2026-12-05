@@ -525,8 +525,11 @@ def _trunc_as_written(expression: Expr) -> Expr:
         return expression
     meta = expression.meta
     if "start" in meta and "end" in meta and meta["end"] - meta["start"] + 1 == len("DATE_TRUNC"):
-        return exp.TimestampTrunc(this=expression.this, unit=exp.var(expression.text("unit").upper()))
-    return exp.Trunc(this=expression.this, decimals=expression.args["unit"])
+        return expression
+    return exp.Trunc(
+        this=expression.this.transform(_trunc_as_written, copy=False),
+        decimals=expression.args["unit"],
+    )
 
 
 def dateadd_string_literal_timestamp_cast(expression: Expr) -> Expr:
