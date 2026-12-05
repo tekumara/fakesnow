@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from typing import Literal
 
+import snowflake.connector.errors
 import sqlglot
+from duckdb import DuckDBPyConnection
 from sqlglot import Expr, TokenType, exp
 
 
@@ -297,66 +299,120 @@ def show_keys(
     return expression
 
 
-def show_indexes(expression: Expr, current_database: str | None, current_schema: str | None) -> Expr:
-    """Transform SHOW INDEXES to a query against the duckdb_constraints meta-table.
+_SHOW_INDEXES_TERSE_SQL = """
+    SELECT
+        NULL::TIMESTAMPTZ AS created_on,
+        NULL::VARCHAR AS name,
+        NULL::VARCHAR AS kind,
+        NULL::VARCHAR AS database_name,
+        NULL::VARCHAR AS schema_name
+    WHERE FALSE
+"""
 
-    Primary key and unique constraints are listed as the indexes that back them on hybrid tables.
+_SHOW_INDEXES_SQL = """
+    SELECT
+        NULL::TIMESTAMPTZ AS created_on,
+        NULL::VARCHAR AS name,
+        NULL::VARCHAR AS is_unique,
+        NULL::VARCHAR AS "table",
+        NULL::VARCHAR AS columns,
+        NULL::VARCHAR AS included_columns,
+        NULL::VARCHAR AS database_name,
+        NULL::VARCHAR AS schema_name,
+        NULL::VARCHAR AS owner,
+        NULL::VARCHAR AS status,
+        NULL::VARCHAR AS status_info,
+        NULL::VARCHAR AS owner_role_type
+    WHERE FALSE
+"""
+
+_SHOW_INDEXES_IN_TABLE_SQL = """
+    SELECT
+        NULL::TIMESTAMPTZ AS created_on,
+        NULL::VARCHAR AS name,
+        NULL::VARCHAR AS is_unique,
+        NULL::VARCHAR AS "table",
+        NULL::VARCHAR AS key_expressions,
+        NULL::VARCHAR AS included_expressions,
+        NULL::VARCHAR AS database_name,
+        NULL::VARCHAR AS schema_name,
+        NULL::VARCHAR AS owner,
+        NULL::VARCHAR AS status,
+        NULL::VARCHAR AS status_info,
+        NULL::VARCHAR AS owner_role_type,
+        NULL::VARCHAR AS kind,
+        NULL::DECIMAL(9, 0) AS progress_percentage,
+        NULL::BIGINT AS storage_bytes
+    WHERE FALSE
+"""
+
+_OBJECT_NOT_FOUND_MSG = "SQL compilation error:\nObject does not exist, or operation cannot be performed."
+
+
+def _object_exists(duck_conn: DuckDBPyConnection, query: str, params: list[str]) -> bool:
+    with duck_conn.cursor() as cur:
+        return bool(cur.execute(query, params).fetchall())
+
+
+def show_indexes(expression: Expr, current_database: str | None, duck_conn: DuckDBPyConnection) -> Expr:
+    """Transform SHOW [TERSE] INDEXES for standard tables to a zero-row query with Snowflake's schema.
+
+    Standard tables have no indexes unless created explicitly via CREATE INDEX; constraints do not
+    produce rows here. Target validation matches live Snowflake errors for missing scopes or tables.
 
     See https://docs.snowflake.com/en/sql-reference/sql/show-indexes
     """
     if not (isinstance(expression, exp.Show) and expression.name.upper() == "INDEXES"):
         return expression
 
-    if expression.args.get("starts_with") or expression.args.get("limit") or expression.args.get("from_"):
-        raise NotImplementedError(expression.sql(dialect="snowflake"))
-
     scope_kind = expression.args.get("scope_kind")
     table_expr = expression.find(exp.Table)
 
-    if scope_kind == "ACCOUNT":
-        catalog = schema = table = None
-    elif scope_kind in (None, "DATABASE"):
-        catalog = (table_expr and table_expr.name) or current_database
-        schema = table = None
-    elif scope_kind == "SCHEMA":
-        catalog = (table_expr and table_expr.db) or current_database
-        schema = (table_expr and table_expr.name) or current_schema
-        table = None
-    elif scope_kind == "TABLE":
-        catalog = (table_expr and table_expr.catalog) or current_database
-        schema = (table_expr and table_expr.db) or current_schema
-        table = table_expr.name if table_expr else None
-    else:
-        raise NotImplementedError(expression.sql(dialect="snowflake"))
+    if scope_kind not in (None, "ACCOUNT", "DATABASE", "SCHEMA", "TABLE"):
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=(
+                "SQL compilation error:\n"
+                f"Unsupported statement type 'Cannot show objects of type KEY VALUE TABLE INDEX in {scope_kind}'."
+            ),
+            errno=2041,
+            sqlstate="42601",
+        )
 
-    where = ["constraint_type IN ('PRIMARY KEY', 'UNIQUE')", "table_name NOT LIKE '_fs_%'"]
-    for column, value in (("database_name", catalog), ("schema_name", schema), ("table_name", table)):
-        if value:
-            where.append(f"{column} = {exp.Literal.string(value).sql(dialect='duckdb')}")
-    if (like := expression.args.get("like")) and isinstance(like, Expr):
-        where.append(f"name ILIKE {like.sql(dialect='duckdb')}")
+    if scope_kind == "DATABASE" and table_expr is not None:
+        if table_expr.db or not _object_exists(
+            duck_conn,
+            "SELECT 1 FROM duckdb_databases() WHERE database_name = ? "
+            "AND database_name NOT IN ('memory', 'system', 'temp', '_fs_global') LIMIT 1",
+            [table_expr.name],
+        ):
+            raise snowflake.connector.errors.ProgrammingError(msg=_OBJECT_NOT_FOUND_MSG, errno=2043, sqlstate="02000")
+    elif scope_kind == "SCHEMA" and table_expr is not None:
+        db = table_expr.db or current_database
+        schema = "_fs_information_schema" if table_expr.name == "INFORMATION_SCHEMA" else table_expr.name
+        if (
+            table_expr.catalog
+            or not db
+            or not _object_exists(
+                duck_conn,
+                "SELECT 1 FROM duckdb_schemas() WHERE database_name = ? AND schema_name = ? "
+                "AND database_name NOT IN ('memory', 'system', 'temp', '_fs_global') AND schema_name != 'main' LIMIT 1",
+                [db, schema],
+            )
+        ):
+            raise snowflake.connector.errors.ProgrammingError(msg=_OBJECT_NOT_FOUND_MSG, errno=2043, sqlstate="02000")
 
-    query = f"""
-        SELECT
-            to_timestamp(0)::timestamptz AS created_on,
-            CASE WHEN constraint_type = 'PRIMARY KEY' THEN 'SYS_INDEX_' || table_name || '_PRIMARY'
-                 ELSE 'SYS_INDEX_' || table_name || '_UNIQUE_' || array_to_string(constraint_column_names, '_')
-            END AS name,
-            'Y' AS is_unique,
-            table_name AS "table",
-            '[' || array_to_string(constraint_column_names, ',') || ']' AS columns,
-            '[]' AS included_columns,
-            database_name,
-            schema_name,
-            'SYSADMIN' AS owner,
-            'ACTIVE' AS status,
-            NULL::VARCHAR AS status_info,
-            'ROLE' AS owner_role_type
-        FROM duckdb_constraints()
-        WHERE {" AND ".join(where)}
-        ORDER BY database_name, schema_name, table_name, constraint_type, name
-    """
-    return sqlglot.parse_one(query, read="duckdb")
+    in_named_table = scope_kind == "TABLE" and table_expr is not None
+    sql = (
+        _SHOW_INDEXES_TERSE_SQL
+        if expression.args.get("terse")
+        else (_SHOW_INDEXES_IN_TABLE_SQL if in_named_table else _SHOW_INDEXES_SQL)
+    )
+    select = sqlglot.parse_one(sql, read="duckdb")
+    assert isinstance(select, exp.Select)
+    if in_named_table:
+        assert table_expr is not None
+        select = select.from_(table_expr.copy())
+    return select
 
 
 SQL_CREATE_VIEW_SHOW_PROCEDURES = """

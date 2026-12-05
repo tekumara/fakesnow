@@ -7,6 +7,9 @@ from typing import cast
 import pytest
 import pytz
 import snowflake.connector.cursor
+import snowflake.connector.errors
+
+from tests.matchers import IsResultMetadata
 
 
 def test_show_columns(dcur: snowflake.connector.cursor.SnowflakeCursor):
@@ -715,87 +718,182 @@ def test_show_warehouses(dcur: snowflake.connector.cursor.SnowflakeCursor):
     ]
 
 
+_SHOW_INDEXES_IN_TABLE_METADATA = [
+    IsResultMetadata(name="created_on"),
+    IsResultMetadata(name="name", type_code=2),
+    IsResultMetadata(name="is_unique", type_code=2),
+    IsResultMetadata(name="table", type_code=2),
+    IsResultMetadata(name="key_expressions", type_code=2),
+    IsResultMetadata(name="included_expressions", type_code=2),
+    IsResultMetadata(name="database_name", type_code=2),
+    IsResultMetadata(name="schema_name", type_code=2),
+    IsResultMetadata(name="owner", type_code=2),
+    IsResultMetadata(name="status", type_code=2),
+    IsResultMetadata(name="status_info", type_code=2),
+    IsResultMetadata(name="owner_role_type", type_code=2),
+    IsResultMetadata(name="kind", type_code=2),
+    IsResultMetadata(name="progress_percentage", type_code=0, precision=9, scale=0),
+    IsResultMetadata(name="storage_bytes", type_code=0, precision=38, scale=0),
+]
+
+
 def test_show_indexes_in_table(dcur: snowflake.connector.cursor.DictCursor) -> None:
-    dcur.execute("create hybrid table example (id int primary key, code varchar unique, name varchar)")
-    dcur.execute("create hybrid table other (id int primary key)")
+    dcur.execute("create table example (id int primary key, code varchar unique, name varchar)")
 
     dcur.execute("show indexes in table example")
 
-    common = {
-        "created_on": datetime.datetime(1970, 1, 1, 0, 0, tzinfo=pytz.utc),
-        "is_unique": "Y",
-        "table": "EXAMPLE",
-        "included_columns": "[]",
-        "database_name": "DB1",
-        "schema_name": "SCHEMA1",
-        "owner": "SYSADMIN",
-        "status": "ACTIVE",
-        "status_info": None,
-        "owner_role_type": "ROLE",
-    }
+    assert dcur.fetchall() == []
+    assert dcur.description == _SHOW_INDEXES_IN_TABLE_METADATA
+
+
+@pytest.mark.parametrize("target", ['db1."other".t2', '"std_lower"', "tmp_tbl", "v_tbl"])
+def test_show_indexes_in_table_targets(dcur: snowflake.connector.cursor.DictCursor, target: str) -> None:
+    dcur.execute('create schema "other"')
+    dcur.execute('create table "other".t2 (id int primary key)')
+    dcur.execute("use schema db1.schema1")
+    dcur.execute('create table "std_lower" (id int primary key)')
+    dcur.execute("create temporary table tmp_tbl (id int primary key)")
+    dcur.execute('create view v_tbl as select id from "std_lower"')
+
+    dcur.execute(f"show indexes in table {target}")
+
+    assert dcur.fetchall() == []
     assert [r.name for r in (dcur.description or ())] == [
         "created_on",
         "name",
         "is_unique",
         "table",
-        "columns",
-        "included_columns",
+        "key_expressions",
+        "included_expressions",
         "database_name",
         "schema_name",
         "owner",
         "status",
         "status_info",
         "owner_role_type",
+        "kind",
+        "progress_percentage",
+        "storage_bytes",
     ]
-    assert dcur.fetchall() == [
-        {**common, "name": "SYS_INDEX_EXAMPLE_PRIMARY", "columns": "[ID]"},
-        {**common, "name": "SYS_INDEX_EXAMPLE_UNIQUE_CODE", "columns": "[CODE]"},
-    ]
-
-
-def test_show_indexes_multi_column_key(dcur: snowflake.connector.cursor.DictCursor) -> None:
-    dcur.execute("create hybrid table example (id int, version int, primary key (id, version))")
-
-    dcur.execute("show indexes in table example")
-
-    assert [row["columns"] for row in dcur.fetchall()] == ["[ID,VERSION]"]
 
 
 @pytest.mark.parametrize(
-    ("scope", "expected"),
+    "scope",
     [
-        ("", [("DB1", "SCHEMA1", "T1"), ("DB1", "other", "T2")]),
-        ("IN ACCOUNT", [("DB1", "SCHEMA1", "T1"), ("DB1", "other", "T2"), ("DB2", "SCHEMA2", "T3")]),
-        ("IN DATABASE", [("DB1", "SCHEMA1", "T1"), ("DB1", "other", "T2")]),
-        ("IN DATABASE db2", [("DB2", "SCHEMA2", "T3")]),
-        ("IN SCHEMA", [("DB1", "SCHEMA1", "T1")]),
-        ('IN SCHEMA "other"', [("DB1", "other", "T2")]),
-        ("IN SCHEMA db2.schema2", [("DB2", "SCHEMA2", "T3")]),
-        ("IN TABLE", [("DB1", "SCHEMA1", "T1")]),
-        ('IN TABLE db1."other".t2', [("DB1", "other", "T2")]),
+        "",
+        "IN ACCOUNT",
+        "IN DATABASE",
+        "IN DATABASE db2",
+        "IN SCHEMA",
+        'IN SCHEMA "other"',
+        "IN SCHEMA db2.schema2",
+        'IN "other"',
+        "IN TABLE",
     ],
 )
-def test_show_indexes_scope(
-    dcur: snowflake.connector.cursor.DictCursor,
-    scope: str,
-    expected: list[tuple[str, str, str]],
-) -> None:
-    dcur.execute("create hybrid table t1 (id int primary key)")
+def test_show_indexes_non_table_scopes(dcur: snowflake.connector.cursor.DictCursor, scope: str) -> None:
+    dcur.execute("create table t1 (id int primary key)")
     dcur.execute('create schema "other"')
-    dcur.execute('create hybrid table "other".t2 (id int primary key)')
     dcur.execute("create database db2")
     dcur.execute("create schema db2.schema2")
-    dcur.execute("create hybrid table db2.schema2.t3 (id int primary key)")
     dcur.execute("use schema db1.schema1")
 
     dcur.execute(f"show indexes {scope}")
 
-    assert [(row["database_name"], row["schema_name"], row["table"]) for row in dcur.fetchall()] == expected
+    assert dcur.fetchall() == []
+    assert dcur.description == [
+        IsResultMetadata(name="created_on"),
+        IsResultMetadata(name="name", type_code=2),
+        IsResultMetadata(name="is_unique", type_code=2),
+        IsResultMetadata(name="table", type_code=2),
+        IsResultMetadata(name="columns", type_code=2),
+        IsResultMetadata(name="included_columns", type_code=2),
+        IsResultMetadata(name="database_name", type_code=2),
+        IsResultMetadata(name="schema_name", type_code=2),
+        IsResultMetadata(name="owner", type_code=2),
+        IsResultMetadata(name="status", type_code=2),
+        IsResultMetadata(name="status_info", type_code=2),
+        IsResultMetadata(name="owner_role_type", type_code=2),
+    ]
 
 
-def test_show_indexes_like(dcur: snowflake.connector.cursor.DictCursor) -> None:
-    dcur.execute("create hybrid table example (id int primary key, code varchar unique)")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "show terse indexes",
+        "show terse indexes in schema schema1",
+        "show terse indexes in table",
+        "show terse indexes in table example",
+    ],
+)
+def test_show_indexes_terse(dcur: snowflake.connector.cursor.DictCursor, query: str) -> None:
+    dcur.execute("create table example (id int primary key)")
 
-    dcur.execute("show indexes like '%unique%'")
+    dcur.execute(query)
 
-    assert [row["name"] for row in dcur.fetchall()] == ["SYS_INDEX_EXAMPLE_UNIQUE_CODE"]
+    assert dcur.fetchall() == []
+    assert dcur.description == [
+        IsResultMetadata(name="created_on"),
+        IsResultMetadata(name="name", type_code=2),
+        IsResultMetadata(name="kind", type_code=2),
+        IsResultMetadata(name="database_name", type_code=2),
+        IsResultMetadata(name="schema_name", type_code=2),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_col_count"),
+    [
+        ("show indexes like '%foo%'", 12),
+        ("show indexes like '%foo%' in table example", 15),
+        ("show indexes starts with 'idx'", 12),
+        ("show indexes in table example starts with 'idx'", 15),
+        ("show indexes limit 5", 12),
+        ("show indexes in table example limit 5", 15),
+        ("show indexes limit 5 from 'idx'", 12),
+        ("show indexes in table example limit 5 from 'idx'", 15),
+        ("show terse indexes like '%foo%' in table example", 5),
+    ],
+)
+def test_show_indexes_clauses(dcur: snowflake.connector.cursor.DictCursor, query: str, expected_col_count: int) -> None:
+    dcur.execute("create table example (id int primary key)")
+
+    dcur.execute(query)
+
+    assert dcur.fetchall() == []
+    assert len(dcur.description or ()) == expected_col_count
+
+
+@pytest.mark.parametrize(
+    ("query", "errno", "sqlstate"),
+    [
+        ("show indexes in table nonexistent", 2003, "42S02"),
+        ("show terse indexes in table nonexistent", 2003, "42S02"),
+        ("show indexes in schema nonexistent", 2043, "02000"),
+        ("show indexes in database nonexistent", 2043, "02000"),
+        ("show indexes in example", 2043, "02000"),
+        ("show indexes in view v_tbl", 2041, "42601"),
+    ],
+)
+def test_show_indexes_errors(
+    dcur: snowflake.connector.cursor.DictCursor, query: str, errno: int, sqlstate: str
+) -> None:
+    dcur.execute("create table example (id int primary key)")
+    dcur.execute("create view v_tbl as select id from example")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute(query)
+
+    assert excinfo.value.errno == errno
+    assert excinfo.value.sqlstate == sqlstate
+
+
+def test_show_indexes_result_scan(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table example (id int primary key)")
+    dcur.execute("show indexes in table example")
+    sfqid = dcur.sfqid
+
+    dcur.execute(f"select * from table(result_scan('{sfqid}'))")
+
+    assert dcur.fetchall() == []
+    assert dcur.description == _SHOW_INDEXES_IN_TABLE_METADATA

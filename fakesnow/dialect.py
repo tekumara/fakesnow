@@ -19,9 +19,14 @@ class _Snowflake(Snowflake):
         def _parse_show_indexes(self) -> exp.Show:
             return self._parse_show_snowflake("INDEXES")
 
+        def _parse_show_terse_indexes(self) -> exp.Show:
+            return self._parse_show_snowflake("INDEXES", terse=True)
+
+        SCHEMA_KINDS: ClassVar[set[str]] = {*Snowflake.Parser.SCHEMA_KINDS, "INDEXES"}
         SHOW_PARSERS: ClassVar[dict[str, Callable[..., Any]]] = {
             **Snowflake.Parser.SHOW_PARSERS,
             "INDEXES": _parse_show_indexes,
+            "TERSE INDEXES": _parse_show_terse_indexes,
         }
         SHOW_TRIE: ClassVar[dict[Any, Any]] = new_trie(tuple(k.split(" ")) for k in SHOW_PARSERS)
 
