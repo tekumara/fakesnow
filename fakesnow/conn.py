@@ -103,7 +103,9 @@ class FakeSnowflakeConnection:
             and self._schema
             and duck_conn.execute(
                 f"""select * from information_schema.schemata
-                where upper(catalog_name) = '{self._database}' and upper(schema_name) = '{self._schema}'"""
+                where upper(catalog_name) = '{self._database}'
+                  and upper(schema_name) = '{self._schema}'
+                  and schema_name != 'main'"""
             ).fetchall()
         ):
             duck_conn.execute(f"SET schema='{self._database}.{self._schema}'")

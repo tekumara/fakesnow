@@ -1147,6 +1147,15 @@ def set_schema(expression: Expr, current_database: str | None) -> Expr:
             assert db_name
 
             schema = expression.this.name
+            if schema == "MAIN":
+                # DuckDB creates an internal lowercase 'main' schema in every database, which fakesnow
+                # hides from INFORMATION_SCHEMA/SHOW SCHEMAS; reject unquoted USE SCHEMA main rather
+                # than silently binding to it. Quoted "main" is PUA-encoded and unaffected.
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="SQL compilation error:\nObject does not exist, or operation cannot be performed.",
+                    errno=2043,
+                    sqlstate="02000",
+                )
             return exp.Command(
                 this="SET",
                 expression=exp.Literal.string(f"schema = '{db_name}.{schema}'"),

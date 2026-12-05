@@ -419,3 +419,34 @@ def test_delete_where_column_case_mismatch_raises_904(
         cur.execute("DELETE FROM t WHERE id = 1")
     assert excinfo.value.errno == 904
     assert excinfo.value.sqlstate == "42000"
+
+
+def test_use_schema_main_rejects_duckdb_builtin_main(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("USE SCHEMA main")
+    assert excinfo.value.errno == 2043
+    assert excinfo.value.sqlstate == "02000"
+
+
+def test_quoted_lowercase_main_schema_works_alongside_duckdb_builtin_main(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE SCHEMA "main"')
+    cur.execute('USE SCHEMA "main"')
+    cur.execute("SELECT CURRENT_SCHEMA()")
+    assert cur.fetchall() == [("main",)]
+
+
+def test_connect_schema_main_does_not_bind_to_duckdb_builtin_main(_fakesnow_no_auto_create: None) -> None:
+    with snowflake.connector.connect() as conn, conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db1")
+
+    with (
+        snowflake.connector.connect(database="db1", schema="main") as conn,
+        conn.cursor() as cur,
+    ):
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            cur.execute("CREATE TABLE t (id INT)")
+        assert excinfo.value.errno == 90106

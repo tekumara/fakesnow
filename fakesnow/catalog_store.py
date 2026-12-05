@@ -265,6 +265,7 @@ class TableMetadataStore:
             """
             SELECT oid FROM duckdb_schemas()
             WHERE upper(database_name) = upper(?) AND upper(schema_name) = upper(?)
+              AND schema_name != 'main'
             LIMIT 1
             """,
             [database, schema],
