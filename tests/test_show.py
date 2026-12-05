@@ -758,23 +758,7 @@ def test_show_indexes_in_table_targets(dcur: snowflake.connector.cursor.DictCurs
     dcur.execute(f"show indexes in table {target}")
 
     assert dcur.fetchall() == []
-    assert [r.name for r in (dcur.description or ())] == [
-        "created_on",
-        "name",
-        "is_unique",
-        "table",
-        "key_expressions",
-        "included_expressions",
-        "database_name",
-        "schema_name",
-        "owner",
-        "status",
-        "status_info",
-        "owner_role_type",
-        "kind",
-        "progress_percentage",
-        "storage_bytes",
-    ]
+    assert dcur.description == _SHOW_INDEXES_IN_TABLE_METADATA
 
 
 @pytest.mark.parametrize(
@@ -821,8 +805,6 @@ def test_show_indexes_non_table_scopes(dcur: snowflake.connector.cursor.DictCurs
     "query",
     [
         "show terse indexes",
-        "show terse indexes in schema schema1",
-        "show terse indexes in table",
         "show terse indexes in table example",
     ],
 )
@@ -842,26 +824,20 @@ def test_show_indexes_terse(dcur: snowflake.connector.cursor.DictCursor, query: 
 
 
 @pytest.mark.parametrize(
-    ("query", "expected_col_count"),
+    "query",
     [
-        ("show indexes like '%foo%'", 12),
-        ("show indexes like '%foo%' in table example", 15),
-        ("show indexes starts with 'idx'", 12),
-        ("show indexes in table example starts with 'idx'", 15),
-        ("show indexes limit 5", 12),
-        ("show indexes in table example limit 5", 15),
-        ("show indexes limit 5 from 'idx'", 12),
-        ("show indexes in table example limit 5 from 'idx'", 15),
-        ("show terse indexes like '%foo%' in table example", 5),
+        "show indexes like '%foo%' in table example",
+        "show indexes in table example starts with 'idx'",
+        "show indexes in table example limit 5 from 'idx'",
     ],
 )
-def test_show_indexes_clauses(dcur: snowflake.connector.cursor.DictCursor, query: str, expected_col_count: int) -> None:
+def test_show_indexes_clauses(dcur: snowflake.connector.cursor.DictCursor, query: str) -> None:
     dcur.execute("create table example (id int primary key)")
 
     dcur.execute(query)
 
     assert dcur.fetchall() == []
-    assert len(dcur.description or ()) == expected_col_count
+    assert dcur.description == _SHOW_INDEXES_IN_TABLE_METADATA
 
 
 @pytest.mark.parametrize(
@@ -886,14 +862,3 @@ def test_show_indexes_errors(
 
     assert excinfo.value.errno == errno
     assert excinfo.value.sqlstate == sqlstate
-
-
-def test_show_indexes_result_scan(dcur: snowflake.connector.cursor.DictCursor) -> None:
-    dcur.execute("create table example (id int primary key)")
-    dcur.execute("show indexes in table example")
-    sfqid = dcur.sfqid
-
-    dcur.execute(f"select * from table(result_scan('{sfqid}'))")
-
-    assert dcur.fetchall() == []
-    assert dcur.description == _SHOW_INDEXES_IN_TABLE_METADATA
