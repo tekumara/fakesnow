@@ -295,9 +295,7 @@ def test_date_trunc_date(cur: snowflake.connector.cursor.SnowflakeCursor, part: 
     # see https://docs.snowflake.com/en/sql-reference/functions/date_trunc#examples
     # Snowflake also tests the hour alias 'hh' with a DATE in snowpark-python's
     # tests/integ/scala/test_function_suite.py::test_date_trunc.
-    cur.execute("create table test_date_trunc (mydate date)")
-    cur.execute("insert into test_date_trunc values ('2024-05-09')")
-    cur.execute(f"select date_trunc('{part}', mydate) from test_date_trunc")
+    cur.execute(f"select date_trunc('{part}', mydate) from (select '2024-05-09'::date as mydate)")
     assert cur.fetchall() == [(expected,)]
     assert cur.description[0].type_code == 3  # DATE
 
@@ -307,9 +305,9 @@ def test_date_trunc_date(cur: snowflake.connector.cursor.SnowflakeCursor, part: 
     [("month", datetime.datetime(2024, 5, 1)), ("hour", datetime.datetime(2024, 5, 9, 8))],
 )
 def test_date_trunc_timestamp(cur: snowflake.connector.cursor.SnowflakeCursor, part: str, expected: datetime.datetime):
-    cur.execute("create table test_date_trunc (mytimestamp timestamp_ntz)")
-    cur.execute("insert into test_date_trunc values ('2024-05-09 08:50:57.891')")
-    cur.execute(f"select date_trunc('{part}', mytimestamp) from test_date_trunc")
+    cur.execute(
+        f"select date_trunc('{part}', mytimestamp) from (select '2024-05-09 08:50:57.891'::timestamp_ntz as mytimestamp)"
+    )
     assert cur.fetchall() == [(expected,)]
     assert cur.description[0].type_code == 8  # TIMESTAMP_NTZ
 
@@ -331,9 +329,9 @@ def test_date_trunc_untyped_null(cur: snowflake.connector.cursor.SnowflakeCursor
 
 @pytest.mark.parametrize("star", ["*", "example.*"])
 def test_date_trunc_star_replace(cur: snowflake.connector.cursor.SnowflakeCursor, star: str):
-    cur.execute("create table example (d date, n int)")
-    cur.execute("insert into example values ('2024-05-09', 42)")
-    cur.execute(f"select {star} replace (date_trunc('month', d) as d) from example")
+    cur.execute(
+        f"select {star} replace (date_trunc('month', d) as d) from (select '2024-05-09'::date as d, 42 as n) as example"
+    )
     assert cur.fetchall() == [(datetime.date(2024, 5, 1), 42)]
     assert cur.description
     assert [d.name for d in cur.description] == ["D", "N"]
@@ -352,8 +350,7 @@ def test_date_trunc_star_replace(cur: snowflake.connector.cursor.SnowflakeCursor
     ],
 )
 def test_date_trunc_column_name(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
-    cur.execute("create table example (d date)")
-    cur.execute(f"select {sql} from example")
+    cur.execute(f"select {sql} from (select '2024-05-09'::date as d)")
     assert cur.description[0].name == sql.upper()
 
 
@@ -370,17 +367,13 @@ def test_date_trunc_untyped_null_coalesce(cur: snowflake.connector.cursor.Snowfl
 
 
 def test_date_trunc_date_nested(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table dates (d date)")
-    cur.execute("insert into dates values ('2024-05-09')")
-    cur.execute("select date_trunc('year', date_trunc('month', d)) from dates")
+    cur.execute("select date_trunc('year', date_trunc('month', d)) from (select '2024-05-09'::date as d)")
     assert cur.fetchall() == [(datetime.date(2024, 1, 1),)]
     assert cur.description[0].type_code == 3  # DATE
 
 
 def test_date_trunc_date_subquery(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table dates (d date)")
-    cur.execute("insert into dates values ('2024-05-09')")
-    cur.execute("select date_trunc('month', (select max(d) from dates))")
+    cur.execute("select date_trunc('month', (select max(d) from (select '2024-05-09'::date as d)))")
     assert cur.fetchall() == [(datetime.date(2024, 5, 1),)]
 
 
@@ -696,9 +689,7 @@ def test_to_decimal(cur: snowflake.connector.cursor.SnowflakeCursor):
 )
 def test_trunc_date(cur: snowflake.connector.cursor.SnowflakeCursor, part: str, expected: datetime.date):
     # see https://docs.snowflake.com/en/sql-reference/functions/trunc2#examples
-    cur.execute("create table test_trunc (mydate date)")
-    cur.execute("insert into test_trunc values ('2024-05-09')")
-    cur.execute(f"select trunc(mydate, '{part}') from test_trunc")
+    cur.execute(f"select trunc(mydate, '{part}') from (select '2024-05-09'::date as mydate)")
     assert cur.fetchall() == [(expected,)]
 
 
