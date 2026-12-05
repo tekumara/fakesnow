@@ -249,8 +249,26 @@ def show_keys(
                     1 as key_sequence,
                     'NO ACTION' as update_rule,
                     'NO ACTION' as delete_rule,
-                    LOWER(CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')) AS fk_name,
-                    LOWER(CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')) AS pk_name,
+                    LOWER(
+                        CONCAT(
+                            {sql_decode("database_name")},
+                            '_',
+                            {sql_decode("schema_name")},
+                            '_',
+                            {sql_decode("table_name")},
+                            '_pkey'
+                        )
+                    ) AS fk_name,
+                    LOWER(
+                        CONCAT(
+                            {sql_decode("database_name")},
+                            '_',
+                            {sql_decode("schema_name")},
+                            '_',
+                            {sql_decode("table_name")},
+                            '_pkey'
+                        )
+                    ) AS pk_name,
                     'NOT DEFERRABLE' as deferrability,
                     'false' as rely,
                     null as "comment"
@@ -268,7 +286,16 @@ def show_keys(
                     {sql_decode("table_name")} as table_name,
                     {sql_decode("unnest(constraint_column_names)")} as column_name,
                     1 as key_sequence,
-                    LOWER(CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')) AS constraint_name,
+                    LOWER(
+                        CONCAT(
+                            {sql_decode("database_name")},
+                            '_',
+                            {sql_decode("schema_name")},
+                            '_',
+                            {sql_decode("table_name")},
+                            '_pkey'
+                        )
+                    ) AS constraint_name,
                     'false' as rely,
                     null as "comment"
                 FROM duckdb_constraints

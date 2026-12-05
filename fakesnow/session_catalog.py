@@ -314,7 +314,10 @@ class SessionCatalog:
             schema_oid = self._store.schema_oid(db, schema)
             if schema_oid is None:
                 raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"SQL compilation error:\nSchema '{db}.{schema}' does not exist or not authorized.",
+                    msg=(
+                        "SQL compilation error:\n"
+                        f"Schema '{decode_ident(db)}.{decode_ident(schema)}' does not exist or not authorized."
+                    ),
                     errno=2003,
                     sqlstate="42S02",
                 )
@@ -328,7 +331,10 @@ class SessionCatalog:
             if existing is not None:
                 if existing.kind != kind:
                     raise snowflake.connector.errors.ProgrammingError(
-                        msg=f"SQL compilation error:\nObject '{table_name}' already exists as {existing.kind}",
+                        msg=(
+                            "SQL compilation error:\n"
+                            f"Object '{decode_ident(table_name)}' already exists as {existing.kind}"
+                        ),
                         errno=1998,
                         sqlstate="42710",
                     )
@@ -338,7 +344,7 @@ class SessionCatalog:
                     return existing
                 if not replace:
                     raise snowflake.connector.errors.ProgrammingError(
-                        msg=f"SQL compilation error:\nObject '{table_name}' already exists.",
+                        msg=f"SQL compilation error:\nObject '{decode_ident(table_name)}' already exists.",
                         errno=2002,
                         sqlstate="42710",
                     )
@@ -436,7 +442,8 @@ class SessionCatalog:
             raise snowflake.connector.errors.ProgrammingError(
                 msg=(
                     "SQL compilation error:\n"
-                    f"Table '{resolved.database}.{resolved.schema}.{resolved.table}' does not exist or not authorized."
+                    f"Table '{decode_ident(resolved.database)}.{decode_ident(resolved.schema)}."
+                    f"{decode_ident(resolved.table)}' does not exist or not authorized."
                 ),
                 errno=2003,
                 sqlstate="42S02",
@@ -553,14 +560,17 @@ class SessionCatalog:
             new_schema_oid = self._store.schema_oid(new_db, new_schema)
             if new_schema_oid is None:
                 raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"SQL compilation error:\nSchema '{new_db}.{new_schema}' does not exist or not authorized.",
+                    msg=(
+                        "SQL compilation error:\n"
+                        f"Schema '{decode_ident(new_db)}.{decode_ident(new_schema)}' does not exist or not authorized."
+                    ),
                     errno=2003,
                     sqlstate="42S02",
                 )
             conflict = live.get((new_db, new_schema, new_name))
             if conflict is not None and conflict.temp_id != resolved.temp_id:
                 raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"SQL compilation error:\nObject '{new_name}' already exists.",
+                    msg=f"SQL compilation error:\nObject '{decode_ident(new_name)}' already exists.",
                     errno=2002,
                     sqlstate="42710",
                 )

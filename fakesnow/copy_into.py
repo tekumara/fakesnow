@@ -113,9 +113,9 @@ def copy_into(
                     os.remove(path)
 
             history = LoadHistoryRecord(
-                schema_name=target.schema,
+                schema_name=decode_ident(target.schema),
                 file_name=url,
-                table_name=target.table,
+                table_name=decode_ident(target.table),
                 last_load_time=load_time,
                 status=status,
                 row_count=affected_count,

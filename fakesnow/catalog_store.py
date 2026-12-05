@@ -11,7 +11,7 @@ from duckdb import DuckDBPyConnection
 from sqlglot import exp
 
 from fakesnow import info_schema
-from fakesnow.expr import sql_decode
+from fakesnow.expr import decode_ident, sql_decode
 
 TEMP_CATALOG = "temp"
 TEMP_SCHEMA = "main"
@@ -305,7 +305,7 @@ class TableMetadataStore:
         rows = self._duck_conn.execute(
             f'SELECT 1 FROM "{target.database}"._fs_information_schema._fs_load_history '
             "WHERE FILE_NAME = ? AND TABLE_NAME = ? AND SCHEMA_NAME = ? LIMIT 1",
-            [file_name, target.table, target.schema],
+            [file_name, decode_ident(target.table), decode_ident(target.schema)],
         ).fetchall()
         return bool(rows)
 
@@ -400,9 +400,9 @@ class TableMetadataStore:
         self.delete_permanent_column_ext(target)
         # A newly created table object has no load history.
         self._duck_conn.execute(
-            f"DELETE FROM {target.database}._fs_information_schema._fs_load_history "
+            f'DELETE FROM "{target.database}"._fs_information_schema._fs_load_history '
             "WHERE SCHEMA_NAME = ? AND TABLE_NAME = ?",
-            [target.schema, target.table],
+            [decode_ident(target.schema), decode_ident(target.table)],
         )
 
     def rename_permanent_column_ext(self, old: PermanentTable, new: PermanentTable) -> None:

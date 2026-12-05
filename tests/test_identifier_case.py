@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import tempfile
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import snowflake.connector
 import snowflake.connector.cursor
@@ -228,3 +231,110 @@ def test_connection_database_and_schema_properties_decode_quoted_names(_fakesnow
             cur.execute('USE DATABASE "other_db"')
             assert conn.database == "other_db"
             assert conn.schema is None
+
+
+def test_show_primary_keys_on_quoted_lowercase_table(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "orders" ("order_id" INT PRIMARY KEY, "total" INT)')
+    dcur.execute('SHOW PRIMARY KEYS IN TABLE "orders"')
+    rows = dcur.fetchall()
+    assert len(rows) == 1
+    assert rows[0]["table_name"] == "orders"
+    assert rows[0]["column_name"] == "order_id"
+    assert rows[0]["constraint_name"] == "db1_schema1_orders_pkey"
+
+
+def test_alter_table_quoted_lowercase_columns_and_rename(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "items" ("a" INT)')
+    dcur.execute('INSERT INTO "items" VALUES (1)')
+
+    dcur.execute('ALTER TABLE "items" ADD COLUMN "b" VARCHAR')
+    dcur.execute('ALTER TABLE "items" RENAME COLUMN "a" TO "id"')
+    dcur.execute('ALTER TABLE "items" RENAME TO "renamed_items"')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute('SELECT id FROM "renamed_items"')
+    assert excinfo.value.errno == 904
+
+    dcur.execute('SELECT "id", "b" FROM "renamed_items"')
+    assert dcur.fetchall() == [{"id": 1, "b": None}]
+
+
+def test_merge_into_quoted_lowercase_tables_and_columns(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "target" ("id" INT, "val" VARCHAR)')
+    dcur.execute('CREATE TABLE "source" ("id" INT, "val" VARCHAR)')
+    dcur.execute("""INSERT INTO "target" VALUES (1, 'old'), (2, 'keep')""")
+    dcur.execute("""INSERT INTO "source" VALUES (1, 'new'), (3, 'added')""")
+
+    dcur.execute(
+        """
+        MERGE INTO "target" USING "source" ON "target"."id" = "source"."id"
+        WHEN MATCHED THEN UPDATE SET "target"."val" = "source"."val"
+        WHEN NOT MATCHED THEN INSERT ("id", "val") VALUES ("source"."id", "source"."val")
+        """
+    )
+    assert dcur.fetchall() == [{"number of rows inserted": 1, "number of rows updated": 1}]
+
+    dcur.execute('SELECT "id", "val" FROM "target" ORDER BY "id"')
+    assert dcur.fetchall() == [
+        {"id": 1, "val": "new"},
+        {"id": 2, "val": "keep"},
+        {"id": 3, "val": "added"},
+    ]
+
+
+def test_copy_into_quoted_table_match_by_column_name_and_load_history(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "events" ("id" INT, "Label" VARCHAR)')
+    table = pa.table({"id": [1, 2], "Label": ["a", "b"], "ID": [99, 100]})
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        parquet_path = os.path.join(tmpdir, "events.parquet")
+        pq.write_table(table, parquet_path)
+
+        dcur.execute(f"PUT 'file://{parquet_path}' @%\"events\" AUTO_COMPRESS=FALSE")
+        dcur.execute(
+            """
+            COPY INTO "events"
+            FROM @%"events"
+            FILE_FORMAT = (TYPE = PARQUET)
+            MATCH_BY_COLUMN_NAME = CASE_SENSITIVE
+            """
+        )
+
+    dcur.execute('SELECT "id", "Label" FROM "events" ORDER BY "id"')
+    assert dcur.fetchall() == [{"id": 1, "Label": "a"}, {"id": 2, "Label": "b"}]
+
+    dcur.execute("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.LOAD_HISTORY WHERE TABLE_NAME = 'events'")
+    assert dcur.fetchall() == [{"TABLE_NAME": "events"}]
+
+
+def test_autoincrement_on_quoted_table_with_spaces(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "my items" ("id" INT AUTOINCREMENT, "name" VARCHAR)')
+    dcur.execute("""INSERT INTO "my items" ("name") VALUES ('first'), ('second')""")
+
+    dcur.execute('SELECT "id", "name" FROM "my items" ORDER BY "id"')
+    assert dcur.fetchall() == [{"id": 1, "name": "first"}, {"id": 2, "name": "second"}]
+
+
+def test_temp_table_errors_decode_quoted_names(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute('CREATE TEMP TABLE "my_tmp" ("id" INT)')
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute('CREATE TEMP TABLE "my_tmp" ("id" INT)')
+    assert excinfo.value.errno == 2002
+    assert "'my_tmp'" in str(excinfo.value)
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("""COMMENT ON TABLE "missing_tbl" IS 'note'""")
+    assert excinfo.value.errno == 2003
+    assert "missing_tbl" in str(excinfo.value)

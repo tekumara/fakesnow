@@ -323,26 +323,32 @@ def complete_stage_lookup(expression: Expr, result: tuple | None) -> str:
     return "SELECT 'Statement executed successfully.' AS status"
 
 
+def _normalise_stage_part(part: str) -> str:
+    if is_table_stage(part):
+        return f"%{normalise_ident(part[1:])}"
+    return normalise_ident(part)
+
+
 def parts_from_var(var: str, current_database: str | None, current_schema: str | None) -> tuple[str, str, str]:
     parts = var.split(".")
     if len(parts) == 3:
         # Fully qualified name
         database_name = normalise_ident(parts[0])
         schema_name = normalise_ident(parts[1])
-        name = normalise_ident(parts[2])
+        name = _normalise_stage_part(parts[2])
     elif len(parts) == 2:
         # Schema + stage name
         assert current_database, "Current database must be set when stage name is not fully qualified"
         database_name = decode_ident(current_database)
         schema_name = normalise_ident(parts[0])
-        name = normalise_ident(parts[1])
+        name = _normalise_stage_part(parts[1])
     elif len(parts) == 1:
         # Stage name only
         assert current_database, "Current database must be set when stage name is not fully qualified"
         assert current_schema, "Current schema must be set when stage name is not fully qualified"
         database_name = decode_ident(current_database)
         schema_name = decode_ident(current_schema)
-        name = normalise_ident(parts[0])
+        name = _normalise_stage_part(parts[0])
     else:
         raise ValueError(f"Invalid stage name: {var}")
 

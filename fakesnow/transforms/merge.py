@@ -89,8 +89,10 @@ def _create_merge_candidates(merge_expr: exp.Merge, source_id: exp.Identifier) -
                 if isinstance(c, exp.Column)
             )
             predicate = f"AND {condition}" if condition else ""
+            target_alias = target_tbl.args.get("alias")
+            target_ref = target_alias.this if isinstance(target_alias, exp.TableAlias) else target_tbl.this
             case_when_clauses.append(
-                f"WHEN {target_tbl.alias or target_tbl.name}.rowid is NULL {predicate} THEN {w_idx}"
+                f"WHEN {target_ref.sql()}.rowid is NULL {predicate} THEN {w_idx}"
             )
 
     sql = f"""
