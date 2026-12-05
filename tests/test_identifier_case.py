@@ -450,3 +450,34 @@ def test_connect_schema_main_does_not_bind_to_duckdb_builtin_main(_fakesnow_no_a
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             cur.execute("CREATE TABLE t (id INT)")
         assert excinfo.value.errno == 90106
+
+
+def test_table_alias_column_qualifier_case_sensitivity(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "foo" ("id" INT)')
+    dcur.execute('INSERT INTO "foo" VALUES (5)')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute('SELECT a."id" FROM "foo" AS "a"')
+    assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
+
+    dcur.execute('SELECT "a"."id" FROM "foo" AS "a"')
+    assert dcur.fetchall() == [{"id": 5}]
+
+
+def test_table_alias_qualified_star_case_sensitivity(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "foo" ("id" INT)')
+    dcur.execute('INSERT INTO "foo" VALUES (5)')
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute('SELECT a.* FROM "foo" AS "a"')
+    assert excinfo.value.errno == 2001
+    assert excinfo.value.sqlstate == "02000"
+
+    dcur.execute('SELECT "a".* FROM "foo" AS "a"')
+    assert dcur.fetchall() == [{"id": 5}]
+

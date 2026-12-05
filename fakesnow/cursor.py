@@ -578,6 +578,11 @@ class FakeSnowflakeCursor:
                 or "Referenced update column" in msg
             ):
                 errno, sqlstate = 904, "42000"
+            elif "Referenced table" in msg and "not found" in msg:
+                has_qualified_star = any(
+                    isinstance(c.this, exp.Star) and c.table for c in transformed.find_all(exp.Column)
+                )
+                errno, sqlstate = (2001, "02000") if has_qualified_star else (904, "42000")
             elif "does not exist on left side of join" in msg or "does not exist on right side of join" in msg:
                 errno, sqlstate = 2004, "42601"
             else:
