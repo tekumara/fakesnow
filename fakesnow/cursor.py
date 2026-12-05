@@ -596,7 +596,11 @@ class FakeSnowflakeCursor:
         except duckdb.CatalogException as e:
             # minimal processing to make it look like a snowflake exception, message content may differ
             msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
-            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=2003, sqlstate="42S02") from e
+            if transformed.args.get("set_schema") or transformed.args.get("set_database"):
+                errno, sqlstate = 2043, "02000"
+            else:
+                errno, sqlstate = 2003, "42S02"
+            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate) from e
         except duckdb.TransactionException as e:
             if "cannot rollback - no transaction is active" in str(
                 e

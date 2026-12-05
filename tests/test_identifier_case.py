@@ -613,5 +613,7 @@ def test_use_schema_case_mismatch_rejected(
 ) -> None:
     cur.execute('CREATE SCHEMA "lower_s"')
     cur.execute("USE SCHEMA schema1")
-    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("USE SCHEMA lower_s")
+    assert excinfo.value.errno == 2043
+    assert excinfo.value.sqlstate == "02000"
