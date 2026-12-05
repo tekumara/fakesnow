@@ -50,8 +50,8 @@ def create_file_format(
             sqlstate="42000",
         )
 
-    catalog = decode_ident(table.catalog or current_database or "") or None
-    schema = decode_ident(table.db or current_schema or "") or None
+    catalog = decode_ident(table.catalog) if table.catalog else current_database
+    schema = decode_ident(table.db) if table.db else current_schema
     format_name = decode_ident(ident.this)
     now = datetime.datetime.now(datetime.UTC).isoformat()
 

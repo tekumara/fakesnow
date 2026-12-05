@@ -276,6 +276,12 @@ def current_version(expression: Expr) -> Expr:
     if isinstance(expression, exp.CurrentVersion):
         return exp.Literal(this=SERVER_VERSION, is_string=True)
 
+    return expression
+
+
+def current_database_schema(expression: Expr) -> Expr:
+    """Decode Plane-16 PUA identifiers returned by DuckDB's current_database()/current_schema()."""
+
     if isinstance(expression, (exp.CurrentDatabase, exp.CurrentSchema)):
         fn = "current_database()" if isinstance(expression, exp.CurrentDatabase) else "current_schema()"
         decoded = sqlglot.parse_one(sql_decode(fn), read="duckdb")
@@ -1463,10 +1469,12 @@ def semi_structured_types(expression: Expr) -> Expr:
 
 
 def upper_case_unquoted_identifiers(expression: Expr) -> Expr:
-    """Upper case unquoted identifiers.
+    """Upper case unquoted identifiers and encode lowercase letters in quoted identifiers.
 
-    Snowflake represents case-insensitivity using upper-case identifiers in cursor results.
-    duckdb uses lowercase. We convert all unquoted identifiers to uppercase to match snowflake.
+    Snowflake resolves unquoted identifiers as upper case and quoted identifiers case-sensitively,
+    while DuckDB resolves all identifiers case-insensitively on ASCII a-z. Uppercasing unquoted
+    identifiers and mapping ASCII lowercase in quoted identifiers to Plane-16 PUA preserves
+    Snowflake's case-sensitive matching inside DuckDB's own binder.
 
     Example:
         >>> import sqlglot

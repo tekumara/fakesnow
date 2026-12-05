@@ -346,11 +346,12 @@ class FakeSnowflakeCursor:
             .transform(transforms.alter_session, copy=False)
             .transform(transforms.update_variables, variables=self._conn.variables, copy=False)
             .transform(transforms.current_version, copy=False)
+            .transform(transforms.current_database_schema, copy=False)
             .transform(transforms.set_schema, current_database=self._conn._database, copy=False)
             .transform(transforms.create_database, db_path=self._conn.db_path, copy=False)
             .transform(transforms.extract_comment_on_columns, copy=False)
             .transform(transforms.information_schema_fs, copy=False)
-            .transform(transforms.information_schema_databases, current_schema=self._conn._logical_schema, copy=False)
+            .transform(transforms.information_schema_databases, current_schema=self._conn.schema, copy=False)
             .transform(transforms.drop_schema_cascade, copy=False)
             .transform(transforms.tag, copy=False)
             .transform(transforms.semi_structured_types, copy=False)
@@ -396,20 +397,12 @@ class FakeSnowflakeCursor:
             .transform(transforms.show_procedures, copy=False)
             .transform(transforms.show_parameters, copy=False)
             .transform(transforms.show_warehouses, copy=False)
-            .transform(lambda e: transforms.show_schemas(e, self._conn._database), copy=False)
-            .transform(
-                lambda e: transforms.show_tables_etc(e, self._conn._database, self._conn._logical_schema), copy=False
-            )
-            .transform(
-                lambda e: transforms.show_columns(e, self._conn._database, self._conn._logical_schema), copy=False
-            )
-            .transform(
-                lambda e: transforms.show_stages(e, self._conn._database, self._conn._logical_schema), copy=False
-            )
-            .transform(
-                lambda e: transforms.show_sequences(e, self._conn._database, self._conn._logical_schema), copy=False
-            )
-            .transform(lambda e: transforms.show_indexes(e, self._conn._database, self._duck_conn), copy=False)
+            .transform(lambda e: transforms.show_schemas(e, self._conn.database), copy=False)
+            .transform(lambda e: transforms.show_tables_etc(e, self._conn.database, self._conn.schema), copy=False)
+            .transform(lambda e: transforms.show_columns(e, self._conn.database, self._conn.schema), copy=False)
+            .transform(lambda e: transforms.show_stages(e, self._conn.database, self._conn.schema), copy=False)
+            .transform(lambda e: transforms.show_sequences(e, self._conn.database, self._conn.schema), copy=False)
+            .transform(lambda e: transforms.show_indexes(e, self._conn.database, self._duck_conn), copy=False)
             # TODO collapse into a single show_keys function
             .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="PRIMARY"), copy=False)
             .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="UNIQUE"), copy=False)
@@ -424,22 +417,15 @@ class FakeSnowflakeCursor:
             .transform(transforms.alias_in_where, copy=False)
             .transform(transforms.alter_table_strip_cluster_by, copy=False)
             .transform(transforms.numeric_agg_implicit_cast, copy=False)
+            .transform(lambda e: transforms.create_stage(e, self._conn.database, self._conn.schema), copy=False)
+            .transform(lambda e: transforms.create_file_format(e, self._conn.database, self._conn.schema), copy=False)
             .transform(
-                lambda e: transforms.create_stage(e, self._conn._database, self._conn._logical_schema), copy=False
-            )
-            .transform(
-                lambda e: transforms.create_file_format(e, self._conn._database, self._conn._logical_schema),
-                copy=False,
-            )
-            .transform(
-                lambda e: transforms.list_stage(
-                    e, self._conn._database, self._conn._logical_schema, self._conn.table_stages
-                ),
+                lambda e: transforms.list_stage(e, self._conn.database, self._conn.schema, self._conn.table_stages),
                 copy=False,
             )
             .transform(
                 lambda e: transforms.put_stage(
-                    e, self._conn._database, self._conn._logical_schema, params, self._conn.table_stages
+                    e, self._conn.database, self._conn.schema, params, self._conn.table_stages
                 ),
                 copy=False,
             )
@@ -927,7 +913,7 @@ def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tu
     decoded_names = [expr.decode_ident(col) for col in relation.columns]
     columns = tuple(zip(decoded_names, (str(type_) for type_ in relation.types), strict=True))
     table = relation.to_arrow_table()
-    if any(a != b for a, b in zip(decoded_names, table.column_names, strict=True)):
+    if decoded_names != table.column_names:
         table = table.rename_columns(decoded_names)
     return table, columns
 

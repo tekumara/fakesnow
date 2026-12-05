@@ -231,6 +231,8 @@ def show_keys(
             f"AND database_name = '{current_database}'" if current_database and scope_kind != "ACCOUNT" else ""
         )
 
+        pkey_name = f"LOWER({sql_decode('''CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')''')})"
+
         if kind == "FOREIGN":
             statement = f"""
                 SELECT
@@ -249,26 +251,8 @@ def show_keys(
                     1 as key_sequence,
                     'NO ACTION' as update_rule,
                     'NO ACTION' as delete_rule,
-                    LOWER(
-                        CONCAT(
-                            {sql_decode("database_name")},
-                            '_',
-                            {sql_decode("schema_name")},
-                            '_',
-                            {sql_decode("table_name")},
-                            '_pkey'
-                        )
-                    ) AS fk_name,
-                    LOWER(
-                        CONCAT(
-                            {sql_decode("database_name")},
-                            '_',
-                            {sql_decode("schema_name")},
-                            '_',
-                            {sql_decode("table_name")},
-                            '_pkey'
-                        )
-                    ) AS pk_name,
+                    {pkey_name} AS fk_name,
+                    {pkey_name} AS pk_name,
                     'NOT DEFERRABLE' as deferrability,
                     'false' as rely,
                     null as "comment"
@@ -286,16 +270,7 @@ def show_keys(
                     {sql_decode("table_name")} as table_name,
                     {sql_decode("unnest(constraint_column_names)")} as column_name,
                     1 as key_sequence,
-                    LOWER(
-                        CONCAT(
-                            {sql_decode("database_name")},
-                            '_',
-                            {sql_decode("schema_name")},
-                            '_',
-                            {sql_decode("table_name")},
-                            '_pkey'
-                        )
-                    ) AS constraint_name,
+                    {pkey_name} AS constraint_name,
                     'false' as rely,
                     null as "comment"
                 FROM duckdb_constraints

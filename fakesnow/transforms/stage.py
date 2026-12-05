@@ -51,18 +51,14 @@ class TableStages:
         self._session = uuid.uuid4().hex
 
     def resolve_for_copy(
-        self, catalog: str, schema: str, stage_name: str, target: tuple[str | None, str | None, str]
+        self, catalog: str, schema: str, stage_name: str, target: tuple[str, str, str]
     ) -> str:
         """Resolve a table stage for loading, which is allowed only into its owning table."""
         rows = self._duck_conn.execute(self.lookup_sql(catalog, schema, stage_name)).fetchall()
         if not rows:
             raise not_found_error(f"{catalog}.{schema}.{stage_name}")
         owner = (catalog, schema, stage_name[1:])
-        decoded_target = (
-            decode_ident(target[0]) if target[0] is not None else None,
-            decode_ident(target[1]) if target[1] is not None else None,
-            decode_ident(target[2]),
-        )
+        decoded_target = (decode_ident(target[0]), decode_ident(target[1]), decode_ident(target[2]))
         if owner != decoded_target:
             raise snowflake.connector.errors.ProgrammingError(
                 msg=(
@@ -125,8 +121,8 @@ def create_stage(
             sqlstate="42000",
         )
 
-    catalog = decode_ident(table.catalog or current_database or "") or None
-    schema = decode_ident(table.db or current_schema or "") or None
+    catalog = decode_ident(table.catalog) if table.catalog else current_database
+    schema = decode_ident(table.db) if table.db else current_schema
     stage_name = decode_ident(ident.this)
     now = datetime.datetime.now(datetime.UTC).isoformat()
 
