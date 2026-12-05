@@ -737,17 +737,9 @@ _SHOW_INDEXES_IN_TABLE_METADATA = [
 ]
 
 
-def test_show_indexes_in_table(dcur: snowflake.connector.cursor.DictCursor) -> None:
+@pytest.mark.parametrize("target", ["example", 'db1."other".t2', '"std_lower"', "tmp_tbl", "v_tbl"])
+def test_show_indexes_in_table(dcur: snowflake.connector.cursor.DictCursor, target: str) -> None:
     dcur.execute("create table example (id int primary key, code varchar unique, name varchar)")
-
-    dcur.execute("show indexes in table example")
-
-    assert dcur.fetchall() == []
-    assert dcur.description == _SHOW_INDEXES_IN_TABLE_METADATA
-
-
-@pytest.mark.parametrize("target", ['db1."other".t2', '"std_lower"', "tmp_tbl", "v_tbl"])
-def test_show_indexes_in_table_targets(dcur: snowflake.connector.cursor.DictCursor, target: str) -> None:
     dcur.execute('create schema "other"')
     dcur.execute('create table "other".t2 (id int primary key)')
     dcur.execute("use schema db1.schema1")

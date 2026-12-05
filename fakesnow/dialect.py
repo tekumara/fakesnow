@@ -7,7 +7,7 @@ from typing import Any, ClassVar
 
 import snowflake.connector.errors
 import sqlglot
-from sqlglot import Expr, exp
+from sqlglot import Expr
 from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
 from sqlglot.trie import new_trie
@@ -16,17 +16,11 @@ from sqlglot.trie import new_trie
 # TODO: remove once sqlglot supports SHOW INDEXES: https://github.com/tobymao/sqlglot/issues/9509
 class _Snowflake(Snowflake):
     class Parser(Snowflake.Parser):
-        def _parse_show_indexes(self) -> exp.Show:
-            return self._parse_show_snowflake("INDEXES")
-
-        def _parse_show_terse_indexes(self) -> exp.Show:
-            return self._parse_show_snowflake("INDEXES", terse=True)
-
         SCHEMA_KINDS: ClassVar[set[str]] = {*Snowflake.Parser.SCHEMA_KINDS, "INDEXES"}
         SHOW_PARSERS: ClassVar[dict[str, Callable[..., Any]]] = {
             **Snowflake.Parser.SHOW_PARSERS,
-            "INDEXES": _parse_show_indexes,
-            "TERSE INDEXES": _parse_show_terse_indexes,
+            "INDEXES": lambda self: self._parse_show_snowflake("INDEXES"),
+            "TERSE INDEXES": lambda self: self._parse_show_snowflake("INDEXES", terse=True),
         }
         SHOW_TRIE: ClassVar[dict[Any, Any]] = new_trie(tuple(k.split(" ")) for k in SHOW_PARSERS)
 

@@ -346,13 +346,6 @@ _SHOW_INDEXES_IN_TABLE_SQL = """
     WHERE FALSE
 """
 
-_OBJECT_NOT_FOUND_MSG = "SQL compilation error:\nObject does not exist, or operation cannot be performed."
-
-
-def _object_exists(duck_conn: DuckDBPyConnection, query: str, params: list[str]) -> bool:
-    with duck_conn.cursor() as cur:
-        return bool(cur.execute(query, params).fetchall())
-
 
 def show_indexes(expression: Expr, current_database: str | None, duck_conn: DuckDBPyConnection) -> Expr:
     """Transform SHOW [TERSE] INDEXES for standard tables to a zero-row query with Snowflake's schema.
@@ -378,40 +371,36 @@ def show_indexes(expression: Expr, current_database: str | None, duck_conn: Duck
             sqlstate="42601",
         )
 
-    if scope_kind == "DATABASE" and table_expr is not None:
-        if table_expr.db or not _object_exists(
-            duck_conn,
-            "SELECT 1 FROM duckdb_databases() WHERE database_name = ? "
-            "AND database_name NOT IN ('memory', 'system', 'temp', '_fs_global') LIMIT 1",
-            [table_expr.name],
-        ):
-            raise snowflake.connector.errors.ProgrammingError(msg=_OBJECT_NOT_FOUND_MSG, errno=2043, sqlstate="02000")
-    elif scope_kind == "SCHEMA" and table_expr is not None:
-        db = table_expr.db or current_database
-        schema = "_fs_information_schema" if table_expr.name == "INFORMATION_SCHEMA" else table_expr.name
-        if (
-            table_expr.catalog
-            or not db
-            or not _object_exists(
-                duck_conn,
-                "SELECT 1 FROM duckdb_schemas() WHERE database_name = ? AND schema_name = ? "
-                "AND database_name NOT IN ('memory', 'system', 'temp', '_fs_global') AND schema_name != 'main' LIMIT 1",
-                [db, schema],
+    if scope_kind in ("DATABASE", "SCHEMA") and table_expr is not None:
+        if scope_kind == "DATABASE":
+            query = "SELECT 1 FROM _fs_global._fs_information_schema._fs_show_databases WHERE name = ? LIMIT 1"
+            params = None if table_expr.db else [table_expr.name]
+        else:
+            db = table_expr.db or current_database
+            schema = "information_schema" if table_expr.name == "INFORMATION_SCHEMA" else table_expr.name
+            query = (
+                "SELECT 1 FROM _fs_global._fs_information_schema._fs_show_schemas "
+                "WHERE database_name = ? AND name = ? LIMIT 1"
             )
-        ):
-            raise snowflake.connector.errors.ProgrammingError(msg=_OBJECT_NOT_FOUND_MSG, errno=2043, sqlstate="02000")
+            params = None if (table_expr.catalog or not db) else [db, schema]
+        with duck_conn.cursor() as cur:
+            if not params or not cur.execute(query, params).fetchone():
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="SQL compilation error:\nObject does not exist, or operation cannot be performed.",
+                    errno=2043,
+                    sqlstate="02000",
+                )
 
-    in_named_table = scope_kind == "TABLE" and table_expr is not None
+    table = table_expr if scope_kind == "TABLE" else None
     sql = (
         _SHOW_INDEXES_TERSE_SQL
         if expression.args.get("terse")
-        else (_SHOW_INDEXES_IN_TABLE_SQL if in_named_table else _SHOW_INDEXES_SQL)
+        else (_SHOW_INDEXES_IN_TABLE_SQL if table else _SHOW_INDEXES_SQL)
     )
     select = sqlglot.parse_one(sql, read="duckdb")
-    assert isinstance(select, exp.Select)
-    if in_named_table:
-        assert table_expr is not None
-        select = select.from_(table_expr.copy())
+    if table:
+        assert isinstance(select, exp.Select)
+        select = select.from_(table.copy())
     return select
 
 

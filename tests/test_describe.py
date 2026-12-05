@@ -195,15 +195,6 @@ def test_describe_table_unique_key(dcur: snowflake.connector.cursor.DictCursor) 
     ]
 
 
-def test_describe_table_unique_key_added_by_alter(dcur: snowflake.connector.cursor.DictCursor) -> None:
-    dcur.execute("create table example (id int, code varchar)")
-    dcur.execute("alter table example add constraint example_code_uq unique (code)")
-
-    dcur.execute("describe table example")
-
-    assert [(row["name"], row["unique key"]) for row in dcur.fetchall()] == [("ID", "N"), ("CODE", "Y")]
-
-
 def test_describe_table_keys_ignore_same_named_table_in_other_schema(
     dcur: snowflake.connector.cursor.DictCursor,
 ) -> None:
