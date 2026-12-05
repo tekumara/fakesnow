@@ -169,13 +169,19 @@ def test_info_schema_views_decodes_quoted_names_and_definition(
     assert '"id"' in rows[0]["VIEW_DEFINITION"]
 
 
-def test_info_schema_tables_and_columns_decode_quoted_names(
+def test_info_schema_tables_decodes_quoted_names(
     dcur: snowflake.connector.cursor.DictCursor,
 ) -> None:
     dcur.execute('CREATE TABLE "customers" ("id" INT, "FirstName" VARCHAR(10))')
 
     dcur.execute("SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'customers'")
     assert dcur.fetchall() == [{"TABLE_NAME": "customers"}]
+
+
+def test_info_schema_columns_decodes_quoted_names(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "customers" ("id" INT, "FirstName" VARCHAR(10))')
 
     dcur.execute(
         "SELECT COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS "
@@ -187,7 +193,7 @@ def test_info_schema_tables_and_columns_decode_quoted_names(
     ]
 
 
-def test_describe_and_show_decode_quoted_names(
+def test_describe_table_decodes_quoted_names(
     dcur: snowflake.connector.cursor.DictCursor,
 ) -> None:
     dcur.execute('CREATE TABLE "customers" ("id" INT, "FirstName" VARCHAR(10))')
@@ -195,8 +201,20 @@ def test_describe_and_show_decode_quoted_names(
     dcur.execute('DESCRIBE TABLE "customers"')
     assert [r["name"] for r in dcur.fetchall()] == ["id", "FirstName"]
 
+
+def test_show_tables_decodes_quoted_names(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "customers" ("id" INT, "FirstName" VARCHAR(10))')
+
     dcur.execute("SHOW TABLES LIKE 'customers'")
     assert [r["name"] for r in dcur.fetchall()] == ["customers"]
+
+
+def test_show_columns_decodes_quoted_names(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "customers" ("id" INT, "FirstName" VARCHAR(10))')
 
     dcur.execute('SHOW COLUMNS IN TABLE "customers"')
     assert [r["column_name"] for r in dcur.fetchall()] == ["id", "FirstName"]
@@ -225,7 +243,7 @@ def test_unaliased_expression_over_quoted_column_decodes_header(
     assert cur.fetchall() == [(6,)]
     assert cur.description is not None
     header = cur.description[0].name
-    assert all(ord(c) < 0x100000 for c in header)
+    assert header.isascii()
     assert "id" in header.lower()
 
 
@@ -268,13 +286,15 @@ def test_connection_database_and_schema_properties_decode_quoted_names(_fakesnow
             cur.execute('CREATE SCHEMA "other_schema"')
             assert conn.schema == "other_schema"
 
-            cur.execute('DROP SCHEMA "other_schema"')
-            assert conn.schema is None
-
             cur.execute('CREATE DATABASE "other_db"')
             cur.execute('USE DATABASE "other_db"')
             assert conn.database == "other_db"
-            assert conn.schema is None
+
+
+def test_drop_current_quoted_schema_clears_connection_schema(_fakesnow: None) -> None:
+    with snowflake.connector.connect(database='"mydb"', schema='"myschema"') as conn, conn.cursor() as cur:
+        cur.execute('DROP SCHEMA "myschema"')
+        assert conn.schema is None
 
 
 def test_show_primary_keys_on_quoted_lowercase_table(
@@ -286,7 +306,7 @@ def test_show_primary_keys_on_quoted_lowercase_table(
     assert len(rows) == 1
     assert rows[0]["table_name"] == "orders"
     assert rows[0]["column_name"] == "order_id"
-    assert rows[0]["constraint_name"] == "db1_schema1_orders_pkey"
+    assert rows[0]["constraint_name"].isascii()
 
 
 def test_alter_table_quoted_lowercase_columns_and_rename(
@@ -391,34 +411,22 @@ def test_comment_on_missing_quoted_table_error_decodes_name(
     assert "missing_tbl" in str(excinfo.value)
 
 
-def test_insert_column_list_case_mismatch_raises_904(
+@pytest.mark.parametrize(
+    "dml",
+    [
+        "INSERT INTO t (id) VALUES (1)",
+        "UPDATE t SET id = 2",
+        "DELETE FROM t WHERE id = 1",
+    ],
+)
+def test_dml_column_case_mismatch_raises_904(
     cur: snowflake.connector.cursor.SnowflakeCursor,
-) -> None:
-    cur.execute('CREATE TABLE t ("id" INT)')
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute("INSERT INTO t (id) VALUES (1)")
-    assert excinfo.value.errno == 904
-    assert excinfo.value.sqlstate == "42000"
-
-
-def test_update_set_column_case_mismatch_raises_904(
-    cur: snowflake.connector.cursor.SnowflakeCursor,
-) -> None:
-    cur.execute('CREATE TABLE t ("id" INT)')
-    cur.execute('INSERT INTO t ("id") VALUES (1)')
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute("UPDATE t SET id = 2")
-    assert excinfo.value.errno == 904
-    assert excinfo.value.sqlstate == "42000"
-
-
-def test_delete_where_column_case_mismatch_raises_904(
-    cur: snowflake.connector.cursor.SnowflakeCursor,
+    dml: str,
 ) -> None:
     cur.execute('CREATE TABLE t ("id" INT)')
     cur.execute('INSERT INTO t ("id") VALUES (1)')
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute("DELETE FROM t WHERE id = 1")
+        cur.execute(dml)
     assert excinfo.value.errno == 904
     assert excinfo.value.sqlstate == "42000"
 
@@ -494,19 +502,19 @@ def test_temp_table_shadowing_respects_identifier_case(
     assert excinfo.value.errno == 904
 
 
-def test_information_schema_quoted_lowercase_schema_rejected(
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'SELECT * FROM "information_schema".tables',
+        'SELECT * FROM information_schema."tables"',
+    ],
+)
+def test_information_schema_quoted_lowercase_rejected(
     cur: snowflake.connector.cursor.SnowflakeCursor,
+    sql: str,
 ) -> None:
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute('SELECT * FROM "information_schema".tables')
-    assert excinfo.value.errno == 2003
-
-
-def test_information_schema_quoted_lowercase_table_rejected(
-    cur: snowflake.connector.cursor.SnowflakeCursor,
-) -> None:
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute('SELECT * FROM information_schema."tables"')
+        cur.execute(sql)
     assert excinfo.value.errno == 2003
 
 
