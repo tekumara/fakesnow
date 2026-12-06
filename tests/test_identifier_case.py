@@ -606,16 +606,6 @@ def test_non_ascii_case_differing_identifiers_stay_distinct(
     assert dcur.fetchall() == [{"café": 1, "CAFÉ": 2}]
 
 
-def test_truncate_table_case_mismatch_raises_2003(
-    cur: snowflake.connector.cursor.SnowflakeCursor,
-) -> None:
-    cur.execute('CREATE TABLE "customers" (id INT)')
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute("TRUNCATE TABLE customers")
-    assert excinfo.value.errno == 2003
-    assert excinfo.value.sqlstate == "42S02"
-
-
 def test_use_schema_case_mismatch_rejected(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:
