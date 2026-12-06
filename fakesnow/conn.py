@@ -81,7 +81,7 @@ class FakeSnowflakeConnection:
                 db_file = ":memory:"
 
             # creates db file if it doesn't exist
-            duck_conn.execute(f'ATTACH DATABASE \'{db_file}\' AS "{self._database}"')
+            duck_conn.execute(f"ATTACH DATABASE '{db_file}' AS \"{self._database}\"")
             duck_conn.execute(info_schema.per_db_creation_sql(self._database))
             duck_conn.execute(macros.creation_sql(self._database))
 

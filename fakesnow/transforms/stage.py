@@ -50,9 +50,7 @@ class TableStages:
         self._catalog = catalog
         self._session = uuid.uuid4().hex
 
-    def resolve_for_copy(
-        self, catalog: str, schema: str, stage_name: str, target: tuple[str, str, str]
-    ) -> str:
+    def resolve_for_copy(self, catalog: str, schema: str, stage_name: str, target: tuple[str, str, str]) -> str:
         """Resolve a table stage for loading, which is allowed only into its owning table."""
         rows = self._duck_conn.execute(self.lookup_sql(catalog, schema, stage_name)).fetchall()
         if not rows:
