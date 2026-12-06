@@ -1,12 +1,9 @@
-from string import Template
-
 from fakesnow.expr import sql_decode
 
 # emulate the Snowflake FLATTEN function for ARRAYs and OBJECTTs
 # see https://docs.snowflake.com/en/sql-reference/functions/flatten.html
-FS_FLATTEN = Template(
-    """
-CREATE OR REPLACE MACRO "${catalog}"._fs_flatten(input) AS TABLE
+FS_FLATTEN = """
+CREATE OR REPLACE MACRO _fs_global.main._fs_flatten(input) AS TABLE
     SELECT
         -- SEQ: hash of input gives same value for all rows from same input, close enough to Snowflake's SEQ
         hash(TO_JSON(input))::UBIGINT AS SEQ,
@@ -28,15 +25,13 @@ CREATE OR REPLACE MACRO "${catalog}"._fs_flatten(input) AS TABLE
                  )
             END, recursive := true
         )
-    ) AS e(k, v)
-    """
-)
+    ) AS e(k, v);
+"""
 
 # use json_group_object instead of json_object because it allows filtering pairs before construction
 # see https://github.com/duckdb/duckdb/issues/19357
-FS_OBJECT_CONSTRUCT = Template(
-    """
-CREATE OR REPLACE MACRO "${catalog}"._fs_object_construct(keys, vals, keep_nulls) AS (
+FS_OBJECT_CONSTRUCT = """
+CREATE OR REPLACE MACRO _fs_global.main._fs_object_construct(keys, vals, keep_nulls) AS (
     WITH kv AS (
         SELECT
             key,
@@ -49,11 +44,9 @@ CREATE OR REPLACE MACRO "${catalog}"._fs_object_construct(keys, vals, keep_nulls
     WHERE key IS NOT NULL AND (keep_nulls OR value IS NOT NULL)
 );
 """
-)
 
-FS_OBJECT_CONSTRUCT_STAR = Template(
-    f"""
-CREATE OR REPLACE MACRO "${{catalog}}"._fs_object_construct_star(row_value) AS (
+FS_OBJECT_CONSTRUCT_STAR = f"""
+CREATE OR REPLACE MACRO _fs_global.main._fs_object_construct_star(row_value) AS (
     SELECT COALESCE(json_group_object({sql_decode("key")}, value::JSON), '{{}}'::JSON)
     FROM (
         UNPIVOT (
@@ -64,11 +57,9 @@ CREATE OR REPLACE MACRO "${{catalog}}"._fs_object_construct_star(row_value) AS (
     )
 );
 """
-)
 
-FS_TO_TIMESTAMP = Template(
-    """
-CREATE OR REPLACE MACRO "${catalog}"._fs_to_timestamp(val, scale) AS (
+FS_TO_TIMESTAMP = """
+CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamp(val, scale) AS (
     CASE
         WHEN try_cast(val AS BIGINT) IS NOT NULL
             THEN
@@ -83,14 +74,12 @@ CREATE OR REPLACE MACRO "${catalog}"._fs_to_timestamp(val, scale) AS (
     END
 );
 """
-)
 
 
 # the UTC offset of a time zone at an instant, as Snowflake's TZH:TZM (sep = ':') or TZHTZM (sep = '')
 # format it, eg: -05:00, +0530, or Z for UTC (zero offset). timezone(zone, ts) is the instant's wall-clock time in zone.
-FS_TZ_OFFSET = Template(
-    """
-CREATE OR REPLACE MACRO "${catalog}"._fs_tz_offset(ts, zone, sep) AS (
+FS_TZ_OFFSET = """
+CREATE OR REPLACE MACRO _fs_global.main._fs_tz_offset(ts, zone, sep) AS (
     SELECT CASE
         WHEN m = 0 THEN 'Z'
         ELSE printf('%s%02d%s%02d', CASE WHEN m < 0 THEN '-' ELSE '+' END, abs(m) // 60, sep, abs(m) % 60)
@@ -98,19 +87,16 @@ CREATE OR REPLACE MACRO "${catalog}"._fs_tz_offset(ts, zone, sep) AS (
     FROM (SELECT date_diff('minute', timezone('UTC', ts), timezone(zone, ts)) AS m)
 );
 """
-)
 
 
-FS_HAVERSINE = Template(
-    """
-CREATE OR REPLACE MACRO "${catalog}"._fs_haversine(lat1, lon1, lat2, lon2) AS (
+FS_HAVERSINE = """
+CREATE OR REPLACE MACRO _fs_global.main._fs_haversine(lat1, lon1, lat2, lon2) AS (
     2 * 6371 * ASIN(SQRT(
         POWER(SIN(RADIANS(lat2 - lat1) / 2), 2) +
         COS(RADIANS(lat1)) * COS(RADIANS(lat2)) * POWER(SIN(RADIANS(lon2 - lon1) / 2), 2)
     ))
 );
 """
-)
 
 # cast date_trunc's result back to DATE when its input is a DATE, because Snowflake returns the input's type but
 # DuckDB returns a TIMESTAMP. the input's type selects the overload when the query is bound, so this works for
@@ -122,15 +108,14 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_date_trunc(part, input DATE) AS CAST
 
 
 def fs_global_creation_sql() -> str:
-    return FS_DATE_TRUNC
-
-
-def creation_sql(catalog: str) -> str:
-    return f"""
-        {FS_FLATTEN.substitute(catalog=catalog)};
-        {FS_HAVERSINE.substitute(catalog=catalog)};
-        {FS_OBJECT_CONSTRUCT.substitute(catalog=catalog)};
-        {FS_OBJECT_CONSTRUCT_STAR.substitute(catalog=catalog)};
-        {FS_TO_TIMESTAMP.substitute(catalog=catalog)};
-        {FS_TZ_OFFSET.substitute(catalog=catalog)};
-    """
+    return "\n".join(
+        [
+            FS_DATE_TRUNC,
+            FS_FLATTEN,
+            FS_HAVERSINE,
+            FS_OBJECT_CONSTRUCT,
+            FS_OBJECT_CONSTRUCT_STAR,
+            FS_TO_TIMESTAMP,
+            FS_TZ_OFFSET,
+        ]
+    )

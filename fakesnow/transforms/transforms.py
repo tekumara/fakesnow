@@ -42,6 +42,9 @@ def alias_in_join(expression: Expr) -> Expr:
     return expression
 
 
+_FS_OBJECT_CONSTRUCT = "_FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT"
+
+
 def alias_in_where(expression: Expr) -> Expr:
     """Inline OBJECT_CONSTRUCT aliases in WHERE clauses.
 
@@ -53,7 +56,7 @@ def alias_in_where(expression: Expr) -> Expr:
             if (
                 not column.table
                 and (alias := aliases.get(column.name))
-                and any(function.name.upper() == "_FS_OBJECT_CONSTRUCT" for function in alias.find_all(exp.Anonymous))
+                and any(function.name.upper() == _FS_OBJECT_CONSTRUCT for function in alias.find_all(exp.Anonymous))
             ):
                 column.replace(alias.copy())
     return expression
@@ -110,7 +113,7 @@ def _is_list_arg(expression: Expr) -> bool:
     if parent is None:
         return False
 
-    if isinstance(parent, exp.Anonymous) and parent.name.upper() == "_FS_OBJECT_CONSTRUCT":
+    if isinstance(parent, exp.Anonymous) and parent.name.upper() == _FS_OBJECT_CONSTRUCT:
         return True
 
     return node.arg_key in _LIST_ARG_KEYS.get(type(parent), ())
@@ -665,7 +668,7 @@ def flatten(expression: Expr) -> Expr:
             expression.this.this.expression if isinstance(expression.this.this, exp.Kwarg) else expression.this.this
         )
         alias = expression.args.get("alias")
-        return exp.Table(this=exp.Anonymous(this="_fs_flatten", expressions=[input_]), alias=alias)
+        return exp.Table(this=exp.Anonymous(this="_fs_global.main._fs_flatten", expressions=[input_]), alias=alias)
 
     return expression
 
@@ -719,7 +722,7 @@ def haversine(expression: Expr) -> Expr:
     See https://docs.snowflake.com/en/sql-reference/functions/haversine
     """
     if isinstance(expression, exp.Anonymous) and expression.name.upper() == "HAVERSINE":
-        return exp.Anonymous(this="_fs_haversine", expressions=expression.expressions)
+        return exp.Anonymous(this="_fs_global.main._fs_haversine", expressions=expression.expressions)
     return expression
 
 
@@ -1010,7 +1013,7 @@ def _star_object(star: Expr, *, keep_nulls: bool) -> Expr:
     if keep_nulls:
         return exp.Anonymous(this="TO_JSON", expressions=[source])
 
-    return exp.Anonymous(this="_FS_OBJECT_CONSTRUCT_STAR", expressions=[source])
+    return exp.Anonymous(this="_fs_global.main._fs_object_construct_star", expressions=[source])
 
 
 def object_construct(expression: Expr) -> Expr:
@@ -1063,7 +1066,7 @@ def object_construct(expression: Expr) -> Expr:
         values.append(exp.Anonymous(this="TO_JSON", expressions=[value]))
 
     return exp.Anonymous(
-        this="_FS_OBJECT_CONSTRUCT",
+        this=_FS_OBJECT_CONSTRUCT,
         expressions=[
             exp.Array(expressions=keys),
             exp.Array(expressions=values),
@@ -1384,17 +1387,20 @@ def to_timestamp(expression: Expr) -> Expr:
     # to_timestamp used with a Literal
     if isinstance(expression, exp.UnixToTime):
         return exp.Anonymous(
-            this="_fs_to_timestamp", expressions=[expression.this, expression.args.get("scale") or default_scale]
+            this="_fs_global.main._fs_to_timestamp",
+            expressions=[expression.this, expression.args.get("scale") or default_scale],
         )
     # to_timestamp used with a Column
     elif isinstance(expression, exp.Anonymous) and expression.name.upper() in ["TO_TIMESTAMP", "TO_TIMESTAMP_NTZ"]:
-        return exp.Anonymous(this="_fs_to_timestamp", expressions=[*expression.expressions, default_scale])
+        return exp.Anonymous(
+            this="_fs_global.main._fs_to_timestamp", expressions=[*expression.expressions, default_scale]
+        )
     # casting to timestamp or timestamp_ntz
     elif isinstance(expression, exp.Cast) and expression.to.this in (
         exp.DataType.Type.TIMESTAMP,
         exp.DataType.Type.TIMESTAMPNTZ,
     ):
-        return exp.Anonymous(this="_fs_to_timestamp", expressions=[expression.this, default_scale])
+        return exp.Anonymous(this="_fs_global.main._fs_to_timestamp", expressions=[expression.this, default_scale])
 
     return expression
 
@@ -1413,7 +1419,7 @@ def to_char_tz_offset(expression: Expr) -> Expr:
         SELECT TO_VARCHAR(CONVERT_TIMEZONE('America/New_York', ts), 'HH24:MI TZH:TZM')
     becomes
         SELECT STRFTIME(CAST(ts AS TIMESTAMPTZ) AT TIME ZONE 'America/New_York', '%H:%M ')
-            || _FS_TZ_OFFSET(CAST(ts AS TIMESTAMPTZ), 'America/New_York', ':')
+            || _FS_GLOBAL.MAIN._FS_TZ_OFFSET(CAST(ts AS TIMESTAMPTZ), 'America/New_York', ':')
 
     The cast to TIMESTAMPTZ reads a TIMESTAMP_NTZ in the session time zone (UTC), as Snowflake does.
     The three-argument form returns a TIMESTAMP_NTZ and is left unchanged.
@@ -1437,7 +1443,7 @@ def to_char_tz_offset(expression: Expr) -> Expr:
 
     parts: list[Expr] = [
         exp.Anonymous(
-            this="_fs_tz_offset",
+            this="_fs_global.main._fs_tz_offset",
             expressions=[ts.copy(), target_tz.copy(), exp.Literal.string(":" if chunk == "%:z" else "")],
         )
         if chunk in ("%:z", "%z")

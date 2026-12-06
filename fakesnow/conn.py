@@ -12,7 +12,6 @@ from snowflake.connector.cursor import DictCursor, SnowflakeCursor
 from sqlglot import exp
 
 import fakesnow.info_schema as info_schema
-import fakesnow.macros as macros
 from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor
 from fakesnow.dialect import parse
 from fakesnow.expr import decode_ident, encode_ident, normalise_ident
@@ -200,7 +199,6 @@ class FakeSnowflakeConnection:
         if not self._has_schema(database, "_fs_information_schema"):
             self._duck_conn.execute(f'CREATE SCHEMA "{database}"."PUBLIC"')
         self._duck_conn.execute(info_schema.per_db_creation_sql(database))
-        self._duck_conn.execute(macros.creation_sql(database))
 
     def _reset_schema(self) -> None:
         """Select PUBLIC in the current database if it exists, otherwise unset the current schema."""

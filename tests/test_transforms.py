@@ -616,7 +616,7 @@ def test_object_construct() -> None:
         )
         .transform(object_construct)
         .sql(dialect="duckdb")
-        == "SELECT _FS_OBJECT_CONSTRUCT(['a', 'b', 'c', 'd', NULL], [TO_JSON(1), TO_JSON('BBBB'), TO_JSON(NULL), TO_JSON(JSON('NULL')), TO_JSON('foo')], FALSE)"  # noqa: E501
+        == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['a', 'b', 'c', 'd', NULL], [TO_JSON(1), TO_JSON('BBBB'), TO_JSON(NULL), TO_JSON(JSON('NULL')), TO_JSON('foo')], FALSE)"  # noqa: E501
     )
 
     assert (
@@ -626,7 +626,7 @@ def test_object_construct() -> None:
         )
         .transform(object_construct)
         .sql(dialect="duckdb")
-        == "SELECT _FS_OBJECT_CONSTRUCT(['k1', 'k2', 'k3'], [TO_JSON('v1'), TO_JSON(CASE WHEN CASE WHEN col IS NULL THEN 0 ELSE col END + 1 >= 2 THEN 'v2' ELSE NULL END), TO_JSON('v3')], FALSE)"  # noqa: E501
+        == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['k1', 'k2', 'k3'], [TO_JSON('v1'), TO_JSON(CASE WHEN CASE WHEN col IS NULL THEN 0 ELSE col END + 1 >= 2 THEN 'v2' ELSE NULL END), TO_JSON('v3')], FALSE)"  # noqa: E501
     )
 
     assert (
@@ -636,7 +636,7 @@ def test_object_construct() -> None:
         )
         .transform(object_construct)
         .sql(dialect="duckdb")
-        == "SELECT _FS_OBJECT_CONSTRUCT(['a', 'b', 'c', 'd', NULL], [TO_JSON(1), TO_JSON('BBBB'), TO_JSON(NULL), TO_JSON(JSON('NULL')), TO_JSON('foo')], TRUE)"  # noqa: E501
+        == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['a', 'b', 'c', 'd', NULL], [TO_JSON(1), TO_JSON('BBBB'), TO_JSON(NULL), TO_JSON(JSON('NULL')), TO_JSON('foo')], TRUE)"  # noqa: E501
     )
 
     assert (
@@ -646,7 +646,7 @@ def test_object_construct() -> None:
         )
         .transform(object_construct)
         .sql(dialect="duckdb")
-        == "SELECT _FS_OBJECT_CONSTRUCT(['K1'], [TO_JSON({'K2': 1})], FALSE)"
+        == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['K1'], [TO_JSON({'K2': 1})], FALSE)"
     )
 
 
@@ -655,7 +655,7 @@ def test_object_construct_star() -> None:
         sqlglot.parse_one("SELECT OBJECT_CONSTRUCT(*) FROM tbl", read="snowflake")
         .transform(object_construct)
         .sql(dialect="duckdb")
-        == "SELECT _FS_OBJECT_CONSTRUCT_STAR(STRUCT_PACK(*COLUMNS(*))) FROM tbl"
+        == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT_STAR(STRUCT_PACK(*COLUMNS(*))) FROM tbl"
     )
 
     assert (
@@ -669,7 +669,7 @@ def test_object_construct_star() -> None:
         sqlglot.parse_one("SELECT OBJECT_CONSTRUCT(t.*) FROM tbl AS t", read="snowflake")
         .transform(object_construct)
         .sql(dialect="duckdb")
-        == "SELECT _FS_OBJECT_CONSTRUCT_STAR(t) FROM tbl AS t"
+        == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT_STAR(t) FROM tbl AS t"
     )
 
     # a filtered star selects a subset of the columns, which isn't supported yet, so it's
@@ -871,14 +871,14 @@ def test_try_to_decimal() -> None:
 def test_to_timestamp() -> None:
     assert (
         sqlglot.parse_one("SELECT to_timestamp(0)", read="snowflake").transform(to_timestamp).sql(dialect="duckdb")
-        == "SELECT _FS_TO_TIMESTAMP(0, 0)"
+        == "SELECT _FS_GLOBAL.MAIN._FS_TO_TIMESTAMP(0, 0)"
     )
 
     assert (
         sqlglot.parse_one("SELECT to_timestamp(1752253006000, 3)", read="snowflake")
         .transform(to_timestamp)
         .sql(dialect="duckdb")
-        == "SELECT _FS_TO_TIMESTAMP(1752253006000, 3)"
+        == "SELECT _FS_GLOBAL.MAIN._FS_TO_TIMESTAMP(1752253006000, 3)"
     )
 
 

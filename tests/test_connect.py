@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import datetime
 import tempfile
 
 import pytest
@@ -12,6 +13,7 @@ import snowflake.connector.cursor
 import snowflake.connector.pandas_tools
 
 import fakesnow
+from tests.utils import indent
 
 
 def test_close_conn(conn: snowflake.connector.SnowflakeConnection):
@@ -104,6 +106,26 @@ def test_create_database_registers_macros() -> None:
         cur.execute("INSERT INTO foo.bar.t SELECT ARRAY_CONSTRUCT(1, 2, 3)")
         rows = cur.execute("SELECT value FROM foo.bar.t, LATERAL FLATTEN(INPUT => arr)").fetchall()
         assert len(rows) == 3
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("SELECT VALUE FROM TABLE(FLATTEN(INPUT => ARRAY_CONSTRUCT(1, 2)))", [("1",), ("2",)]),
+        ("SELECT ROUND(HAVERSINE(0, 0, 1, 1), 2)", [(157.25,)]),
+        ("SELECT OBJECT_CONSTRUCT('a', 1)", [('{\n  "a": 1\n}',)]),
+        ("SELECT OBJECT_CONSTRUCT(*) FROM (SELECT 1 AS a)", [('{\n  "A": 1\n}',)]),
+        ("SELECT TO_TIMESTAMP_NTZ(0)", [(datetime.datetime(1970, 1, 1, 0, 0),)]),
+        (
+            "SELECT TO_VARCHAR(CONVERT_TIMEZONE('America/New_York', '2024-01-15 15:00:00 +00:00'::timestamp_tz), 'HH24:MI TZH:TZM')",
+            [("10:00 -05:00",)],
+        ),
+        ("SELECT DATE_TRUNC('month', TO_DATE('2023-05-15'))", [(datetime.date(2023, 5, 1),)]),
+    ],
+)
+def test_macros_without_current_database(_fakesnow: None, query: str, expected: list[tuple[object, ...]]) -> None:
+    with snowflake.connector.connect() as conn, conn.cursor() as cur:
+        assert indent(cur.execute(query).fetchall()) == expected
 
 
 def test_connect_db_path_reuse():
