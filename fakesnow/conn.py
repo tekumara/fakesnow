@@ -15,6 +15,7 @@ import fakesnow.info_schema as info_schema
 import fakesnow.macros as macros
 from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor
 from fakesnow.dialect import parse
+from fakesnow.expr import decode_ident, encode_ident, normalise_ident
 from fakesnow.session_catalog import SessionCatalog
 from fakesnow.transforms.stage import TableStages
 from fakesnow.variables import Variables
@@ -42,9 +43,11 @@ class FakeSnowflakeConnection:
         # they are as cased in information_schema.schemata, so when selecting from
         # information_schema.schemata below we use upper-case to match any existing duckdb
         # catalog or schemas like "information_schema"
-        self.database = database and database.upper()
+        self._database = database and encode_ident(normalise_ident(database))
         self._schema = schema and (
-            "_FS_INFORMATION_SCHEMA" if schema.upper() == "INFORMATION_SCHEMA" else schema.upper()
+            "_FS_INFORMATION_SCHEMA"
+            if normalise_ident(schema) == "INFORMATION_SCHEMA"
+            else encode_ident(normalise_ident(schema))
         )
 
         self.database_set = False
@@ -62,10 +65,10 @@ class FakeSnowflakeConnection:
         # create database if needed
         if (
             create_database
-            and self.database
+            and self._database
             and not duck_conn.execute(
                 f"""select * from information_schema.schemata
-                where upper(catalog_name) = '{self.database}'"""
+                where upper(catalog_name) = '{self._database}'"""
             ).fetchall()
         ):
             if self.db_path:
@@ -73,48 +76,50 @@ class FakeSnowflakeConnection:
                 # they have to create the database themselves
                 if not os.path.isdir(self.db_path):
                     raise NotADirectoryError(f"No such directory: '{self.db_path}'. Please ensure db_path exists.")
-                db_file = f"{self.db_path / self.database}.db"
+                db_file = f"{self.db_path / self._database}.db"
             else:
                 db_file = ":memory:"
 
             # creates db file if it doesn't exist
-            duck_conn.execute(f"ATTACH DATABASE '{db_file}' AS {self.database}")
-            duck_conn.execute(info_schema.per_db_creation_sql(self.database))
-            duck_conn.execute(macros.creation_sql(self.database))
+            duck_conn.execute(f"ATTACH DATABASE '{db_file}' AS \"{self._database}\"")
+            duck_conn.execute(info_schema.per_db_creation_sql(self._database))
+            duck_conn.execute(macros.creation_sql(self._database))
 
         # create schema if needed
         if (
             create_schema
-            and self.database
+            and self._database
             and self._schema
             and not duck_conn.execute(
                 f"""select * from information_schema.schemata
-                where upper(catalog_name) = '{self.database}' and upper(schema_name) = '{self._schema}'"""
+                where upper(catalog_name) = '{self._database}' and upper(schema_name) = '{self._schema}'"""
             ).fetchall()
         ):
-            duck_conn.execute(f"CREATE SCHEMA {self.database}.{self._schema}")
+            duck_conn.execute(f'CREATE SCHEMA "{self._database}"."{self._schema}"')
 
         # set database and schema if both exist
         if (
-            self.database
+            self._database
             and self._schema
             and duck_conn.execute(
                 f"""select * from information_schema.schemata
-                where upper(catalog_name) = '{self.database}' and upper(schema_name) = '{self._schema}'"""
+                where upper(catalog_name) = '{self._database}'
+                  and upper(schema_name) = '{self._schema}'
+                  and schema_name != 'main'"""
             ).fetchall()
         ):
-            duck_conn.execute(f"SET schema='{self.database}.{self._schema}'")
+            duck_conn.execute(f"SET schema='{self._database}.{self._schema}'")
             self.database_set = True
             self.schema_set = True
         # set database if only that exists
         elif (
-            self.database
+            self._database
             and duck_conn.execute(
                 f"""select * from information_schema.schemata
-                where upper(catalog_name) = '{self.database}'"""
+                where upper(catalog_name) = '{self._database}'"""
             ).fetchall()
         ):
-            duck_conn.execute(f"SET schema='{self.database}.main'")
+            duck_conn.execute(f"SET schema='{self._database}.main'")
             self.database_set = True
 
     def __enter__(self) -> Self:
@@ -175,5 +180,16 @@ class FakeSnowflakeConnection:
         self.cursor().execute("ROLLBACK")
 
     @property
+    def database(self) -> str | None:
+        return decode_ident(self._database) if self._database else None
+
+    @property
     def schema(self) -> str | None:
+        if self._schema == "_FS_INFORMATION_SCHEMA":
+            return "INFORMATION_SCHEMA"
+        return decode_ident(self._schema) if self._schema else None
+
+    @property
+    def _logical_schema(self) -> str | None:
+        """DuckDB-encoded current schema, with _FS_INFORMATION_SCHEMA mapped back to INFORMATION_SCHEMA."""
         return "INFORMATION_SCHEMA" if self._schema == "_FS_INFORMATION_SCHEMA" else self._schema

@@ -44,6 +44,7 @@ from fakesnow.transforms.transforms import (
     create_database as create_database,
     create_table_as as create_table_as,
     create_user as create_user,
+    current_database_schema as current_database_schema,
     current_version as current_version,
     date_trunc_date as date_trunc_date,
     dateadd_date_cast as dateadd_date_cast,

@@ -16,6 +16,7 @@ from sqlglot import Expr, exp
 
 import fakesnow.transforms.stage as stage
 from fakesnow import logger
+from fakesnow.expr import decode_ident, encode_ident
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.session_catalog import LoadHistoryRecord
 from fakesnow.transforms.file_format import lookup_file_format
@@ -112,9 +113,9 @@ def copy_into(
                     os.remove(path)
 
             history = LoadHistoryRecord(
-                schema_name=target.schema,
+                schema_name=decode_ident(target.schema),
                 file_name=url,
-                table_name=target.table,
+                table_name=decode_ident(target.table),
                 last_load_time=load_time,
                 status=status,
                 row_count=affected_count,
@@ -192,10 +193,14 @@ def _describe_table(
     """Get (column_name, data_type) pairs for a table via DESCRIBE."""
     catalog = table.catalog or current_database
     schema = table.db or current_schema
-    qualified_name = f"{catalog}.{schema}.{table.name}"
+    qualified_name = exp.Table(
+        catalog=exp.Identifier(this=catalog, quoted=True) if catalog else None,
+        db=exp.Identifier(this=schema, quoted=True) if schema else None,
+        this=exp.Identifier(this=table.name, quoted=True),
+    ).sql(dialect="duckdb")
 
     result = duck_conn.execute(f"DESCRIBE {qualified_name}").fetchall()
-    return [(row[0], row[1]) for row in result]
+    return [(decode_ident(row[0]), row[1]) for row in result]
 
 
 def _get_table_columns(
@@ -206,7 +211,7 @@ def _get_table_columns(
 ) -> list[str]:
     """Get column names for a table."""
     columns = _describe_table(table, duck_conn, current_database, current_schema)
-    return [col[0].upper() for col in columns]
+    return [col[0] for col in columns]
 
 
 def _params(
@@ -448,14 +453,14 @@ def _inserts(
                     select_exprs.append(
                         exp.Alias(
                             this=exp.Column(this=exp.Identifier(this=parquet_col, quoted=True)),
-                            alias=exp.Identifier(this=target_col, quoted=True),
+                            alias=exp.Identifier(this=encode_ident(target_col), quoted=True),
                         )
                     )
                 else:
                     select_exprs.append(
                         exp.Alias(
                             this=exp.Null(),
-                            alias=exp.Identifier(this=target_col, quoted=True),
+                            alias=exp.Identifier(this=encode_ident(target_col), quoted=True),
                         )
                     )
 

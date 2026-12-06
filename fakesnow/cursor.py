@@ -346,7 +346,8 @@ class FakeSnowflakeCursor:
             .transform(transforms.alter_session, copy=False)
             .transform(transforms.update_variables, variables=self._conn.variables, copy=False)
             .transform(transforms.current_version, copy=False)
-            .transform(transforms.set_schema, current_database=self._conn.database, copy=False)
+            .transform(transforms.current_database_schema, copy=False)
+            .transform(transforms.set_schema, current_database=self._conn._database, copy=False)
             .transform(transforms.create_database, db_path=self._conn.db_path, copy=False)
             .transform(transforms.extract_comment_on_columns, copy=False)
             .transform(transforms.information_schema_fs, copy=False)
@@ -404,9 +405,9 @@ class FakeSnowflakeCursor:
             .transform(lambda e: transforms.show_sequences(e, self._conn.database, self._conn.schema), copy=False)
             .transform(lambda e: transforms.show_indexes(e, self._conn.database, self._duck_conn), copy=False)
             # TODO collapse into a single show_keys function
-            .transform(lambda e: transforms.show_keys(e, self._conn.database, kind="PRIMARY"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, self._conn.database, kind="UNIQUE"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, self._conn.database, kind="FOREIGN"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="PRIMARY"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="UNIQUE"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="FOREIGN"), copy=False)
             .transform(transforms.show_users, copy=False)
             .transform(transforms.create_user, copy=False)
             .transform(transforms.haversine, copy=False)
@@ -508,7 +509,7 @@ class FakeSnowflakeCursor:
             self._duck_conn.commit()
             self._conn._in_transaction = False
 
-        bound = self._conn.catalog.prepare(transformed, self._conn.database, self._conn.schema)
+        bound = self._conn.catalog.prepare(transformed, self._conn._database, self._conn._logical_schema)
         transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
         cmd = expr.key_command(transformed)
 
@@ -543,8 +544,8 @@ class FakeSnowflakeCursor:
                 assert bound.target is not None
                 sql = copy_into(
                     self._duck_conn,
-                    self._conn.database,
-                    self._conn.schema,
+                    self._conn._database,
+                    self._conn._logical_schema,
                     transformed,
                     self._conn.table_stages,
                     self._conn.catalog,
@@ -567,21 +568,40 @@ class FakeSnowflakeCursor:
                 if relation is not None:
                     result, columns = _materialize_relation(relation)
         except duckdb.BinderException as e:
-            msg = e.args[0]
+            msg = expr.decode_ident(e.args[0])
             if "Duplicate struct entry name" in msg or "Duplicate named argument" in msg:
                 errno, sqlstate = 100103, "22000"
             elif "duplicate alias" in msg:
                 errno, sqlstate = 2027, "42601"
+            elif (
+                ("Referenced column" in msg and "not found" in msg)
+                or "does not have a column with name" in msg
+                or "Referenced update column" in msg
+            ):
+                errno, sqlstate = 904, "42000"
+            elif "Referenced table" in msg and "not found" in msg:
+                has_qualified_star = any(
+                    isinstance(c.this, exp.Star) and c.table for c in transformed.find_all(exp.Column)
+                )
+                errno, sqlstate = (2001, "02000") if has_qualified_star else (904, "42000")
+            elif "does not exist on left side of join" in msg or "does not exist on right side of join" in msg:
+                errno, sqlstate = 2004, "42601"
             else:
                 errno, sqlstate = 2043, "02000"
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate) from e
         except duckdb.ResourceInUseException as e:
             # DuckDB reports a duplicate CREATE DATABASE as an attach conflict.
-            raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=2002, sqlstate="42710") from e
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=expr.decode_ident(e.args[0]), errno=2002, sqlstate="42710"
+            ) from e
         except duckdb.CatalogException as e:
             # minimal processing to make it look like a snowflake exception, message content may differ
-            msg = cast(str, e.args[0]).split("\n")[0]
-            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=2003, sqlstate="42S02") from e
+            msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
+            if transformed.args.get("set_schema") or transformed.args.get("set_database"):
+                errno, sqlstate = 2043, "02000"
+            else:
+                errno, sqlstate = 2003, "42S02"
+            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate) from e
         except duckdb.TransactionException as e:
             if "cannot rollback - no transaction is active" in str(
                 e
@@ -608,7 +628,7 @@ class FakeSnowflakeCursor:
         bound.commit(in_transaction=self._conn._in_transaction)
 
         if set_database := transformed.args.get("set_database"):
-            self._conn.database = set_database
+            self._conn._database = set_database
             self._conn.database_set = True
             self._conn.schema_set = False
             result_sql = SQL_SUCCESS
@@ -625,7 +645,7 @@ class FakeSnowflakeCursor:
             # we created a new database, so create the info schema extensions
             self._duck_conn.execute(info_schema.per_db_creation_sql(create_db_name))
             self._duck_conn.execute(macros.creation_sql(create_db_name))
-            result_sql = SQL_CREATED_DATABASE.substitute(name=create_db_name)
+            result_sql = SQL_CREATED_DATABASE.substitute(name=expr.decode_ident(create_db_name))
 
         elif stage_name := transformed.args.get("create_stage_name"):
             affected_count = _affected_count(result)
@@ -674,18 +694,19 @@ class FakeSnowflakeCursor:
         elif cmd in {"DESCRIBE TABLE", "DESCRIBE VIEW"}:
             # DESCRIBE TABLE/VIEW has already been run above to detect and error if the table exists
             # We now rerun DESCRIBE TABLE/VIEW but transformed with columns to match Snowflake
-            result_sql = self._conn.catalog.describe_sql(bound, self._conn.database, self._conn.schema)
+            result_sql = self._conn.catalog.describe_sql(bound, self._conn._database, self._conn._logical_schema)
 
         elif eid := transformed.find(exp.Identifier, bfs=False):
-            ident = bound.target.table if bound.target is not None else eid.name
+            raw_ident = bound.target.table if bound.target is not None else eid.name
+            ident = expr.decode_ident(raw_ident)
             if cmd == "CREATE SCHEMA" and ident:
                 table = transformed.find(exp.Table)
                 assert table and table.db
-                database = table.catalog or self._conn.database
+                database = table.catalog or self._conn._database
                 assert database
                 schema = table.db
                 self._duck_conn.execute(f"SET schema='{database}.{schema}'")
-                self._conn.database = database
+                self._conn._database = database
                 self._conn.database_set = True
                 self._conn._schema = schema
                 self._conn.schema_set = True
@@ -707,11 +728,11 @@ class FakeSnowflakeCursor:
                 result_sql = SQL_DROPPED.substitute(name=ident)
 
                 # if dropping the current database/schema then reset conn metadata
-                if cmd == "DROP DATABASE" and ident == self._conn.database:
-                    self._conn.database = None
+                if cmd == "DROP DATABASE" and raw_ident == self._conn._database:
+                    self._conn._database = None
                     self._conn._schema = None
 
-                elif cmd == "DROP SCHEMA" and ident == self._conn.schema:
+                elif cmd == "DROP SCHEMA" and raw_ident == self._conn._logical_schema:
                     self._conn._schema = None
         elif (
             cmd == "CREATE"
@@ -903,8 +924,12 @@ class FakeResultBatch(ResultBatch):
 
 def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tuple[tuple[str, str], ...]]:
     # Arrow physical types alone lose DuckDB logical types such as JSON.
-    columns = tuple(zip(relation.columns, (str(type_) for type_ in relation.types), strict=True))
-    return relation.to_arrow_table(), columns
+    decoded_names = [expr.decode_ident(col) for col in relation.columns]
+    columns = tuple(zip(decoded_names, (str(type_) for type_ in relation.types), strict=True))
+    table = relation.to_arrow_table()
+    if decoded_names != table.column_names:
+        table = table.rename_columns(decoded_names)
+    return table, columns
 
 
 def _affected_count(table: pyarrow.Table | None) -> int:

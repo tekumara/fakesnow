@@ -13,6 +13,7 @@ Future DDL transforms can be added here:
 
 from __future__ import annotations
 
+import re
 import secrets
 
 import sqlglot
@@ -154,7 +155,9 @@ def create_table_autoincrement(
     # When recreating the same table with a sequence, we need to give the sequence a unique name to avoid
     # Dependency Error: Cannot drop entry "_FS_SEQ_..." because there are entries that depend on it.
     random_suffix = secrets.token_hex(4)
-    seq_name = f"_fs_seq_{table_name}_{col_name}_{random_suffix}"
+    safe_table = re.sub(r"[^A-Za-z0-9_]", "_", table_name)
+    safe_col = re.sub(r"[^A-Za-z0-9_]", "_", col_name)
+    seq_name = f"_fs_seq_{safe_table}_{safe_col}_{random_suffix}"
 
     # Build CREATE SEQUENCE, using START/INCREMENT if provided
     start_val = "1"

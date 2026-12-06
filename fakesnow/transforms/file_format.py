@@ -9,6 +9,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
+from fakesnow.expr import decode_ident
 from fakesnow.transforms.options import parse_options
 from fakesnow.transforms.stage import parts_from_var
 
@@ -49,9 +50,9 @@ def create_file_format(
             sqlstate="42000",
         )
 
-    catalog = table.catalog or current_database
-    schema = table.db or current_schema
-    format_name = ident.this
+    catalog = decode_ident(table.catalog) if table.catalog else current_database
+    schema = decode_ident(table.db) if table.db else current_schema
+    format_name = decode_ident(ident.this)
     now = datetime.datetime.now(datetime.UTC).isoformat()
 
     replace = expression.args.get("replace")

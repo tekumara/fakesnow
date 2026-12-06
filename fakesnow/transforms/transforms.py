@@ -10,6 +10,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
+from fakesnow.expr import decode_ident, encode_ident, sql_decode
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.variables import Variables
 
@@ -278,6 +279,19 @@ def current_version(expression: Expr) -> Expr:
     return expression
 
 
+def current_database_schema(expression: Expr) -> Expr:
+    """Decode Plane-16 PUA identifiers returned by DuckDB's current_database()/current_schema()."""
+
+    if isinstance(expression, (exp.CurrentDatabase, exp.CurrentSchema)):
+        fn = "current_database()" if isinstance(expression, exp.CurrentDatabase) else "current_schema()"
+        decoded = sqlglot.parse_one(sql_decode(fn), read="duckdb")
+        if isinstance(expression.parent, exp.Select):
+            return exp.Alias(this=decoded, alias=exp.Identifier(this=fn, quoted=True))
+        return decoded
+
+    return expression
+
+
 # TODO: move this into a Dialect as a transpilation
 def create_database(expression: Expr, db_path: Path | None = None) -> Expr:
     """Transform create database to attach database.
@@ -301,9 +315,10 @@ def create_database(expression: Expr, db_path: Path | None = None) -> Expr:
 
         if_not_exists = "IF NOT EXISTS " if expression.args.get("exists") else ""
 
+        as_name = f'"{db_name}"' if ident.quoted else db_name
         return exp.Command(
             this="ATTACH",
-            expression=exp.Literal(this=f"{if_not_exists}DATABASE '{db_file}' AS {db_name}", is_string=True),
+            expression=exp.Literal(this=f"{if_not_exists}DATABASE '{db_file}' AS {as_name}", is_string=True),
             create_db_name=db_name,
         )
 
@@ -311,7 +326,7 @@ def create_database(expression: Expr, db_path: Path | None = None) -> Expr:
 
 
 SQL_DESCRIBE_TABLE = Template(
-    """
+    f"""
 SELECT
     column_name AS "name",
     CASE WHEN data_type = 'NUMBER' THEN 'NUMBER(' || numeric_precision || ',' || numeric_scale || ')'
@@ -331,20 +346,20 @@ SELECT
     NULL::VARCHAR AS "comment",
     NULL::VARCHAR AS "policy name",
     NULL::JSON AS "privacy domain",
-FROM ${source}
+FROM ${{source}}
 LEFT JOIN (
     SELECT
-        col,
+        {sql_decode("col")} AS col,
         bool_or(constraint_type = 'PRIMARY KEY') AS pk,
         bool_or(constraint_type = 'UNIQUE') AS uq
     FROM duckdb_constraints(), UNNEST(constraint_column_names) AS u(col)
-    WHERE database_name = ${constraint_catalog}
-      AND schema_name = ${constraint_schema}
-      AND table_name = ${constraint_table}
+    WHERE database_name = ${{constraint_catalog}}
+      AND schema_name = ${{constraint_schema}}
+      AND table_name = ${{constraint_table}}
       AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
     GROUP BY col
 ) c ON c.col = column_name
-WHERE table_catalog = ${catalog} AND table_schema = ${schema} AND table_name = ${table}
+WHERE table_catalog = ${{catalog}} AND table_schema = ${{schema}} AND table_name = ${{table}}
 ORDER BY ordinal_position
 """
 )
@@ -361,9 +376,9 @@ def describe_table_sql(
     c_catalog, c_schema, c_table = constraint_target or (catalog or "", schema or "", table)
     return SQL_DESCRIBE_TABLE.substitute(
         source=source,
-        catalog=exp.Literal.string(catalog or "").sql(dialect="duckdb"),
-        schema=exp.Literal.string(schema or "").sql(dialect="duckdb"),
-        table=exp.Literal.string(table).sql(dialect="duckdb"),
+        catalog=exp.Literal.string(decode_ident(catalog or "")).sql(dialect="duckdb"),
+        schema=exp.Literal.string(decode_ident(schema or "")).sql(dialect="duckdb"),
+        table=exp.Literal.string(decode_ident(table)).sql(dialect="duckdb"),
         constraint_catalog=exp.Literal.string(c_catalog).sql(dialect="duckdb"),
         constraint_schema=exp.Literal.string(c_schema).sql(dialect="duckdb"),
         constraint_table=exp.Literal.string(c_table).sql(dialect="duckdb"),
@@ -1195,6 +1210,15 @@ def set_schema(expression: Expr, current_database: str | None) -> Expr:
             assert db_name
 
             schema = expression.this.name
+            if schema == "MAIN":
+                # DuckDB creates an internal lowercase 'main' schema in every database, which fakesnow
+                # hides from INFORMATION_SCHEMA/SHOW SCHEMAS; reject unquoted USE SCHEMA main rather
+                # than silently binding to it. Quoted "main" is PUA-encoded and unaffected.
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="SQL compilation error:\nObject does not exist, or operation cannot be performed.",
+                    errno=2043,
+                    sqlstate="02000",
+                )
             return exp.Command(
                 this="SET",
                 expression=exp.Literal.string(f"schema = '{db_name}.{schema}'"),
@@ -1517,10 +1541,12 @@ def semi_structured_types(expression: Expr) -> Expr:
 
 
 def upper_case_unquoted_identifiers(expression: Expr) -> Expr:
-    """Upper case unquoted identifiers.
+    """Upper case unquoted identifiers and encode lowercase letters in quoted identifiers.
 
-    Snowflake represents case-insensitivity using upper-case identifiers in cursor results.
-    duckdb uses lowercase. We convert all unquoted identifiers to uppercase to match snowflake.
+    Snowflake resolves unquoted identifiers as upper case and quoted identifiers case-sensitively,
+    while DuckDB resolves all identifiers case-insensitively on ASCII a-z. Uppercasing unquoted
+    identifiers and mapping ASCII lowercase in quoted identifiers to Plane-16 PUA preserves
+    Snowflake's case-sensitive matching inside DuckDB's own binder.
 
     Example:
         >>> import sqlglot
@@ -1533,10 +1559,16 @@ def upper_case_unquoted_identifiers(expression: Expr) -> Expr:
         Expr: The transformed expression.
     """
 
-    if isinstance(expression, exp.Identifier) and not expression.quoted and isinstance(expression.this, str):
-        new = expression.copy()
-        new.set("this", expression.this.upper())
-        return new
+    if isinstance(expression, exp.Identifier) and isinstance(expression.this, str):
+        if not expression.quoted:
+            new = expression.copy()
+            new.set("this", expression.this.upper())
+            return new
+        encoded = encode_ident(expression.this)
+        if encoded != expression.this:
+            new = expression.copy()
+            new.set("this", encoded)
+            return new
 
     return expression
 
@@ -1583,7 +1615,7 @@ def create_table_as(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
             duck_conn.execute(f"DESCRIBE {select_query}")
             select_query.set(
                 "expressions",
-                [exp.Column(this=exp.Identifier(this=col[0], quoted=False)) for col in duck_conn.fetchall()],
+                [exp.Column(this=exp.Identifier(this=col[0], quoted=True)) for col in duck_conn.fetchall()],
             )
 
         if len(select_query.expressions) != len(create_col_defs):

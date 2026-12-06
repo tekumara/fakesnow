@@ -7,6 +7,8 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, TokenType, exp
 
+from fakesnow.expr import decode_ident, sql_decode
+
 
 def fs_global_creation_sql() -> str:
     return f"""
@@ -94,11 +96,11 @@ def show_columns(expression: Expr, current_database: str | None, current_schema:
 
     where = ["1=1"]
     if catalog:
-        where.append(f"database_name = '{catalog}'")
+        where.append(f"database_name = '{decode_ident(catalog)}'")
     if schema:
-        where.append(f"schema_name = '{schema}'")
+        where.append(f"schema_name = '{decode_ident(schema)}'")
     if table:
-        where.append(f"table_name = '{table}'")
+        where.append(f"table_name = '{decode_ident(table)}'")
     where_clause = " AND ".join(where)
 
     query = f"""
@@ -110,11 +112,11 @@ def show_columns(expression: Expr, current_database: str | None, current_schema:
     return sqlglot.parse_one(query, read="duckdb")
 
 
-SQL_CREATE_VIEW_SHOW_DATABASES = """
+SQL_CREATE_VIEW_SHOW_DATABASES = f"""
 create view if not exists _fs_global._fs_information_schema._fs_show_databases as
 SELECT
     to_timestamp(0)::timestamptz as 'created_on',
-    database_name as 'name',
+    {sql_decode("database_name")} as 'name',
     'N' as 'is_default',
     'N' as 'is_current',
     '' as 'origin',
@@ -229,6 +231,8 @@ def show_keys(
             f"AND database_name = '{current_database}'" if current_database and scope_kind != "ACCOUNT" else ""
         )
 
+        pkey_name = f"LOWER({sql_decode('''CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')''')})"
+
         if kind == "FOREIGN":
             statement = f"""
                 SELECT
@@ -238,17 +242,17 @@ def show_keys(
                     '' as pk_schema_name,
                     '' as pk_table_name,
                     '' as pk_column_name,
-                    unnest(constraint_column_names) as pk_column_name,
+                    {sql_decode("unnest(constraint_column_names)")} as pk_column_name,
 
-                    database_name as fk_database_name,
-                    schema_name as fk_schema_name,
-                    table_name as fk_table_name,
-                    unnest(constraint_column_names) as fk_column_name,
+                    {sql_decode("database_name")} as fk_database_name,
+                    {sql_decode("schema_name")} as fk_schema_name,
+                    {sql_decode("table_name")} as fk_table_name,
+                    {sql_decode("unnest(constraint_column_names)")} as fk_column_name,
                     1 as key_sequence,
                     'NO ACTION' as update_rule,
                     'NO ACTION' as delete_rule,
-                    LOWER(CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')) AS fk_name,
-                    LOWER(CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')) AS pk_name,
+                    {pkey_name} AS fk_name,
+                    {pkey_name} AS pk_name,
                     'NOT DEFERRABLE' as deferrability,
                     'false' as rely,
                     null as "comment"
@@ -261,12 +265,12 @@ def show_keys(
             statement = f"""
                 SELECT
                     to_timestamp(0)::timestamptz as created_on,
-                    database_name as database_name,
-                    schema_name as schema_name,
-                    table_name as table_name,
-                    unnest(constraint_column_names) as column_name,
+                    {sql_decode("database_name")} as database_name,
+                    {sql_decode("schema_name")} as schema_name,
+                    {sql_decode("table_name")} as table_name,
+                    {sql_decode("unnest(constraint_column_names)")} as column_name,
                     1 as key_sequence,
-                    LOWER(CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')) AS constraint_name,
+                    {pkey_name} AS constraint_name,
                     'false' as rely,
                     null as "comment"
                 FROM duckdb_constraints
@@ -374,15 +378,15 @@ def show_indexes(expression: Expr, current_database: str | None, duck_conn: Duck
     if scope_kind in ("DATABASE", "SCHEMA") and table_expr is not None:
         if scope_kind == "DATABASE":
             query = "SELECT 1 FROM _fs_global._fs_information_schema._fs_show_databases WHERE name = ? LIMIT 1"
-            params = None if table_expr.db else [table_expr.name]
+            params = None if table_expr.db else [decode_ident(table_expr.name)]
         else:
             db = table_expr.db or current_database
-            schema = "information_schema" if table_expr.name == "INFORMATION_SCHEMA" else table_expr.name
+            schema = "information_schema" if table_expr.name == "INFORMATION_SCHEMA" else decode_ident(table_expr.name)
             query = (
                 "SELECT 1 FROM _fs_global._fs_information_schema._fs_show_schemas "
                 "WHERE database_name = ? AND name = ? LIMIT 1"
             )
-            params = None if (table_expr.catalog or not db) else [db, schema]
+            params = None if (table_expr.catalog or not db) else [decode_ident(db), schema]
         with duck_conn.cursor() as cur:
             if not params or not cur.execute(query, params).fetchone():
                 raise snowflake.connector.errors.ProgrammingError(
@@ -493,12 +497,12 @@ def show_procedures(expression: Expr) -> Expr:
 
 # see https://docs.snowflake.com/en/sql-reference/sql/show-sequences
 # Column names, order, and types match the Snowflake connector response.
-SQL_CREATE_VIEW_SHOW_SEQUENCES = """
+SQL_CREATE_VIEW_SHOW_SEQUENCES = f"""
 create view if not exists _fs_global._fs_information_schema._fs_show_sequences as
 select
-    sequence_name as name,
-    database_name,
-    schema_name,
+    {sql_decode("sequence_name")} as name,
+    {sql_decode("database_name")} as database_name,
+    {sql_decode("schema_name")} as schema_name,
     start_value as next_value,
     increment_by as interval,
     to_timestamp(0)::timestamptz as created_on,
@@ -539,9 +543,9 @@ def show_sequences(expression: Expr, current_database: str | None, current_schem
 
     where = ["1=1"]
     if catalog:
-        where.append(f"database_name = '{catalog}'")
+        where.append(f"database_name = '{decode_ident(catalog)}'")
     if schema:
-        where.append(f"schema_name = '{schema}'")
+        where.append(f"schema_name = '{decode_ident(schema)}'")
 
     query = f"""
         SELECT *
@@ -552,16 +556,16 @@ def show_sequences(expression: Expr, current_database: str | None, current_schem
     return sqlglot.parse_one(query, read="duckdb")
 
 
-SQL_CREATE_VIEW_SHOW_SCHEMAS = """
+SQL_CREATE_VIEW_SHOW_SCHEMAS = f"""
 create view if not exists _fs_global._fs_information_schema._fs_show_schemas as
 select
     to_timestamp(0)::timestamptz as 'created_on',
     case
         when schema_name = '_fs_information_schema' then 'information_schema'
-        else schema_name
+        else {sql_decode("schema_name")}
     end as 'name',
     NULL as 'kind',
-    catalog_name as 'database_name',
+    {sql_decode("catalog_name")} as 'database_name',
     NULL as 'schema_name'
 from information_schema.schemata
 where not catalog_name in ('memory', 'system', 'temp', '_fs_global')
@@ -583,7 +587,7 @@ def show_schemas(expression: Expr, current_database: str | None) -> Expr:
         query = "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas"
 
         if database:
-            query += f" WHERE database_name = '{database}'"
+            query += f" WHERE database_name = '{decode_ident(database)}'"
         return sqlglot.parse_one(query, read="duckdb")
 
     return expression
@@ -618,9 +622,9 @@ def show_stages(expression: Expr, current_database: str | None, current_schema: 
 
     where = ["1=1"]
     if catalog:
-        where.append(f"database_name = '{catalog}'")
+        where.append(f"database_name = '{decode_ident(catalog)}'")
     if schema:
-        where.append(f"schema_name = '{schema}'")
+        where.append(f"schema_name = '{decode_ident(schema)}'")
     where_clause = " AND ".join(where)
 
     query = f"""
@@ -633,13 +637,13 @@ def show_stages(expression: Expr, current_database: str | None, current_schema: 
 
 
 # see https://docs.snowflake.com/en/sql-reference/sql/show-objects
-SQL_CREATE_VIEW_SHOW_OBJECTS = """
+SQL_CREATE_VIEW_SHOW_OBJECTS = f"""
 create view if not exists _fs_global._fs_information_schema._fs_show_objects as
 select
     to_timestamp(0)::timestamptz as created_on,
-    table_name as name,
-    table_catalog as database_name,
-    table_schema as schema_name,
+    {sql_decode("table_name")} as name,
+    {sql_decode("table_catalog")} as database_name,
+    {sql_decode("table_schema")} as schema_name,
     case when table_type='BASE TABLE' then 'TABLE' else table_type end as 'kind',
     '' as comment,
     '' as cluster_by,
@@ -658,14 +662,14 @@ where not (table_schema == '_fs_information_schema')
 """
 
 # see https://docs.snowflake.com/en/sql-reference/sql/show-tables
-SQL_CREATE_VIEW_SHOW_TABLES = """
+SQL_CREATE_VIEW_SHOW_TABLES = f"""
 create view if not exists _fs_global._fs_information_schema._fs_show_tables as
 select
     to_timestamp(0)::timestamptz as created_on,
-    table_name as name,
+    {sql_decode("table_name")} as name,
     'TABLE' as kind,
-    table_catalog as database_name,
-    table_schema as schema_name,
+    {sql_decode("table_catalog")} as database_name,
+    {sql_decode("table_schema")} as schema_name,
     '' as comment,
     '' as cluster_by,
     -- TODO: implement rows and bytes as rows * 1024
@@ -693,17 +697,17 @@ and table_type = 'BASE TABLE'
 """
 
 # see https://docs.snowflake.com/en/sql-reference/sql/show-views
-SQL_CREATE_VIEW_SHOW_VIEWS = """
+SQL_CREATE_VIEW_SHOW_VIEWS = f"""
 create view if not exists _fs_global._fs_information_schema._fs_show_views as
 select
     to_timestamp(0)::timestamptz as created_on,
-    table_name as name,
+    {sql_decode("table_name")} as name,
     '' as reserved,
-    table_catalog as database_name,
-    table_schema as schema_name,
+    {sql_decode("table_catalog")} as database_name,
+    {sql_decode("table_schema")} as schema_name,
     'SYSADMIN' as owner,
     '' as comment,
-    view_definition as text,
+    {sql_decode("view_definition")} as text,
     false as is_secure,
     false as is_materialized,
     'ROLE' as owner_role_type,
@@ -755,9 +759,9 @@ def show_tables_etc(expression: Expr, current_database: str | None, current_sche
 
     where = ["1=1"]
     if catalog:
-        where.append(f"database_name = '{catalog}'")
+        where.append(f"database_name = '{decode_ident(catalog)}'")
     if schema:
-        where.append(f"schema_name = '{schema}'")
+        where.append(f"schema_name = '{decode_ident(schema)}'")
     if (like := expression.args.get("like")) and isinstance(like, Expr):
         where.append(f"name ilike {like.sql()}")
     where_clause = " AND ".join(where)

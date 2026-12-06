@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import struct
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from duckdb import DuckDBPyConnection
 
 from fakesnow.conn import FakeSnowflakeConnection
+from fakesnow.expr import encode_ident
 
 if TYPE_CHECKING:
     # don't require pandas or numpy at import time
@@ -71,6 +72,10 @@ def _is_time(dtype: np.dtype | pd.api.extensions.ExtensionDtype) -> bool:
     return isinstance(dtype, pd.ArrowDtype) and pa.types.is_time(dtype.pyarrow_dtype)
 
 
+def _qualify(name: str, database: str | None, schema: str | None, fmt: Callable[[str], str]) -> str:
+    return ".".join(fmt(part) for part in (database, schema, name) if part)
+
+
 def write_pandas(
     conn: FakeSnowflakeConnection,
     df: pd.DataFrame,
@@ -89,14 +94,19 @@ def write_pandas(
     use_logical_type: bool | None = None,
     **kwargs: Any,
 ) -> WritePandasResult:
-    name = table_name
-    if schema:
-        name = f"{schema}.{name}"
-    if database:
-        name = f"{database}.{name}"
+    def _sf_ident(ident: str) -> str:
+        return f'"{ident}"' if quote_identifiers else ident
+
+    def _duck_ident(ident: str) -> str:
+        return f'"{encode_ident(ident)}"' if quote_identifiers else ident.upper()
+
+    name = _qualify(table_name, database, schema, _sf_ident)
 
     if auto_create_table:
-        cols = [f"{c} {sql_type(t, use_logical_type=bool(use_logical_type))}" for c, t in df.dtypes.to_dict().items()]
+        cols = [
+            f"{_sf_ident(str(c))} {sql_type(t, use_logical_type=bool(use_logical_type))}"
+            for c, t in df.dtypes.to_dict().items()
+        ]
 
         if overwrite:
             # overwrite drops and recreates the table, so its schema matches the dataframe
@@ -107,7 +117,8 @@ def write_pandas(
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    count = _insert_df(conn._duck_conn, df, name)  # noqa: SLF001
+    duck_target = _qualify(table_name, database, schema, _duck_ident)
+    count = _insert_df(conn._duck_conn, df, duck_target, _duck_ident)  # noqa: SLF001
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
@@ -116,7 +127,12 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
-def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str) -> int:
+def _insert_df(
+    duck_conn: DuckDBPyConnection,
+    df: pd.DataFrame,
+    table_name: str,
+    fmt_ident: Callable[[str], str],
+) -> int:
     import pandas as pd
 
     # Objects in dataframes are written as parquet structs, and snowflake loads parquet structs as json strings.
@@ -143,7 +159,7 @@ def _insert_df(duck_conn: DuckDBPyConnection, df: pd.DataFrame, table_name: str)
         # don't jsonify string
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
-    escaped_cols = ",".join(f'"{col}"' for col in df.columns.to_list())
+    escaped_cols = ",".join(fmt_ident(str(col)) for col in df.columns.to_list())
     duck_conn.execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM df")
 
     return duck_conn.fetchall()[0][0]

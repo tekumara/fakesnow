@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from string import Template
 
+from fakesnow.expr import decode_ident, sql_decode
+
 SQL_CREATE_GLOBAL_FS_INFORMATION_SCHEMA = """
 create schema if not exists _fs_global._fs_information_schema
 """
@@ -57,14 +59,14 @@ create table if not exists _fs_global._fs_information_schema._fs_users (
 
 SQL_CREATE_FS_INFORMATION_SCHEMA = Template(
     """
-create schema if not exists ${catalog}._fs_information_schema
+create schema if not exists "${catalog}"._fs_information_schema
 """
 )
 
 SQL_CREATE_INFORMATION_SCHEMA_COLUMNS_VIEW = Template(
     """
-create view if not exists ${catalog}._fs_information_schema._fs_columns AS
-select * from _fs_global._fs_information_schema._fs_columns where table_catalog = '${catalog}'
+create view if not exists "${catalog}"._fs_information_schema._fs_columns AS
+select * from _fs_global._fs_information_schema._fs_columns where table_catalog = '${decoded_catalog}'
     """
 )
 
@@ -78,10 +80,10 @@ def columns_projection_sql(
     char_octet_length: str,
 ) -> str:
     """Shared Snowflake INFORMATION_SCHEMA.COLUMNS SELECT projection for permanent and temp views."""
-    return f"""    {table_catalog} AS TABLE_CATALOG,
-    {table_schema} AS TABLE_SCHEMA,
-    {table_name} AS TABLE_NAME,
-    columns.column_name AS COLUMN_NAME,
+    return f"""    {sql_decode(table_catalog)} AS TABLE_CATALOG,
+    {sql_decode(table_schema)} AS TABLE_SCHEMA,
+    {sql_decode(table_name)} AS TABLE_NAME,
+    {sql_decode("columns.column_name")} AS COLUMN_NAME,
     columns.ordinal_position AS ORDINAL_POSITION,
     columns.column_default AS COLUMN_DEFAULT,
     columns.is_nullable AS IS_NULLABLE,
@@ -135,9 +137,9 @@ def tables_projection_sql(
     is_temporary: str,
 ) -> str:
     """Shared Snowflake INFORMATION_SCHEMA.TABLES SELECT projection for permanent and temp views."""
-    return f"""    {table_catalog} AS "TABLE_CATALOG",
-    {table_schema} AS "TABLE_SCHEMA",
-    {table_name} AS "TABLE_NAME",
+    return f"""    {sql_decode(table_catalog)} AS "TABLE_CATALOG",
+    {sql_decode(table_schema)} AS "TABLE_SCHEMA",
+    {sql_decode(table_name)} AS "TABLE_NAME",
     'SYSADMIN' AS "TABLE_OWNER",
     {table_type} AS "TABLE_TYPE",
     'NO' AS "IS_TRANSIENT",
@@ -198,10 +200,10 @@ where schema_name != '_fs_information_schema'
 
 # replicates https://docs.snowflake.com/sql-reference/info-schema/databases
 SQL_CREATE_INFORMATION_SCHEMA_DATABASES_VIEW = Template(
-    """
-create view if not exists ${catalog}._fs_information_schema.databases AS
+    f"""
+create view if not exists "${{catalog}}"._fs_information_schema.databases AS
 select
-    catalog_name as DATABASE_NAME,
+    {sql_decode("catalog_name")} as DATABASE_NAME,
     'SYSADMIN' as DATABASE_OWNER,
     'NO' as IS_TRANSIENT,
     null::VARCHAR as COMMENT,
@@ -218,7 +220,7 @@ where catalog_name not in ('memory', 'system', 'temp', '_fs_global')
 # replicates https://docs.snowflake.com/sql-reference/info-schema/tables
 SQL_CREATE_INFORMATION_SCHEMA_TABLES_VIEW = Template(
     f"""
-create view if not exists ${{catalog}}._fs_information_schema._fs_tables AS
+create view if not exists "${{catalog}}"._fs_information_schema._fs_tables AS
 select
 {
         tables_projection_sql(
@@ -241,11 +243,14 @@ where tables.database_name = '${{catalog}}'
 
 # replicates https://docs.snowflake.com/sql-reference/info-schema/schemata
 SQL_CREATE_INFORMATION_SCHEMA_SCHEMATA_VIEW = Template(
-    """
-create view if not exists ${catalog}._fs_information_schema._fs_schemata AS
+    f"""
+create view if not exists "${{catalog}}"._fs_information_schema._fs_schemata AS
 select
-    catalog_name as CATALOG_NAME,
-    case when schema_name = '_fs_information_schema' then 'INFORMATION_SCHEMA' else schema_name end as SCHEMA_NAME,
+    {sql_decode("catalog_name")} as CATALOG_NAME,
+    case
+        when schema_name = '_fs_information_schema' then 'INFORMATION_SCHEMA'
+        else {sql_decode("schema_name")}
+    end as SCHEMA_NAME,
     'SYSADMIN' as SCHEMA_OWNER,
     'NO' as IS_TRANSIENT,
     'NO' as IS_MANAGED_ACCESS,
@@ -260,21 +265,21 @@ select
     'UNSET' as REPLICABLE_WITH_FAILOVER_GROUPS,
     'ROLE' as OWNER_ROLE_TYPE
 from system.information_schema.schemata
-where catalog_name = '${catalog}'
+where catalog_name = '${{catalog}}'
   and schema_name not in ('main', 'pg_catalog')
 """
 )
 
 # replicates https://docs.snowflake.com/sql-reference/info-schema/views
 SQL_CREATE_INFORMATION_SCHEMA_VIEWS_VIEW = Template(
-    """
-create view if not exists ${catalog}._fs_information_schema._fs_views AS
+    f"""
+create view if not exists "${{catalog}}"._fs_information_schema._fs_views AS
 select
-    database_name as TABLE_CATALOG,
-    schema_name as TABLE_SCHEMA,
-    view_name as TABLE_NAME,
+    {sql_decode("database_name")} as TABLE_CATALOG,
+    {sql_decode("schema_name")} as TABLE_SCHEMA,
+    {sql_decode("view_name")} as TABLE_NAME,
     'SYSADMIN' as TABLE_OWNER,
-    sql as VIEW_DEFINITION,
+    {sql_decode("sql")} as VIEW_DEFINITION,
     'NONE' as CHECK_OPTION,
     'NO' as IS_UPDATABLE,
     'NO' as INSERTABLE_INTO,
@@ -285,14 +290,14 @@ select
     'SYSADMIN' as LAST_DDL_BY,
     null::VARCHAR as COMMENT
 from duckdb_views
-where database_name = '${catalog}'
+where database_name = '${{catalog}}'
   and schema_name != '_fs_information_schema'
 """
 )
 
 SQL_CREATE_LOAD_HISTORY_TABLE = Template(
     """
-create table if not exists ${catalog}._fs_information_schema._fs_load_history (
+create table if not exists "${catalog}"._fs_information_schema._fs_load_history (
     SCHEMA_NAME VARCHAR,
     FILE_NAME VARCHAR,
     TABLE_NAME VARCHAR,
@@ -349,9 +354,10 @@ CREATE TABLE IF NOT EXISTS _fs_global._fs_information_schema._fs_file_formats (
 
 
 def per_db_creation_sql(catalog: str) -> str:
+    decoded_catalog = decode_ident(catalog)
     return f"""
         {SQL_CREATE_FS_INFORMATION_SCHEMA.substitute(catalog=catalog)};
-        {SQL_CREATE_INFORMATION_SCHEMA_COLUMNS_VIEW.substitute(catalog=catalog)};
+        {SQL_CREATE_INFORMATION_SCHEMA_COLUMNS_VIEW.substitute(catalog=catalog, decoded_catalog=decoded_catalog)};
         {SQL_CREATE_INFORMATION_SCHEMA_DATABASES_VIEW.substitute(catalog=catalog)};
         {SQL_CREATE_INFORMATION_SCHEMA_TABLES_VIEW.substitute(catalog=catalog)};
         {SQL_CREATE_INFORMATION_SCHEMA_SCHEMATA_VIEW.substitute(catalog=catalog)};

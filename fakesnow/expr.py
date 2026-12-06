@@ -32,6 +32,28 @@ def key_command(expression: Expr) -> str:
     return key
 
 
+_PUA_OFFSET = 0x100000
+_ASCII_LOWER = "abcdefghijklmnopqrstuvwxyz"
+_PUA_LOWER = "".join(chr(_PUA_OFFSET + ord(c)) for c in _ASCII_LOWER)
+_ENCODE_MAP = str.maketrans(_ASCII_LOWER, _PUA_LOWER)
+_DECODE_MAP = str.maketrans(_PUA_LOWER, _ASCII_LOWER)
+
+
+def encode_ident(name: str) -> str:
+    """Encode ASCII lowercase letters to Plane-16 PUA so DuckDB matches them case-sensitively."""
+    return name.translate(_ENCODE_MAP)
+
+
+def decode_ident(name: str) -> str:
+    """Decode Plane-16 PUA lowercase letters back to ASCII."""
+    return name.translate(_DECODE_MAP)
+
+
+def sql_decode(expr: str) -> str:
+    """Return a DuckDB SQL expression that decodes PUA-encoded identifiers."""
+    return f"translate({expr}, '{_PUA_LOWER}', '{_ASCII_LOWER}')"
+
+
 def normalise_ident(name: str) -> str:
     """
     Strip double quotes if present else return uppercased.

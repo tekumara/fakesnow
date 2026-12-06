@@ -26,7 +26,6 @@ from fakesnow.arrow import to_ipc, to_sf
 from fakesnow.converter import from_binding
 from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor, QueryResultMetadata
 from fakesnow.dialect import parse_one
-from fakesnow.expr import normalise_ident
 from fakesnow.fakes import FakeSnowflakeConnection
 from fakesnow.instance import FakeSnow
 from fakesnow.rowtype import ColumnInfo, describe_as_rowtype
@@ -94,8 +93,8 @@ class ServerError(Exception):
 
 
 async def login_request(request: Request) -> JSONResponse:
-    database = (d := request.query_params.get("databaseName")) and normalise_ident(d)
-    schema = (s := request.query_params.get("schemaName")) and normalise_ident(s)
+    database = request.query_params.get("databaseName") or None
+    schema = request.query_params.get("schemaName") or None
     body = await request.body()
     if request.headers.get("Content-Encoding") == "gzip":
         body = gzip.decompress(body)
@@ -117,9 +116,10 @@ async def login_request(request: Request) -> JSONResponse:
         # share the in-memory database across connections
         fs = shared_fs
     token = secrets.token_urlsafe(32)
-    logger.info(f"Session login {database=} {schema=} {nop_regexes=}")
+    conn = fs.connect(database, schema, nop_regexes=nop_regexes, autocommit=autocommit)
+    logger.info(f"Session login database={conn.database!r} schema={conn.schema!r} {nop_regexes=}")
     sessions[token] = ServerSession(
-        fs.connect(database, schema, nop_regexes=nop_regexes, autocommit=autocommit),
+        conn,
         json_results=_use_json_results(body_json["data"], session_params),
     )
     return JSONResponse(
@@ -142,8 +142,8 @@ async def login_request(request: Request) -> JSONResponse:
                     {"name": "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD", "value": 0},
                 ],
                 "sessionInfo": {
-                    "databaseName": database,
-                    "schemaName": schema,
+                    "databaseName": conn.database,
+                    "schemaName": conn.schema,
                 },
             },
             "success": True,
