@@ -280,11 +280,15 @@ def current_version(expression: Expr) -> Expr:
 
 
 def current_database_schema(expression: Expr) -> Expr:
-    """Decode Plane-16 PUA identifiers returned by DuckDB's current_database()/current_schema()."""
+    """Decode Plane-16 PUA identifiers and hide DuckDB's internal memory/main defaults."""
 
     if isinstance(expression, (exp.CurrentDatabase, exp.CurrentSchema)):
-        fn = "current_database()" if isinstance(expression, exp.CurrentDatabase) else "current_schema()"
-        decoded = sqlglot.parse_one(sql_decode(fn), read="duckdb")
+        fn, default = (
+            ("current_database()", "memory")
+            if isinstance(expression, exp.CurrentDatabase)
+            else ("current_schema()", "main")
+        )
+        decoded = sqlglot.parse_one(f"CASE WHEN {fn} = '{default}' THEN NULL ELSE {sql_decode(fn)} END", read="duckdb")
         if isinstance(expression.parent, exp.Select):
             return exp.Alias(this=decoded, alias=exp.Identifier(this=fn, quoted=True))
         return decoded

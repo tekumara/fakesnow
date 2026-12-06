@@ -206,11 +206,9 @@ def test_unqualified_lookup_uses_current_schema_between_non_public_schemas(
 def test_unqualified_lookup_falls_back_to_public_temporary_table(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:
-    cur.execute("CREATE SCHEMA db1.public")
     cur.execute("CREATE TEMP TABLE db1.public.pub_t (id INT)")
     cur.execute("INSERT INTO db1.public.pub_t VALUES (11)")
 
-    cur.execute("USE SCHEMA db1.schema1")
     cur.execute("SELECT id FROM pub_t")
     assert cur.fetchall() == [(11,)]
 
@@ -218,11 +216,9 @@ def test_unqualified_lookup_falls_back_to_public_temporary_table(
 def test_current_schema_permanent_table_beats_public_temporary_table(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:
-    cur.execute("CREATE SCHEMA db1.public")
     cur.execute("CREATE TEMP TABLE db1.public.precedence_t (src VARCHAR)")
     cur.execute("INSERT INTO db1.public.precedence_t VALUES ('public_temp')")
 
-    cur.execute("USE SCHEMA db1.schema1")
     cur.execute("CREATE TABLE db1.schema1.precedence_t (src VARCHAR)")
     cur.execute("INSERT INTO db1.schema1.precedence_t VALUES ('current_perm')")
 

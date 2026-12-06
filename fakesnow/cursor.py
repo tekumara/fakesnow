@@ -23,8 +23,6 @@ from sqlglot.errors import ParseError
 
 import fakesnow.checks as checks
 import fakesnow.expr as expr
-import fakesnow.info_schema as info_schema
-import fakesnow.macros as macros
 import fakesnow.transforms as transforms
 from fakesnow import logger
 from fakesnow.copy_into import copy_into
@@ -630,7 +628,8 @@ class FakeSnowflakeCursor:
         if set_database := transformed.args.get("set_database"):
             self._conn._database = set_database
             self._conn.database_set = True
-            self._conn.schema_set = False
+            if not transformed.args.get("set_schema"):
+                self._conn._reset_schema()
             result_sql = SQL_SUCCESS
 
         if set_schema := transformed.args.get("set_schema"):
@@ -642,9 +641,7 @@ class FakeSnowflakeCursor:
             self._conn.autocommit(set_autocommit)
 
         elif create_db_name := transformed.args.get("create_db_name"):
-            # we created a new database, so create the info schema extensions
-            self._duck_conn.execute(info_schema.per_db_creation_sql(create_db_name))
-            self._duck_conn.execute(macros.creation_sql(create_db_name))
+            self._conn._init_database(create_db_name)
             result_sql = SQL_CREATED_DATABASE.substitute(name=expr.decode_ident(create_db_name))
 
         elif stage_name := transformed.args.get("create_stage_name"):
@@ -731,9 +728,16 @@ class FakeSnowflakeCursor:
                 if cmd == "DROP DATABASE" and raw_ident == self._conn._database:
                     self._conn._database = None
                     self._conn._schema = None
+                    self._conn.database_set = False
+                    self._conn.schema_set = False
 
-                elif cmd == "DROP SCHEMA" and raw_ident == self._conn._logical_schema:
-                    self._conn._schema = None
+                elif cmd == "DROP SCHEMA" and self._conn.schema_set:
+                    table = transformed.find(exp.Table)
+                    assert table and table.db
+                    if (
+                        table.catalog or self._conn._database
+                    ) == self._conn._database and table.db == self._conn._logical_schema:
+                        self._conn._reset_schema()
         elif (
             cmd == "CREATE"
             and isinstance(transformed, exp.Command)

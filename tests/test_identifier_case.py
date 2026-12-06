@@ -291,10 +291,10 @@ def test_connection_database_and_schema_properties_decode_quoted_names(_fakesnow
             assert conn.database == "other_db"
 
 
-def test_drop_current_quoted_schema_clears_connection_schema(_fakesnow: None) -> None:
+def test_drop_current_quoted_schema_falls_back_to_public(_fakesnow: None) -> None:
     with snowflake.connector.connect(database='"mydb"', schema='"myschema"') as conn, conn.cursor() as cur:
         cur.execute('DROP SCHEMA "myschema"')
-        assert conn.schema is None
+        assert conn.schema == "PUBLIC"
 
 
 def test_show_primary_keys_on_quoted_lowercase_table(
@@ -465,10 +465,8 @@ def test_connect_schema_main_does_not_bind_to_duckdb_builtin_main(_fakesnow_no_a
 def test_public_search_path_fallback_skips_miscased_table_in_current_schema(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:
-    cur.execute("CREATE SCHEMA PUBLIC")
     cur.execute("CREATE TABLE PUBLIC.t (v INT)")
     cur.execute("INSERT INTO PUBLIC.t VALUES (2)")
-    cur.execute("USE SCHEMA schema1")
     cur.execute('CREATE TABLE "t" (v INT)')
     cur.execute('INSERT INTO "t" VALUES (1)')
 
@@ -615,3 +613,17 @@ def test_use_schema_case_mismatch_rejected(
         cur.execute("USE SCHEMA lower_s")
     assert excinfo.value.errno == 2043
     assert excinfo.value.sqlstate == "02000"
+
+
+def test_use_database_does_not_bind_to_quoted_lowercase_public(
+    conn: snowflake.connector.SnowflakeConnection,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db2")
+        cur.execute("DROP SCHEMA db2.PUBLIC")
+        cur.execute('CREATE SCHEMA db2."public"')
+        cur.execute("USE SCHEMA db1.schema1")
+
+        cur.execute("USE DATABASE db2")
+        assert conn.database == "DB2"
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB2", None)]

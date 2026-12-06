@@ -112,9 +112,7 @@ def test_alter_permanent_table_rename_preserves_text_lengths(cur: snowflake.conn
 def test_unqualified_table_ddl_does_not_fall_back_to_public(
     cur: snowflake.connector.cursor.SnowflakeCursor, sql: str
 ) -> None:
-    cur.execute("CREATE SCHEMA db1.public")
     cur.execute("CREATE TABLE db1.public.pub_only (id INT)")
-    cur.execute("USE SCHEMA db1.schema1")
 
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute(sql)
@@ -123,9 +121,7 @@ def test_unqualified_table_ddl_does_not_fall_back_to_public(
 
 
 def test_qualified_public_table_ddl_records_metadata_in_public(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    cur.execute("CREATE SCHEMA db1.public")
     cur.execute("CREATE TABLE db1.public.pub_target (id INT)")
-    cur.execute("USE SCHEMA db1.schema1")
 
     cur.execute("COMMENT ON TABLE public.pub_target IS 'in public'")
     cur.execute("ALTER TABLE public.pub_target ADD COLUMN note VARCHAR(12)")

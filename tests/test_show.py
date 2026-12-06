@@ -370,6 +370,13 @@ def test_show_schemas(dcur: snowflake.connector.cursor.SnowflakeCursor):
     assert dcur.fetchall() == [
         {
             "created_on": datetime.datetime(1970, 1, 1, 0, 0, tzinfo=pytz.utc),
+            "name": "PUBLIC",
+            "kind": None,
+            "database_name": "DB1",
+            "schema_name": None,
+        },
+        {
+            "created_on": datetime.datetime(1970, 1, 1, 0, 0, tzinfo=pytz.utc),
             "name": "SCHEMA1",
             "kind": None,
             "database_name": "DB1",

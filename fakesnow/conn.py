@@ -82,8 +82,7 @@ class FakeSnowflakeConnection:
 
             # creates db file if it doesn't exist
             duck_conn.execute(f"ATTACH DATABASE '{db_file}' AS \"{self._database}\"")
-            duck_conn.execute(info_schema.per_db_creation_sql(self._database))
-            duck_conn.execute(macros.creation_sql(self._database))
+            self._init_database(self._database)
 
         # create schema if needed
         if (
@@ -188,6 +187,28 @@ class FakeSnowflakeConnection:
         if self._schema == "_FS_INFORMATION_SCHEMA":
             return "INFORMATION_SCHEMA"
         return decode_ident(self._schema) if self._schema else None
+
+    def _has_schema(self, database: str, schema: str) -> bool:
+        return bool(
+            self._duck_conn.execute(
+                "SELECT 1 FROM information_schema.schemata WHERE catalog_name = ? AND schema_name = ?",
+                [database, schema],
+            ).fetchone()
+        )
+
+    def _init_database(self, database: str) -> None:
+        if not self._has_schema(database, "_fs_information_schema"):
+            self._duck_conn.execute(f'CREATE SCHEMA "{database}"."PUBLIC"')
+        self._duck_conn.execute(info_schema.per_db_creation_sql(database))
+        self._duck_conn.execute(macros.creation_sql(database))
+
+    def _reset_schema(self) -> None:
+        """Select PUBLIC in the current database if it exists, otherwise unset the current schema."""
+        assert self._database is not None
+        has_public = self._has_schema(self._database, "PUBLIC")
+        self._duck_conn.execute(f"SET schema='{self._database}.{'PUBLIC' if has_public else 'main'}'")
+        self._schema = "PUBLIC" if has_public else None
+        self.schema_set = has_public
 
     @property
     def _logical_schema(self) -> str | None:

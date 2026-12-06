@@ -151,8 +151,10 @@ def test_connect_current_version(cur: snowflake.connector.cursor.SnowflakeCursor
 
 def test_connect_then_unset_schema(_fakesnow: None):
     with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
-        # this will unset the schema
+        # dropping PUBLIC then calling USE DATABASE leaves no current schema
+        cur.execute("DROP SCHEMA db1.PUBLIC")
         cur.execute("USE DATABASE db1")
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB1", None)]
 
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             cur.execute("create table customers (ID int, FIRST_NAME varchar, LAST_NAME varchar)")
@@ -318,3 +320,55 @@ def test_use_qualified_schema_updates_current_database(dcur: snowflake.connector
     dcur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")
 
     assert dcur.fetchall() == [{"current_database()": "DB2", "current_schema()": "SCHEMA2"}]
+
+
+def test_use_database_resets_schema_to_public(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db2")
+        cur.execute("USE DATABASE db2")
+
+        assert conn.database == "DB2"
+        assert conn.schema == "PUBLIC"
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB2", "PUBLIC")]
+        # Verify schema_set is True (unqualified DDL succeeds rather than raising 090106)
+        cur.execute("CREATE TABLE t (id INT)")
+
+
+def test_drop_current_schema_falls_back_to_public(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute("DROP SCHEMA schema1")
+
+        assert conn.schema == "PUBLIC"
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB1", "PUBLIC")]
+
+
+def test_drop_current_public_schema_unsets_schema(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute("USE DATABASE db1")
+        cur.execute("DROP SCHEMA PUBLIC")
+
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB1", None)]
+
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            cur.execute("CREATE TABLE t (id INT)")
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (90106, "22000")
+
+
+def test_drop_schema_in_other_database_preserves_current_schema(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db2")
+        cur.execute("CREATE SCHEMA db2.schema1")
+        cur.execute("USE SCHEMA db1.schema1")
+        cur.execute("DROP SCHEMA db2.schema1")
+
+        assert conn.database == "DB1"
+        assert conn.schema == "SCHEMA1"
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB1", "SCHEMA1")]
+
+
+def test_current_database_and_schema_when_unset(_fakesnow: None) -> None:
+    with snowflake.connector.connect() as conn, conn.cursor() as cur:
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [(None, None)]
+
+    with snowflake.connector.connect(database="marts") as conn, conn.cursor() as cur:
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("MARTS", None)]
