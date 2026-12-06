@@ -242,9 +242,7 @@ def test_unaliased_expression_over_quoted_column_decodes_header(
     cur.execute('SELECT "id" + 1 FROM "t"')
     assert cur.fetchall() == [(6,)]
     assert cur.description is not None
-    header = cur.description[0].name
-    assert header.isascii()
-    assert "id" in header.lower()
+    assert cur.description[0].name == '"ID" + 1'
 
 
 def test_quoted_database_and_schema_coexistence_on_disk() -> None:

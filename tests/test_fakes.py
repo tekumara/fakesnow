@@ -652,6 +652,36 @@ def test_drop_other_database_same_schema_keeps_current_schema(conn: snowflake.co
         assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB1", "SCHEMA1")]
 
 
+@pytest.mark.parametrize(
+    ("query", "expected_headers"),
+    [
+        ("SELECT x + 1 FROM hdr_t", ["X + 1"]),
+        ("SELECT (x + 1) FROM hdr_t", ["(X + 1)"]),
+        ("SELECT (x + 1) * 2 FROM hdr_t", ["(X + 1) * 2"]),
+        ('SELECT ("id" + 1) * 2 FROM hdr_t', ['("ID" + 1) * 2']),
+        ('SELECT hdr_t."id" + 1 FROM hdr_t', ['HDR_T."ID" + 1']),
+        ("SELECT -x FROM hdr_t", ["-X"]),
+        ("SELECT COUNT(*) FROM hdr_t", ["COUNT(*)"]),
+        ('SELECT UPPER("FirstName") FROM hdr_t', ['UPPER("FIRSTNAME")']),
+        ("SELECT PARSE_JSON('{}')", ["PARSE_JSON('{}')"]),
+        ("SELECT ARRAY_CONSTRUCT(1, 2)", ["ARRAY_CONSTRUCT(1, 2)"]),
+        ("SELECT CURRENT_VERSION()", ["CURRENT_VERSION()"]),
+        ("SELECT CURRENT_DATE(), CURRENT_DATE", ["CURRENT_DATE()", "CURRENT_DATE"]),
+        ('SELECT x, "id", ("id"), hdr_t."id" FROM hdr_t', ["X", "id", "id", "id"]),
+    ],
+)
+def test_unaliased_expression_headers(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    query: str,
+    expected_headers: list[str],
+) -> None:
+    cur.execute('CREATE TEMPORARY TABLE hdr_t ("id" INT, x INT, "FirstName" VARCHAR)')
+    cur.execute("""INSERT INTO hdr_t VALUES (5, 10, 'Ada')""")
+    cur.execute(query)
+    assert cur.description is not None
+    assert [col.name for col in cur.description] == expected_headers
+
+
 def test_select_from_values(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor(snowflake.connector.cursor.DictCursor) as cur:
         cur.execute("select * from values ('Amsterdam', 1), ('London', 2)")

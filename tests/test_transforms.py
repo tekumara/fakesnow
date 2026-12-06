@@ -51,6 +51,7 @@ from fakesnow.transforms import (
     to_variant,
     trim_cast_varchar,
     try_parse_json,
+    unaliased_expression_headers,
     upper_case_unquoted_identifiers,
     values_columns,
 )
@@ -1249,6 +1250,15 @@ def test_numeric_agg_implicit_cast() -> None:
         .sql()
         == 'SELECT STDDEV_SAMP(TRY_CAST(amount AS DOUBLE)) AS "STDDEV_SAMP(AMOUNT)", '
         'VARIANCE_POP(TRY_CAST(amount AS DOUBLE)) AS "VARIANCE_POP(AMOUNT)" FROM t'
+    )
+
+
+def test_unaliased_expression_headers() -> None:
+    assert (
+        sqlglot.parse_one('SELECT "id" + 1, x, ("id"), x + 1 AS total FROM t', read="snowflake")
+        .transform(unaliased_expression_headers)
+        .sql(dialect="duckdb")
+        == 'SELECT "id" + 1 AS """ID"" + 1", x, ("id"), x + 1 AS total FROM t'
     )
 
 

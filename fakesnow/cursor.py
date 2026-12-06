@@ -361,6 +361,7 @@ class FakeSnowflakeCursor:
     def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
         return (
             expression.transform(lambda e: transforms.identifier(e, params), copy=False)
+            .transform(transforms.unaliased_expression_headers, copy=False)
             .transform(transforms.upper_case_unquoted_identifiers, copy=False)
             .transform(transforms.alter_session, copy=False)
             .transform(transforms.update_variables, variables=self._conn.variables, copy=False)

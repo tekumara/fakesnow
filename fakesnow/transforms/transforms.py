@@ -305,6 +305,67 @@ def current_database_schema(
     return value
 
 
+def _unwrap_parens(expression: Expr) -> Expr:
+    while isinstance(expression, exp.Paren):
+        expression = expression.this
+    return expression
+
+
+def _meta_token_len(expression: Expr) -> int | None:
+    start = cast(int | None, expression.meta.get("start"))
+    end = cast(int | None, expression.meta.get("end"))
+    return end - start + 1 if start is not None and end is not None else None
+
+
+def _expr_as_written(expression: Expr) -> Expr:
+    """Restore Snowflake function spellings that sqlglot normalizes when parsing."""
+    if isinstance(expression, exp.DateTrunc):
+        res = _trunc_as_written(expression)
+        if res is not expression:
+            res.set("this", res.this.transform(_expr_as_written, copy=False))
+        return res
+    if isinstance(expression, exp.Stddev) and _meta_token_len(expression) == len("STDDEV_SAMP"):
+        return exp.StddevSamp(this=expression.this.transform(_expr_as_written, copy=False))
+    if isinstance(expression, exp.Array) and _meta_token_len(expression) == len("ARRAY_CONSTRUCT"):
+        return exp.Anonymous(
+            this="ARRAY_CONSTRUCT",
+            expressions=[e.transform(_expr_as_written, copy=False) for e in expression.expressions],
+        )
+    if isinstance(expression, exp.CurrentDate) and expression.meta:
+        return exp.Anonymous(this="CURRENT_DATE", expressions=[])
+    if isinstance(expression, exp.Localtime) and expression.meta:
+        return exp.Anonymous(this="CURRENT_TIME", expressions=[])
+    return expression
+
+
+def unaliased_expression_headers(expression: Expr) -> Expr:
+    """Alias unaliased SELECT expressions using Snowflake's uppercased header format.
+
+    DuckDB wraps unaliased binary expressions in outer parentheses and preserves lowercase
+    quoted identifiers (e.g. ``("id" + 1)``), and exposes rewritten DuckDB function names.
+    Snowflake formats unaliased expression headers without extra outer parentheses and
+    uppercases the expression text (e.g. ``"ID" + 1``), while keeping bare/parenthesized
+    column names as-is.
+    """
+    if isinstance(expression, exp.Select) and not expression.find_ancestor(exp.Copy, exp.Insert):
+        for projection in expression.expressions:
+            if isinstance(projection, exp.Alias) or projection.is_star:
+                continue
+            inner = _unwrap_parens(projection)
+            # Bare columns keep their identifier casing; standalone CURRENT_DATABASE()/CURRENT_SCHEMA()
+            # are aliased by current_database_schema to preserve existing lowercase header expectations.
+            if isinstance(inner, (exp.Column, exp.CurrentDatabase, exp.CurrentSchema)):
+                continue
+            # Bare niladic keywords (e.g. CURRENT_DATE without parens) keep DuckDB's header and avoid
+            # lateral-alias collisions with other projections in the same SELECT list.
+            if isinstance(inner, (exp.CurrentDate, exp.Localtime, exp.CurrentTimestamp)) and not inner.meta:
+                continue
+            header = projection.transform(_expr_as_written, copy=True).sql(dialect="snowflake").upper()
+            projection.replace(exp.alias_(projection, header, quoted=True))
+
+    return expression
+
+
 # TODO: move this into a Dialect as a transpilation
 def create_database(expression: Expr, db_path: Path | None = None) -> Expr:
     """Transform create database to attach database.
@@ -568,8 +629,7 @@ def _trunc_as_written(expression: Expr) -> Expr:
     """
     if not isinstance(expression, exp.DateTrunc):
         return expression
-    meta = expression.meta
-    if "start" in meta and "end" in meta and meta["end"] - meta["start"] + 1 == len("DATE_TRUNC"):
+    if _meta_token_len(expression) == len("DATE_TRUNC"):
         return expression
     return exp.Trunc(
         this=expression.this.transform(_trunc_as_written, copy=False),
@@ -1881,9 +1941,7 @@ def _numeric_agg_col_name(expression: Expr, arg: Expr) -> str | None:
     elif isinstance(expression, exp.StddevPop):
         function_name = "STDDEV_POP"
     elif isinstance(expression, exp.Stddev):
-        start = cast(int | None, expression.meta.get("start"))
-        end = cast(int | None, expression.meta.get("end"))
-        function_name = "STDDEV_SAMP" if start is not None and end is not None and end - start + 1 == 11 else "STDDEV"
+        function_name = "STDDEV_SAMP" if _meta_token_len(expression) == len("STDDEV_SAMP") else "STDDEV"
     elif isinstance(expression, exp.VariancePop):
         function_name = "VARIANCE_POP"
     elif isinstance(expression, exp.Median):
