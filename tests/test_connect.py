@@ -151,8 +151,10 @@ def test_connect_current_version(cur: snowflake.connector.cursor.SnowflakeCursor
 
 def test_connect_then_unset_schema(_fakesnow: None):
     with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
-        # this will unset the schema
+        # db1 was created at connect time without PUBLIC, so USE DATABASE clears the current schema
         cur.execute("USE DATABASE db1")
+        assert conn.schema is None
+        assert cur.execute("SELECT CURRENT_SCHEMA()").fetchall() == [(None,)]
 
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
             cur.execute("create table customers (ID int, FIRST_NAME varchar, LAST_NAME varchar)")
@@ -161,6 +163,46 @@ def test_connect_then_unset_schema(_fakesnow: None):
             "090106 (22000): Cannot perform CREATE TABLE. This session does not have a current schema. Call 'USE SCHEMA', or use a qualified name."
             in str(excinfo.value)
         )
+
+
+def test_create_database_creates_public_and_use_database_selects_public(_fakesnow: None) -> None:
+    with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db2")
+        cur.execute("USE DATABASE db2")
+        assert conn.database == "DB2"
+        assert conn.schema == "PUBLIC"
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB2", "PUBLIC")]
+
+        cur.execute("CREATE TABLE t (id INT)")
+        cur.execute("INSERT INTO t VALUES (1)")
+        assert cur.execute("SELECT id FROM db2.public.t").fetchall() == [(1,)]
+
+
+def test_use_database_clears_stale_schema_when_public_missing(_fakesnow: None) -> None:
+    with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db2")
+        cur.execute("DROP SCHEMA db2.PUBLIC")
+        cur.execute("USE DATABASE db2")
+        assert conn.database == "DB2"
+        assert conn.schema is None
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB2", None)]
+
+
+def test_current_database_schema_when_unset(_fakesnow_no_auto_create: None) -> None:
+    with snowflake.connector.connect() as conn, conn.cursor() as cur:
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [(None, None)]
+        assert cur.execute("SELECT COALESCE(CURRENT_SCHEMA(), 'none')").fetchall() == [("none",)]
+
+    with snowflake.connector.connect(database="db1") as conn, conn.cursor() as cur:
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [(None, None)]
+
+    with (
+        snowflake.connector.connect() as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("CREATE DATABASE db1")
+    with snowflake.connector.connect(database="db1") as conn, conn.cursor() as cur:
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB1", None)]
 
 
 def test_connect_without_database(_fakesnow_no_auto_create: None):

@@ -339,6 +339,25 @@ class FakeSnowflakeCursor:
                 sqlstate="22000",
             )
 
+    def _schema_exists(self, database: str, schema: str | None = None) -> bool:
+        sql = "SELECT 1 FROM system.information_schema.schemata WHERE catalog_name = ?"
+        params = [database]
+        if schema is not None:
+            sql += " AND schema_name = ?"
+            params.append(schema)
+        return bool(self._duck_conn.execute(f"{sql} LIMIT 1", params).fetchall())
+
+    def _reset_schema(self, database: str | None, *, allow_public: bool = True, set_main: bool = True) -> None:
+        if database and allow_public and self._schema_exists(database, "PUBLIC"):
+            self._duck_conn.execute(f"SET schema='{database}.PUBLIC'")
+            self._conn._schema = "PUBLIC"
+            self._conn.schema_set = True
+        else:
+            if database and set_main:
+                self._duck_conn.execute(f"SET schema='{database}.main'")
+            self._conn._schema = None
+            self._conn.schema_set = False
+
     def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
         return (
             expression.transform(lambda e: transforms.identifier(e, params), copy=False)
@@ -346,7 +365,12 @@ class FakeSnowflakeCursor:
             .transform(transforms.alter_session, copy=False)
             .transform(transforms.update_variables, variables=self._conn.variables, copy=False)
             .transform(transforms.current_version, copy=False)
-            .transform(transforms.current_database_schema, copy=False)
+            .transform(
+                lambda e: transforms.current_database_schema(
+                    e, database_set=self._conn.database_set, schema_set=self._conn.schema_set
+                ),
+                copy=False,
+            )
             .transform(transforms.set_schema, current_database=self._conn._database, copy=False)
             .transform(transforms.create_database, db_path=self._conn.db_path, copy=False)
             .transform(transforms.extract_comment_on_columns, copy=False)
@@ -539,6 +563,8 @@ class FakeSnowflakeCursor:
         affected_count = None
         result: pyarrow.Table | None = None
         columns: tuple[tuple[str, str], ...] | None = None
+        create_db_name = transformed.args.get("create_db_name")
+        create_db_existed = bool(create_db_name and self._schema_exists(create_db_name))
         try:
             if isinstance(transformed, exp.Copy):
                 assert bound.target is not None
@@ -627,24 +653,30 @@ class FakeSnowflakeCursor:
 
         bound.commit(in_transaction=self._conn._in_transaction)
 
-        if set_database := transformed.args.get("set_database"):
+        set_database = transformed.args.get("set_database")
+        set_schema = transformed.args.get("set_schema")
+
+        if set_database:
             self._conn._database = set_database
             self._conn.database_set = True
-            self._conn.schema_set = False
-            result_sql = SQL_SUCCESS
 
-        if set_schema := transformed.args.get("set_schema"):
+        if set_schema:
             self._conn._schema = set_schema
             self._conn.schema_set = True
+            result_sql = SQL_SUCCESS
+        elif set_database:
+            self._reset_schema(set_database, set_main=False)
             result_sql = SQL_SUCCESS
 
         elif (set_autocommit := transformed.args.get("set_autocommit")) is not None:
             self._conn.autocommit(set_autocommit)
 
-        elif create_db_name := transformed.args.get("create_db_name"):
-            # we created a new database, so create the info schema extensions
+        elif create_db_name:
+            # we created a new database, so create the info schema extensions and default PUBLIC schema
             self._duck_conn.execute(info_schema.per_db_creation_sql(create_db_name))
             self._duck_conn.execute(macros.creation_sql(create_db_name))
+            if not create_db_existed:
+                self._duck_conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{create_db_name}"."PUBLIC"')
             result_sql = SQL_CREATED_DATABASE.substitute(name=expr.decode_ident(create_db_name))
 
         elif stage_name := transformed.args.get("create_stage_name"):
@@ -731,9 +763,15 @@ class FakeSnowflakeCursor:
                 if cmd == "DROP DATABASE" and raw_ident == self._conn._database:
                     self._conn._database = None
                     self._conn._schema = None
+                    self._conn.database_set = False
+                    self._conn.schema_set = False
 
-                elif cmd == "DROP SCHEMA" and raw_ident == self._conn._logical_schema:
-                    self._conn._schema = None
+                elif cmd == "DROP SCHEMA":
+                    table = transformed.find(exp.Table)
+                    dropped_db = table.catalog if table and table.catalog else self._conn._database
+                    dropped_schema = table.db if table and table.db else raw_ident
+                    if dropped_db == self._conn._database and dropped_schema == self._conn._logical_schema:
+                        self._reset_schema(dropped_db, allow_public=dropped_schema != "PUBLIC")
         elif (
             cmd == "CREATE"
             and isinstance(transformed, exp.Command)

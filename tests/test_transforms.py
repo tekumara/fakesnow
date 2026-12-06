@@ -14,6 +14,7 @@ from fakesnow.transforms import (
     array_size,
     create_clone,
     create_database,
+    current_database_schema,
     date_trunc_date,
     dateadd_date_cast,
     dateadd_string_literal_timestamp_cast,
@@ -1248,4 +1249,13 @@ def test_numeric_agg_implicit_cast() -> None:
         .sql()
         == 'SELECT STDDEV_SAMP(TRY_CAST(amount AS DOUBLE)) AS "STDDEV_SAMP(AMOUNT)", '
         'VARIANCE_POP(TRY_CAST(amount AS DOUBLE)) AS "VARIANCE_POP(AMOUNT)" FROM t'
+    )
+
+
+def test_current_database_schema_unset() -> None:
+    assert (
+        sqlglot.parse_one("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()", read="snowflake")
+        .transform(lambda e: current_database_schema(e, database_set=False, schema_set=False))
+        .sql(dialect="duckdb")
+        == 'SELECT CAST(NULL AS TEXT) AS "current_database()", CAST(NULL AS TEXT) AS "current_schema()"'
     )

@@ -279,17 +279,30 @@ def current_version(expression: Expr) -> Expr:
     return expression
 
 
-def current_database_schema(expression: Expr) -> Expr:
+def current_database_schema(
+    expression: Expr,
+    *,
+    database_set: bool = True,
+    schema_set: bool = True,
+) -> Expr:
     """Decode Plane-16 PUA identifiers returned by DuckDB's current_database()/current_schema()."""
 
-    if isinstance(expression, (exp.CurrentDatabase, exp.CurrentSchema)):
-        fn = "current_database()" if isinstance(expression, exp.CurrentDatabase) else "current_schema()"
-        decoded = sqlglot.parse_one(sql_decode(fn), read="duckdb")
-        if isinstance(expression.parent, exp.Select):
-            return exp.Alias(this=decoded, alias=exp.Identifier(this=fn, quoted=True))
-        return decoded
+    if isinstance(expression, exp.CurrentDatabase):
+        fn = "current_database()"
+        is_set = database_set
+    elif isinstance(expression, exp.CurrentSchema):
+        fn = "current_schema()"
+        is_set = schema_set
+    else:
+        return expression
 
-    return expression
+    # DuckDB returns 'memory'/'main' when no database/schema is active; Snowflake returns NULL.
+    value: Expr = (
+        sqlglot.parse_one(sql_decode(fn), read="duckdb") if is_set else exp.cast(exp.Null(), exp.DataType.Type.VARCHAR)
+    )
+    if isinstance(expression.parent, exp.Select):
+        return exp.Alias(this=value, alias=exp.Identifier(this=fn, quoted=True))
+    return value
 
 
 # TODO: move this into a Dialect as a transpilation

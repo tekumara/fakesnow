@@ -289,6 +289,7 @@ def test_connection_database_and_schema_properties_decode_quoted_names(_fakesnow
             cur.execute('CREATE DATABASE "other_db"')
             cur.execute('USE DATABASE "other_db"')
             assert conn.database == "other_db"
+            assert conn.schema == "PUBLIC"
 
 
 def test_drop_current_quoted_schema_clears_connection_schema(_fakesnow: None) -> None:

@@ -615,6 +615,43 @@ def test_schema_drop(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("drop schema jaffles")
 
 
+def test_drop_current_schema_falls_back_to_public(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db2")
+        cur.execute("USE DATABASE db2")
+        cur.execute("CREATE SCHEMA s1")
+        assert conn.schema == "S1"
+
+        cur.execute("DROP SCHEMA s1")
+        assert conn.schema == "PUBLIC"
+        assert cur.execute("SELECT CURRENT_SCHEMA()").fetchall() == [("PUBLIC",)]
+
+
+def test_drop_public_schema_clears_current_schema(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db2")
+        cur.execute("USE DATABASE db2")
+        cur.execute("DROP SCHEMA PUBLIC")
+        assert conn.schema is None
+        assert cur.execute("SELECT CURRENT_SCHEMA()").fetchall() == [(None,)]
+
+        with pytest.raises(ProgrammingError) as excinfo:
+            cur.execute("CREATE TABLE t (id INT)")
+        assert excinfo.value.errno == 90106
+
+
+def test_drop_other_database_same_schema_keeps_current_schema(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute("CREATE DATABASE db2")
+        cur.execute("CREATE SCHEMA db2.schema1")
+        cur.execute("USE SCHEMA db1.schema1")
+
+        cur.execute("DROP SCHEMA db2.schema1")
+        assert conn.database == "DB1"
+        assert conn.schema == "SCHEMA1"
+        assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB1", "SCHEMA1")]
+
+
 def test_select_from_values(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor(snowflake.connector.cursor.DictCursor) as cur:
         cur.execute("select * from values ('Amsterdam', 1), ('London', 2)")
