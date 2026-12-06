@@ -2,6 +2,42 @@
 
 # Changelog
 
+## [0.14.0](https://github.com/tekumara/fakesnow/compare/v0.13.2...v0.14.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* auto-create PUBLIC schema and reset current schema like Snowflake
+
+### Features
+
+* enforce case-sensitive quoted identifiers ([#524](https://github.com/tekumara/fakesnow/issues/524)) ([2d88fc7](https://github.com/tekumara/fakesnow/commit/2d88fc7bf26a3ff9eed07081286e6c5dde6cc32a))
+* **server:** support Arrow and JSON result format selection per client ([1b1bb1c](https://github.com/tekumara/fakesnow/commit/1b1bb1c6c08337c3bbe937411c658cff994ccb12))
+* **server:** support Node.js connector which expects JSON results ([#519](https://github.com/tekumara/fakesnow/issues/519)) ([bdebe9b](https://github.com/tekumara/fakesnow/commit/bdebe9b1c869366c1d550df2cd015b49dcb3c581))
+* support SHOW INDEXES and report keys in DESCRIBE TABLE ([#523](https://github.com/tekumara/fakesnow/issues/523)) ([c0bd175](https://github.com/tekumara/fakesnow/commit/c0bd1752612e9bae94f5f3b528658105ac08ae5b))
+
+
+### Bug Fixes
+
+* auto-create PUBLIC schema and reset current schema like Snowflake ([a785201](https://github.com/tekumara/fakesnow/commit/a7852016219306798a55b83c229a53d556efd3e0))
+* DATE_TRUNC and TRUNC on a DATE return a DATE ([#471](https://github.com/tekumara/fakesnow/issues/471)) ([a1f4fed](https://github.com/tekumara/fakesnow/commit/a1f4fede9adc7e1b1321970bfbaf4b81fa2ab538))
+* format the target zone's offset in TZH:TZM after CONVERT_TIMEZONE ([#521](https://github.com/tekumara/fakesnow/issues/521)) ([13bee98](https://github.com/tekumara/fakesnow/commit/13bee98e9cf13ee8cf91211c7b7d9e4c40822f2c))
+* **server:** format JSON rowset booleans as 1/0 ([ea3b55c](https://github.com/tekumara/fakesnow/commit/ea3b55cedbd3cf9a667739977467cd2a109e4d5c))
+* **server:** include default output format parameters in query responses ([1a97a92](https://github.com/tekumara/fakesnow/commit/1a97a92c9a51e6161c50380c3012e99ba44453f2))
+* **server:** return JSON for describeOnly queries on Node.js sessions ([12d4a6c](https://github.com/tekumara/fakesnow/commit/12d4a6c463cd7c1797279db470d5f67110162187))
+
+
+### Chores
+
+* **deps-dev:** bump the pip group with 2 updates ([#517](https://github.com/tekumara/fakesnow/issues/517)) ([2f3da05](https://github.com/tekumara/fakesnow/commit/2f3da05b4ab7735128d18df1cfd688b2f30e3325))
+* **deps:** update duckdb requirement from ~=2.0.0 to ~=2.0.1 ([#518](https://github.com/tekumara/fakesnow/issues/518)) ([88fbd5a](https://github.com/tekumara/fakesnow/commit/88fbd5a9ce1efea0a569b63df7beb756822d430a))
+
+
+### Code Refactoring
+
+* register all internal macros in _fs_global ([a1e5f20](https://github.com/tekumara/fakesnow/commit/a1e5f207a61cf51d3df28b839fb5a34e64da1db6))
+* **server:** simplify query_result_response ([da76a4d](https://github.com/tekumara/fakesnow/commit/da76a4d502e51c69ffd840d41bb41182a2f617b6))
+
 ## [0.13.2](https://github.com/tekumara/fakesnow/compare/v0.13.1...v0.13.2) (2026-11-30)
 
 
