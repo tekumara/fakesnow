@@ -428,6 +428,57 @@ def test_error_not_implemented(cur: snowflake.connector.cursor.SnowflakeCursor):
     )
 
 
+def test_error_not_null(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (a int not null)")
+
+    with pytest.raises(snowflake.connector.errors.IntegrityError) as excinfo:
+        cur.execute("insert into example values (null)")
+
+    assert excinfo.value.errno == 100072
+    assert excinfo.value.sqlstate == "22000"
+    assert excinfo.value.raw_msg == (
+        "DML operation to table EXAMPLE failed on column A with error: NULL result in a non-nullable column"
+    )
+
+
+def test_error_not_null_on_update(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (id int, a int not null)")
+    cur.execute("insert into example values (1, 1)")
+
+    with pytest.raises(snowflake.connector.errors.IntegrityError) as excinfo:
+        cur.execute("update example set a = null")
+
+    assert excinfo.value.errno == 100072
+
+
+def test_error_duplicate_unique_key(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # snowflake enforces unique keys on hybrid tables only
+    cur.execute("create hybrid table example (id int primary key, code varchar unique)")
+    cur.execute("insert into example values (1, 'a')")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("insert into example values (2, 'a')")
+
+    assert excinfo.value.errno == 200006
+    assert excinfo.value.sqlstate == "22000"
+    assert (
+        excinfo.value.raw_msg == 'The duplicate key value violates unique constraint "SYS_INDEX_EXAMPLE_UNIQUE_CODE".'
+    )
+
+
+def test_error_duplicate_primary_key(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # snowflake enforces primary keys on hybrid tables only
+    cur.execute("create hybrid table example (id int primary key, code varchar)")
+    cur.execute("insert into example values (1, 'a')")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("insert into example values (1, 'b')")
+
+    assert excinfo.value.errno == 200001
+    assert excinfo.value.sqlstate == "22000"
+    assert excinfo.value.raw_msg == "A primary key already exists."
+
+
 def test_floats_are_64bit(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create or replace table example (f float, f4 float4, f8 float8, d double, r real)")
     cur.execute("insert into example values (1.23, 1.23, 1.23, 1.23, 1.23)")
