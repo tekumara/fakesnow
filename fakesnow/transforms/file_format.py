@@ -66,20 +66,23 @@ def create_file_format(
     options = {"TYPE": format_type, **defaults, **options}
     options_json = json.dumps(options).replace("'", "''")
 
+    name_sql, catalog_sql, schema_sql = (
+        exp.Literal.string(value).sql(dialect="duckdb") for value in (format_name, catalog, schema)
+    )
     guard = (
         ""
         if replace
         else f"""
         WHERE NOT EXISTS (
             SELECT 1 FROM _fs_global._fs_information_schema._fs_file_formats
-            WHERE name = '{format_name}' AND database_name = '{catalog}' AND schema_name = '{schema}'
+            WHERE name = {name_sql} AND database_name = {catalog_sql} AND schema_name = {schema_sql}
         )"""
     )
     insert_sql = f"""
         INSERT {"OR REPLACE" if replace else ""} INTO _fs_global._fs_information_schema._fs_file_formats
         (created_on, name, database_name, schema_name, type, options, comment)
         SELECT
-            '{now}', '{format_name}', '{catalog}', '{schema}', '{format_type}', '{options_json}', '{comment}'
+            '{now}', {name_sql}, {catalog_sql}, {schema_sql}, '{format_type}', '{options_json}', '{comment}'
         {guard}
         """
     transformed = sqlglot.parse_one(insert_sql, read="duckdb")
