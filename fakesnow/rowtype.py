@@ -2,8 +2,7 @@ import re
 from collections.abc import Iterable
 from typing import TypedDict
 
-# Connector 5 re-exports this for backwards compatibility, but does not mark it public for type checkers.
-from snowflake.connector.constants import FIELD_ID_TO_NAME  # pyright: ignore[reportPrivateImportUsage]
+from snowflake.connector.constants import FIELD_ID_TO_NAME
 from snowflake.connector.cursor import ResultMetadata
 
 from fakesnow.expr import decode_ident
