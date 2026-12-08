@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from duckdb import DuckDBPyConnection
+from snowflake.connector.errors import ProgrammingError
 
 from fakesnow.conn import FakeSnowflakeConnection
 from fakesnow.expr import encode_ident
@@ -118,7 +120,7 @@ def write_pandas(
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
     duck_target = _qualify(table_name, database, schema, _duck_ident)
-    count = _insert_df(conn._duck_conn, df, duck_target, _duck_ident)  # noqa: SLF001
+    count = _insert_df(conn._duck_conn, df, duck_target, quote_identifiers)  # noqa: SLF001
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
@@ -127,13 +129,28 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
+def _display(name: str) -> str:
+    """A name as Snowflake shows it in an error, quoted unless it's a valid unquoted name."""
+    return name if re.fullmatch(r"[A-Z_][A-Z0-9_$]*", name) else f'"{name}"'
+
+
 def _insert_df(
     duck_conn: DuckDBPyConnection,
     df: pd.DataFrame,
     table_name: str,
-    fmt_ident: Callable[[str], str],
+    quote_identifiers: bool,
 ) -> int:
     import pandas as pd
+
+    # the connector's COPY INTO names each column, so as on Snowflake a column the table doesn't have, even one whose
+    # name differs only in case, is an invalid identifier
+    names = [str(col) if quote_identifiers else str(col).upper() for col in df.columns]
+    table_columns = {row[0] for row in duck_conn.execute(f"DESCRIBE {table_name}").fetchall()}
+    for name in names:
+        if encode_ident(name) not in table_columns:
+            raise ProgrammingError(
+                msg=f"SQL compilation error:\ninvalid identifier '{_display(name)}'", errno=904, sqlstate="42000"
+            )
 
     # Objects in dataframes are written as parquet structs, and snowflake loads parquet structs as json strings.
     # Whereas duckdb analyses a dataframe see https://duckdb.org/docs/api/python/data_ingestion.html#pandas-dataframes--object-columns
@@ -159,7 +176,7 @@ def _insert_df(
         # don't jsonify string
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
-    escaped_cols = ",".join(fmt_ident(str(col)) for col in df.columns.to_list())
+    escaped_cols = ",".join(f'"{encode_ident(name)}"' if quote_identifiers else name for name in names)
     duck_conn.execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM df")
 
     return duck_conn.fetchall()[0][0]
