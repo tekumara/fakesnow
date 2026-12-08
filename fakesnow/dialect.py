@@ -1,4 +1,4 @@
-"""Parse Snowflake SQL with Snowflake-compatible syntax errors."""
+"""Parse Snowflake SQL with Snowflake-compatible syntax errors, and generate DuckDB SQL."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ from typing import Any, ClassVar
 
 import snowflake.connector.errors
 import sqlglot
-from sqlglot import Expr
+from sqlglot import Expr, exp
+from sqlglot.dialects.duckdb import DuckDB
 from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
 from sqlglot.trie import new_trie
@@ -23,6 +24,50 @@ class _Snowflake(Snowflake):
             "TERSE INDEXES": lambda self: self._parse_show_snowflake("INDEXES", terse=True),
         }
         SHOW_TRIE: ClassVar[dict[Any, Any]] = new_trie(tuple(k.split(" ")) for k in SHOW_PARSERS)
+
+
+# Snowflake rejects these as unquoted names, and so does DuckDB unless sqlglot quotes them.
+SNOWFLAKE_RESERVED_NAMES = {
+    "all",
+    "any",
+    "by",
+    "check",
+    "column",
+    "create",
+    "group",
+    "ilike",
+    "in",
+    "is",
+    "null",
+    "order",
+    "qualify",
+    "some",
+    "table",
+    "tablesample",
+    "to",
+    "unique",
+}
+
+
+class FakesnowDuckDB(DuckDB):
+    """DuckDB, leaving unquoted the names Snowflake reserves so DuckDB rejects them too."""
+
+    class Generator(DuckDB.Generator):
+        RESERVED_KEYWORDS = DuckDB.Generator.RESERVED_KEYWORDS - SNOWFLAKE_RESERVED_NAMES
+
+
+def duckdb_dialect(expression: Expr) -> type[DuckDB]:
+    """The dialect to generate a Snowflake statement's DuckDB SQL with.
+
+    A statement with IDENTIFIER() keeps sqlglot's DuckDB dialect, which quotes these words, as IDENTIFIER()'s text
+    is a name, never SQL, by the time it's generated, eg: after MERGE splits the statement.
+    """
+    if any(
+        isinstance(e, exp.DynamicIdentifier) or (isinstance(e, exp.Anonymous) and e.name.upper() == "IDENTIFIER")
+        for e in expression.walk()
+    ):
+        return DuckDB
+    return FakesnowDuckDB
 
 
 def parse(command: str) -> list[Expr | None]:

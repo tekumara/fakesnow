@@ -19,6 +19,7 @@ from duckdb import DuckDBPyConnection, DuckDBPyRelation
 from snowflake.connector.cursor import ResultMetadata
 from snowflake.connector.result_batch import ResultBatch
 from sqlglot import Expr, exp
+from sqlglot.dialects.duckdb import DuckDB
 from sqlglot.errors import ParseError
 
 import fakesnow.checks as checks
@@ -26,7 +27,7 @@ import fakesnow.expr as expr
 import fakesnow.transforms as transforms
 from fakesnow import logger
 from fakesnow.copy_into import copy_into
-from fakesnow.dialect import parse_one, syntax_error
+from fakesnow.dialect import FakesnowDuckDB, duckdb_dialect, parse_one, syntax_error
 from fakesnow.params import MutableParams
 from fakesnow.rowtype import ColumnInfo, columns_as_rowtype, describe_as_result_metadata, rowtype_as_result_metadata
 from fakesnow.transforms import stage
@@ -241,12 +242,13 @@ class FakeSnowflakeCursor:
 
             expression = parse_one(command)
             self.check_db_and_schema(expression)
+            dialect = duckdb_dialect(expression)
 
             for statement in self._transform_explode(expression):
                 transformed = self._transform(statement, params)
                 # a statement split into several, eg: MERGE, keeps the placeholders in whichever
                 # part reads the source rows. duckdb rejects params for the parts without any.
-                self._execute(transformed, params if transformed.find(exp.Placeholder) else None)
+                self._execute(transformed, params if transformed.find(exp.Placeholder) else None, dialect)
 
             if not kwargs.get("server") and (put_stage_data := transformed.args.get("put_stage_data")):  # pyright: ignore[reportPossiblyUnboundVariable]
                 self._put_file(put_stage_data)
@@ -453,7 +455,9 @@ class FakeSnowflakeCursor:
         # Return original expression if no transform applied
         return [expression]
 
-    def _execute(self, transformed: Expr, params: MutableParams | None = None) -> None:
+    def _execute(
+        self, transformed: Expr, params: MutableParams | None = None, dialect: type[DuckDB] = FakesnowDuckDB
+    ) -> None:
         self._current_result = None
         self._arrow_table = None
         self._arrow_table_fetch_index = None
@@ -511,7 +515,7 @@ class FakeSnowflakeCursor:
         transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
         cmd = expr.key_command(transformed)
 
-        sql = transformed.sql(dialect="duckdb")
+        sql = transformed.sql(dialect=dialect)
 
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))
