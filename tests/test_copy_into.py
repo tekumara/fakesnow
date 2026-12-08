@@ -908,6 +908,20 @@ def test_errors_parquet(dcur: snowflake.connector.cursor.DictCursor, s3_client: 
     )
 
 
+def test_copy_parquet_transform_field_name_with_space(
+    cur: snowflake.connector.cursor.SnowflakeCursor, s3_client: S3Client
+) -> None:
+    bucket = upload_file(s3_client, pd.DataFrame({"my col": [7]}).to_parquet(), key="foo.parquet")
+    cur.execute("CREATE TABLE target (x INT)")
+    cur.execute(f"CREATE STAGE source_stage URL='s3://{bucket}/'")
+    cur.execute(
+        """COPY INTO target FROM (SELECT $1:"my col"::INT FROM @source_stage)
+        FILES=('foo.parquet') FILE_FORMAT=(TYPE=PARQUET)"""
+    )
+    cur.execute("SELECT x FROM target")
+    assert cur.fetchall() == [(7,)]
+
+
 def test_copy_parquet_match_by_column_name(dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client) -> None:
     """Test COPY INTO with MATCH_BY_COLUMN_NAME for parquet files.
 
