@@ -309,6 +309,48 @@ def test_write_pandas_db_schema(conn: snowflake.connector.SnowflakeConnection):
         assert cur.fetchall() == [(1, "Jenny", None), (2, "Jasper", None)]
 
 
+def test_write_pandas_temporary_table(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create temporary table example (ID int)")
+
+        df = pd.DataFrame({"ID": [7]})
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE")
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == [(7,)]
+
+
+def test_write_pandas_temporary_table_shadows_permanent(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create table example (ID int)")
+        cur.execute("create temporary table example (ID int)")
+
+        df = pd.DataFrame({"ID": [7]})
+        snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE")
+
+        cur.execute("select * from example")
+        assert cur.fetchall() == [(7,)]
+        # dropping the temporary table reveals the permanent one, which is unchanged
+        cur.execute("drop table example")
+        cur.execute("select * from example")
+        assert cur.fetchall() == []
+
+
+def test_write_pandas_temporary_table_already_quoted_names(conn: snowflake.connector.SnowflakeConnection):
+    with conn.cursor() as cur:
+        cur.execute("create schema schema2")
+        cur.execute("create temporary table schema2.example (ID int)")
+
+        df = pd.DataFrame({"ID": [7]})
+        # without quote_identifiers the names are used as given, quotes and all
+        snowflake.connector.pandas_tools.write_pandas(
+            conn, df, '"EXAMPLE"', schema='"SCHEMA2"', quote_identifiers=False
+        )
+
+        cur.execute("select * from schema2.example")
+        assert cur.fetchall() == [(7,)]
+
+
 def test_write_pandas_overwrite(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute("create table customers (ID int, FIRST_NAME varchar)")
