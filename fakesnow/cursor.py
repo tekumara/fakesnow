@@ -659,10 +659,12 @@ class FakeSnowflakeCursor:
 
         elif format_name := transformed.args.get("create_file_format_name"):
             assert affected_count is not None
+            # a quoted file format name can contain single quotes
+            escaped_name = format_name.replace("'", "''")
             if affected_count > 0:
-                result_sql = SQL_CREATED_FILE_FORMAT.substitute(name=format_name)
+                result_sql = SQL_CREATED_FILE_FORMAT.substitute(name=escaped_name)
             elif transformed.args.get("create_file_format_if_not_exists"):
-                result_sql = SQL_OBJECT_EXISTS.substitute(name=format_name)
+                result_sql = SQL_OBJECT_EXISTS.substitute(name=escaped_name)
             else:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"SQL compilation error:\nObject '{format_name}' already exists.",

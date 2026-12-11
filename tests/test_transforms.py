@@ -14,6 +14,7 @@ from fakesnow.transforms import (
     array_size,
     create_clone,
     create_database,
+    create_file_format,
     date_trunc_date,
     dateadd_date_cast,
     dateadd_string_literal_timestamp_cast,
@@ -1249,3 +1250,12 @@ def test_numeric_agg_implicit_cast() -> None:
         == 'SELECT STDDEV_SAMP(TRY_CAST(amount AS DOUBLE)) AS "STDDEV_SAMP(AMOUNT)", '
         'VARIANCE_POP(TRY_CAST(amount AS DOUBLE)) AS "VARIANCE_POP(AMOUNT)" FROM t'
     )
+
+
+def test_create_file_format_escapes_single_quotes_in_qualified_identifiers() -> None:
+    transformed = parse_one("""CREATE FILE FORMAT "db'1"."sch'1"."o'brien" TYPE = CSV""").transform(
+        lambda e: create_file_format(e, "DB1", "SCHEMA1")
+    )
+    sql = transformed.sql(dialect="duckdb")
+    assert "'o''brien', 'db''1', 'sch''1'" in sql
+    assert "name = 'o''brien' AND database_name = 'db''1' AND schema_name = 'sch''1'" in sql

@@ -51,6 +51,22 @@ def test_create_file_format_fully_qualified(dcur: snowflake.connector.cursor.Sno
     assert dcur.fetchall() == [{"status": "File format MY_FMT successfully created."}]
 
 
+def test_create_file_format_quoted_name_with_single_quote(dcur: snowflake.connector.cursor.SnowflakeCursor):
+    dcur.execute("""create file format "o'brien" type = csv""")
+    assert dcur.fetchall() == [{"status": "File format o'brien successfully created."}]
+
+    dcur.execute("SHOW FILE FORMATS")
+    assert [row["name"] for row in cast(list[dict], dcur.fetchall())] == ["o'brien"]
+
+
+def test_create_file_format_if_not_exists_quoted_name_with_single_quote(
+    dcur: snowflake.connector.cursor.SnowflakeCursor,
+):
+    dcur.execute("""create file format "o'brien" type = csv""")
+    dcur.execute("""create file format if not exists "o'brien" type = json""")
+    assert dcur.fetchall() == [{"status": "o'brien already exists, statement succeeded."}]
+
+
 def test_show_file_formats_metadata(dcur: snowflake.connector.cursor.SnowflakeCursor):
     dcur.execute('CREATE FILE FORMAT "My Format" TYPE=CSV')
 
