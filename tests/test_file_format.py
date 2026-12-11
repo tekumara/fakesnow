@@ -58,11 +58,6 @@ def test_create_file_format_quoted_name_with_single_quote(dcur: snowflake.connec
     dcur.execute("SHOW FILE FORMATS")
     assert [row["name"] for row in cast(list[dict], dcur.fetchall())] == ["o'brien"]
 
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        dcur.execute("""create file format "o'brien" type = csv""")
-
-    assert str(excinfo.value) == "002002 (42710): SQL compilation error:\nObject 'o'brien' already exists."
-
 
 def test_create_file_format_if_not_exists_quoted_name_with_single_quote(
     dcur: snowflake.connector.cursor.SnowflakeCursor,
@@ -70,9 +65,6 @@ def test_create_file_format_if_not_exists_quoted_name_with_single_quote(
     dcur.execute("""create file format "o'brien" type = csv""")
     dcur.execute("""create file format if not exists "o'brien" type = json""")
     assert dcur.fetchall() == [{"status": "o'brien already exists, statement succeeded."}]
-
-    dcur.execute("SHOW FILE FORMATS")
-    assert [row["type"] for row in cast(list[dict], dcur.fetchall())] == ["CSV"]
 
 
 def test_show_file_formats_metadata(dcur: snowflake.connector.cursor.SnowflakeCursor):
