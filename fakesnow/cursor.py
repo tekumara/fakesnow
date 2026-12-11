@@ -51,16 +51,6 @@ except ModuleNotFoundError as e:  # Connector 4.x
 
 SCHEMA_UNSET = "schema_unset"
 SQL_SUCCESS = "SELECT 'Statement executed successfully.' as 'status'"
-SQL_CREATED_DATABASE = Template("SELECT 'Database ${name} successfully created.' as 'status'")
-SQL_CREATED_SEQUENCE = Template("SELECT 'Sequence ${name} successfully created.' as 'status'")
-SQL_CREATED_SCHEMA = Template("SELECT 'Schema ${name} successfully created.' as 'status'")
-SQL_CREATED_SECRET = Template("SELECT 'Secret ${name} successfully created.' as 'status'")
-SQL_CREATED_TABLE = Template("SELECT 'Table ${name} successfully created.' as 'status'")
-SQL_CREATED_VIEW = Template("SELECT 'View ${name} successfully created.' as 'status'")
-SQL_CREATED_STAGE = Template("SELECT 'Stage area ${name} successfully created.' as status")
-SQL_OBJECT_EXISTS = Template("SELECT '${name} already exists, statement succeeded.' as status")
-SQL_CREATED_FILE_FORMAT = Template("SELECT 'File format ${name} successfully created.' as status")
-SQL_DROPPED = Template("SELECT '${name} successfully dropped.' as 'status'")
 SQL_INSERTED_ROWS = Template("SELECT ${count} as 'number of rows inserted'")
 SQL_UPDATED_ROWS = Template("SELECT ${count} as 'number of rows updated', 0 as 'number of multi-joined rows updated'")
 SQL_DELETED_ROWS = Template("SELECT ${count} as 'number of rows deleted'")
@@ -70,6 +60,10 @@ SQL_COPY_ROWS = Template(
     "NULL as first_error, NULL as first_error_line, NULL as first_error_character, "
     "NULL as first_error_column_name"
 )
+
+
+def _status_sql(message: str) -> str:
+    return f"SELECT {exp.Literal.string(message).sql(dialect='duckdb')} AS status"
 
 
 # The result columns snowflake reports when asked to describe a statement without running it.
@@ -642,14 +636,14 @@ class FakeSnowflakeCursor:
 
         elif create_db_name := transformed.args.get("create_db_name"):
             self._conn._init_database(create_db_name)
-            result_sql = SQL_CREATED_DATABASE.substitute(name=expr.decode_ident(create_db_name))
+            result_sql = _status_sql(f"Database {expr.decode_ident(create_db_name)} successfully created.")
 
         elif stage_name := transformed.args.get("create_stage_name"):
             affected_count = _affected_count(result)
             if affected_count > 0:
-                result_sql = SQL_CREATED_STAGE.substitute(name=stage_name)
+                result_sql = _status_sql(f"Stage area {stage_name} successfully created.")
             elif transformed.args.get("create_stage_if_not_exists"):
-                result_sql = SQL_OBJECT_EXISTS.substitute(name=stage_name)
+                result_sql = _status_sql(f"{stage_name} already exists, statement succeeded.")
             else:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"SQL compilation error:\nObject '{stage_name}' already exists.",
@@ -659,12 +653,10 @@ class FakeSnowflakeCursor:
 
         elif format_name := transformed.args.get("create_file_format_name"):
             assert affected_count is not None
-            # a quoted file format name can contain single quotes
-            escaped_name = format_name.replace("'", "''")
             if affected_count > 0:
-                result_sql = SQL_CREATED_FILE_FORMAT.substitute(name=escaped_name)
+                result_sql = _status_sql(f"File format {format_name} successfully created.")
             elif transformed.args.get("create_file_format_if_not_exists"):
-                result_sql = SQL_OBJECT_EXISTS.substitute(name=escaped_name)
+                result_sql = _status_sql(f"{format_name} already exists, statement succeeded.")
             else:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"SQL compilation error:\nObject '{format_name}' already exists.",
@@ -709,22 +701,22 @@ class FakeSnowflakeCursor:
                 self._conn.database_set = True
                 self._conn._schema = schema
                 self._conn.schema_set = True
-                result_sql = SQL_CREATED_SCHEMA.substitute(name=ident)
+                result_sql = _status_sql(f"Schema {ident} successfully created.")
 
             elif cmd == "CREATE SEQUENCE" and ident:
-                result_sql = SQL_CREATED_SEQUENCE.substitute(name=ident)
+                result_sql = _status_sql(f"Sequence {ident} successfully created.")
 
             elif cmd == "CREATE TABLE" and ident:
-                result_sql = SQL_CREATED_TABLE.substitute(name=ident)
+                result_sql = _status_sql(f"Table {ident} successfully created.")
 
             elif cmd.startswith("ALTER") and ident:
                 result_sql = SQL_SUCCESS
 
             elif cmd == "CREATE VIEW" and ident:
-                result_sql = SQL_CREATED_VIEW.substitute(name=ident)
+                result_sql = _status_sql(f"View {ident} successfully created.")
 
             elif cmd.startswith("DROP") and ident:
-                result_sql = SQL_DROPPED.substitute(name=ident)
+                result_sql = _status_sql(f"{ident} successfully dropped.")
 
                 # if dropping the current database/schema then reset conn metadata
                 if cmd == "DROP DATABASE" and raw_ident == self._conn._database:
@@ -748,7 +740,7 @@ class FakeSnowflakeCursor:
         ):
             match = re.search(r"SECRET\s+(\w+)\s*\(", transformed.expression, re.IGNORECASE)
             secret_name = match[1].upper() if match else "UNKNOWN"
-            result_sql = SQL_CREATED_SECRET.substitute(name=secret_name)
+            result_sql = _status_sql(f"Secret {secret_name} successfully created.")
 
         if result_sql:
             logger.log_sql(result_sql)
