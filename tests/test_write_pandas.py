@@ -253,6 +253,27 @@ def test_write_pandas_partial_columns(conn: snowflake.connector.SnowflakeConnect
         assert cur.fetchall() == [(1, "Jenny", None), (2, "Jasper", None)]
 
 
+@pytest.mark.parametrize(
+    ("table_column", "df_column", "quote_identifiers", "shown"),
+    [("ID", "id", True, '"id"'), ("id", "ID", True, "ID"), ("id", "id", False, "ID")],
+)
+def test_write_pandas_column_case_mismatch(
+    conn: snowflake.connector.SnowflakeConnection,
+    table_column: str,
+    df_column: str,
+    quote_identifiers: bool,
+    shown: str,
+):
+    with conn.cursor() as cur:
+        cur.execute(f'create table example ("{table_column}" int)')
+
+        df = pd.DataFrame({df_column: [1]})
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            snowflake.connector.pandas_tools.write_pandas(conn, df, "EXAMPLE", quote_identifiers=quote_identifiers)
+        assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
+        assert f"invalid identifier '{shown}'" in str(excinfo.value)
+
+
 def test_write_pandas_dict_as_varchar(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute("create or replace table example (vc varchar, o object)")
