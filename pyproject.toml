@@ -5,7 +5,7 @@ version = "0.14.0"
 readme = "README.md"
 license = { file = "LICENSE" }
 classifiers = ["License :: OSI Approved :: MIT License"]
-keywords = ["snowflake", "snowflakedb", "fake", "local", "mock", "testing"]
+keywords = ["snowflake", "snowflakedb", "emulator", "fake", "local", "mock", "testing"]
 requires-python = ">=3.11"
 dependencies = [
     "duckdb~=2.0.1",
