@@ -143,6 +143,18 @@ def test_create_stage_qmark_quoted(_fakesnow: None):
         assert dcur.fetchall() == [{"status": "Stage area stage1 successfully created."}]
 
 
+def test_create_stage_quoted_name_status(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("""CREATE STAGE "o'brien stage" """)
+    assert dcur.fetchall() == [{"status": "Stage area o'brien stage successfully created."}]
+
+
+def test_create_stage_url_with_single_quote(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("CREATE STAGE stage1 URL='s3://bucket/it''s/'")
+
+    dcur.execute("SHOW STAGES")
+    assert [r["url"] for r in dcur.fetchall()] == ["s3://bucket/it's/"]
+
+
 def test_put_list(dcur: snowflake.connector.cursor.DictCursor) -> None:
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".csv") as temp_file:
         data = "1,2\n"
@@ -303,6 +315,21 @@ def test_list_stage_with_trailing_comment(
     dcur.execute(f"CREATE STAGE {stage_name}")
     dcur.execute(f"LIST {reference} {comment}")
     assert dcur.fetchall() == []
+
+
+def test_list_quoted_stage_name_with_single_quote(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("""CREATE STAGE "o'brien stage" """)
+    dcur.execute("""LIST '@"o''brien stage"'""")
+    assert dcur.fetchall() == []
+
+
+def test_list_stage_name_resembling_sql_does_not_exist(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("CREATE STAGE stage1")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("""LIST '@"x'' OR ''1''=''1"'""")
+
+    assert excinfo.value.errno == 2003
 
 
 def test_list_requires_stage_reference(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
