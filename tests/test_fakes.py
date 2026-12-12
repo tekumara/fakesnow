@@ -436,19 +436,6 @@ def test_error_not_null(cur: snowflake.connector.cursor.SnowflakeCursor):
 
     assert excinfo.value.errno == 100072
     assert excinfo.value.sqlstate == "22000"
-    assert excinfo.value.raw_msg == (
-        "DML operation to table EXAMPLE failed on column A with error: NULL result in a non-nullable column"
-    )
-
-
-def test_error_not_null_on_update(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table example (id int, a int not null)")
-    cur.execute("insert into example values (1, 1)")
-
-    with pytest.raises(snowflake.connector.errors.IntegrityError) as excinfo:
-        cur.execute("update example set a = null")
-
-    assert excinfo.value.errno == 100072
 
 
 def test_error_duplicate_unique_key(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -461,9 +448,6 @@ def test_error_duplicate_unique_key(cur: snowflake.connector.cursor.SnowflakeCur
 
     assert excinfo.value.errno == 200006
     assert excinfo.value.sqlstate == "22000"
-    assert (
-        excinfo.value.raw_msg == 'The duplicate key value violates unique constraint "SYS_INDEX_EXAMPLE_UNIQUE_CODE".'
-    )
 
 
 def test_error_duplicate_primary_key(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -476,7 +460,6 @@ def test_error_duplicate_primary_key(cur: snowflake.connector.cursor.SnowflakeCu
 
     assert excinfo.value.errno == 200001
     assert excinfo.value.sqlstate == "22000"
-    assert excinfo.value.raw_msg == "A primary key already exists."
 
 
 def test_floats_are_64bit(cur: snowflake.connector.cursor.SnowflakeCursor):

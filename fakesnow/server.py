@@ -225,11 +225,7 @@ async def _query_request(request: Request, session: ServerSession) -> JSONRespon
         metadata = QueryResultMetadata(type_id, batch_rowcount if batch is not None else None)
         response = query_result_response(session, sfqid, cached, metadata)
 
-    except (
-        snowflake.connector.errors.ProgrammingError,
-        snowflake.connector.errors.OperationalError,
-        snowflake.connector.errors.IntegrityError,
-    ) as e:
+    except snowflake.connector.errors.DatabaseError as e:
         logger.info(f"{sql_text=} {type(e).__name__} {e}")
         code = f"{e.errno:06d}"
         return JSONResponse(

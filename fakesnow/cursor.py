@@ -98,36 +98,6 @@ class CachedQueryResult:
         return columns_as_rowtype(self.columns)
 
 
-_NOT_NULL_FAILED = re.compile(r"NOT NULL constraint failed: (?:.+\.)?(?P<column>[^.]+)$")
-_DUPLICATE_UNIQUE = re.compile(r'Duplicate key "(?P<columns>[^:]+):.*" violates unique constraint')
-
-
-def _constraint_error(msg: str, transformed: Expr) -> snowflake.connector.errors.DatabaseError:
-    """Raise a DuckDB constraint violation as the error Snowflake reports for it."""
-    msg = msg.split("\n")[0]
-    table = (t := transformed.find(exp.Table)) and t.name
-    if m := _NOT_NULL_FAILED.search(msg):
-        # the connector raises IntegrityError for this vendor code, see VENDOR_CODE_TO_EXCEPTION
-        return snowflake.connector.errors.IntegrityError(
-            msg=f"DML operation to table {table} failed on column {m['column']} "
-            "with error: NULL result in a non-nullable column",
-            errno=100072,
-            sqlstate="22000",
-        )
-    if "violates primary key constraint" in msg:
-        # Snowflake only enforces primary keys on hybrid tables
-        return snowflake.connector.errors.ProgrammingError(
-            msg="A primary key already exists.", errno=200001, sqlstate="22000"
-        )
-    if m := _DUPLICATE_UNIQUE.search(msg):
-        # Snowflake only enforces unique keys on hybrid tables, where an inline UNIQUE's index is named like this
-        index = f"SYS_INDEX_{table}_UNIQUE_{'_'.join(c.strip() for c in m['columns'].split(','))}"
-        return snowflake.connector.errors.ProgrammingError(
-            msg=f'The duplicate key value violates unique constraint "{index}".', errno=200006, sqlstate="22000"
-        )
-    return snowflake.connector.errors.ProgrammingError(msg=msg, errno=100000, sqlstate="22000")
-
-
 class FakeSnowflakeCursor:
     def __init__(
         self,
@@ -642,7 +612,18 @@ class FakeSnowflakeCursor:
             msg = cast(str, e.args[0]).split("\n")[0]
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=100035, sqlstate="22007") from e
         except duckdb.ConstraintException as e:
-            raise _constraint_error(cast(str, e.args[0]), transformed) from e
+            # message content may differ from Snowflake
+            msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
+            if "NOT NULL constraint failed" in msg:
+                # the connector raises IntegrityError for this vendor code, see VENDOR_CODE_TO_EXCEPTION
+                raise snowflake.connector.errors.IntegrityError(msg=msg, errno=100072, sqlstate="22000") from e
+            if "violates primary key constraint" in msg:
+                errno = 200001
+            elif "violates unique constraint" in msg:
+                errno = 200006
+            else:
+                errno = 100000
+            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate="22000") from e
 
         if isinstance(transformed, exp.Transaction):
             self._conn._in_transaction = True
