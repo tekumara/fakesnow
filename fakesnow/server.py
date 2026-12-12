@@ -28,8 +28,9 @@ from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor, QueryResultM
 from fakesnow.dialect import parse_one
 from fakesnow.fakes import FakeSnowflakeConnection
 from fakesnow.instance import FakeSnow
+from fakesnow.json_rows import to_json_rows
 from fakesnow.rowtype import ColumnInfo, describe_as_rowtype
-from fakesnow.sql_api import SqlApi, to_json_rows
+from fakesnow.sql_api import SqlApi
 from fakesnow.statement_type import DML_TYPE_IDS, statement_type_id
 from fakesnow.transforms import SERVER_VERSION, stage
 

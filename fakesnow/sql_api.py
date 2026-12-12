@@ -6,17 +6,13 @@ import asyncio
 import gzip
 import json
 import logging
-import math
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import date
-from decimal import Decimal
 from typing import Any
 from urllib.parse import urlencode
 
-import pyarrow as pa
 import snowflake.connector.errors
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -27,7 +23,7 @@ from fakesnow.converter import from_binding
 from fakesnow.dialect import parse
 from fakesnow.fakes import FakeSnowflakeConnection
 from fakesnow.instance import FakeSnow
-from fakesnow.rowtype import ColumnInfo
+from fakesnow.json_rows import to_json_rows
 
 logger = logging.getLogger("fakesnow.sql_api")
 
@@ -35,7 +31,6 @@ logger = logging.getLogger("fakesnow.sql_api")
 PARTITION_ROWS = 10_000
 SYNC_WAIT_SECONDS = 45
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
-_UNITS_PER_SECOND = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
 
 
 @dataclass
@@ -332,37 +327,3 @@ class SqlApi:
 
 def _json_bytes(value: dict[str, Any]) -> bytes:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-
-
-def to_json_rows(
-    table: pa.Table, rowtype: list[ColumnInfo], nullable: bool = True, *, bool_as_int: bool = False
-) -> list[list[str | None]]:
-    """Format rows as Snowflake's JSON result format, ie: every value as a string."""
-    columns = [column.to_pylist() for column in table.columns]
-    result: list[list[str | None]] = []
-    for index in range(table.num_rows):
-        row: list[str | None] = []
-        for column, values, info in zip(table.columns, columns, rowtype, strict=True):
-            value = values[index]
-            if value is None:
-                row.append(None if nullable else "null")
-            elif info["type"] == "boolean":
-                row.append(("1" if value else "0") if bool_as_int else str(value).lower())
-            elif info["type"] == "binary":
-                row.append(value.hex().upper())
-            elif info["type"] == "date":
-                row.append(str((value - date(1970, 1, 1)).days))
-            elif info["type"] in {"time", "timestamp_ntz", "timestamp_ltz", "timestamp_tz"}:
-                scalar = column[index]
-                seconds = Decimal(scalar.value) / _UNITS_PER_SECOND[scalar.type.unit]
-                formatted = f"{seconds:.9f}"
-                row.append(f"{formatted} 1440" if info["type"] == "timestamp_tz" else formatted)
-            elif info["type"] in {"variant", "object", "array"}:
-                row.append(json.dumps(json.loads(value), indent=2, ensure_ascii=False))
-            elif info["type"] == "real" and math.isnan(value):
-                # Python str(nan) is "nan", whereas Snowflake JSON uses "NaN" (required by JDBC Double.parseDouble).
-                row.append("NaN")
-            else:
-                row.append(str(value))
-        result.append(row)
-    return result
