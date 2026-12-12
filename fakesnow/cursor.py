@@ -611,6 +611,19 @@ class FakeSnowflakeCursor:
             # snowflake reports this as an error rather than failing, message content may differ.
             msg = cast(str, e.args[0]).split("\n")[0]
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=100035, sqlstate="22007") from e
+        except duckdb.ConstraintException as e:
+            # message content may differ from Snowflake
+            msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
+            if "NOT NULL constraint failed" in msg:
+                # the connector raises IntegrityError for this vendor code, see VENDOR_CODE_TO_EXCEPTION
+                raise snowflake.connector.errors.IntegrityError(msg=msg, errno=100072, sqlstate="22000") from e
+            if "violates primary key constraint" in msg:
+                errno = 200001
+            elif "violates unique constraint" in msg:
+                errno = 200006
+            else:
+                errno = 100000
+            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate="22000") from e
 
         if isinstance(transformed, exp.Transaction):
             self._conn._in_transaction = True
