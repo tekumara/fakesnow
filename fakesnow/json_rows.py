@@ -4,6 +4,7 @@ import json
 import math
 from datetime import date
 from decimal import Decimal
+from typing import Any
 
 import pyarrow as pa
 
@@ -31,7 +32,7 @@ def to_json_rows(
             elif info["type"] == "date":
                 row.append(str((value - date(1970, 1, 1)).days))
             elif info["type"] in {"time", "timestamp_ntz", "timestamp_ltz", "timestamp_tz"}:
-                scalar = column[index]
+                scalar: Any = column[index]
                 seconds = Decimal(scalar.value) / _UNITS_PER_SECOND[scalar.type.unit]
                 formatted = f"{seconds:.9f}"
                 row.append(f"{formatted} 1440" if info["type"] == "timestamp_tz" else formatted)

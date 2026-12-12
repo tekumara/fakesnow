@@ -46,7 +46,7 @@ try:  # Connector 5.x
 except ModuleNotFoundError as e:  # Connector 4.x
     if e.name not in {"snowflake.connector._internal", "snowflake.connector._internal.binding_converters"}:
         raise
-    _Converter = importlib.import_module("snowflake.connector.converter").SnowflakeConverter
+    _Converter = importlib.import_module("snowflake.connector.converter").SnowflakeConverter  # ty: ignore[missing-attribute]
 
 
 SCHEMA_UNSET = "schema_unset"
@@ -242,7 +242,7 @@ class FakeSnowflakeCursor:
                 # part reads the source rows. duckdb rejects params for the parts without any.
                 self._execute(transformed, params if transformed.find(exp.Placeholder) else None)
 
-            if not kwargs.get("server") and (put_stage_data := transformed.args.get("put_stage_data")):  # pyright: ignore[reportPossiblyUnboundVariable]
+            if not kwargs.get("server") and (put_stage_data := transformed.args.get("put_stage_data")):
                 self._put_file(put_stage_data)
 
             return self
@@ -765,7 +765,7 @@ class FakeSnowflakeCursor:
         if transformed.args.get("merge_counts"):
             # a merge returns a count per operation, but snowflake reports their total as the
             # rows affected, not the single row those counts are in
-            affected_count = int(sum(c[0].as_py() for c in result.columns))
+            affected_count = int(sum(cast(pyarrow.Scalar, c[0]).as_py() for c in result.columns))
         rowcount = affected_count if affected_count is not None else result.num_rows
         self._store_result(CachedQueryResult(result, rowcount, columns, transformed))
 
@@ -802,7 +802,9 @@ class FakeSnowflakeCursor:
                 assert self._current_result is not None
                 affected_count = (affected_count or 0) + self._current_result.rowcount
                 if kwargs.get("server") or isinstance(transformed, (exp.Insert, exp.MultitableInserts)):
-                    counts = [int(column[0].as_py()) for column in self._current_result.table.columns]
+                    counts = [
+                        int(cast(pyarrow.Scalar, column[0]).as_py()) for column in self._current_result.table.columns
+                    ]
                     batch_counts = (
                         counts
                         if batch_counts is None
@@ -945,10 +947,10 @@ def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tu
 
 def _affected_count(table: pyarrow.Table | None) -> int:
     assert table is not None
-    return table.column(0)[0].as_py()
+    return cast(pyarrow.Scalar, table.column(0)[0]).as_py()
 
 
 def _first_row(table: pyarrow.Table | None) -> tuple | None:
     if table is None or table.num_rows == 0:
         return None
-    return tuple(column[0].as_py() for column in table.columns)
+    return tuple(cast(pyarrow.Scalar, column[0]).as_py() for column in table.columns)

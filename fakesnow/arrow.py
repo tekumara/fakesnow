@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import cast
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -60,7 +62,7 @@ def to_sf(table: pa.Table, rowtype: list[ColumnInfo]) -> pa.Table:
             return timestamp_to_sf_struct(col)
         elif pa.types.is_time(col.type):
             # as nanoseconds
-            return pc.multiply(col.cast(pa.int64()), 1000)
+            return cast(pa.ChunkedArray, pc.multiply(col.cast(pa.int64()), 1000))
         elif pa.types.is_null(col.type):
             # Snowflake returns untyped NULL results as TEXT.
             return col.cast(pa.string())
@@ -80,7 +82,7 @@ def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray) -> pa.Array:
         raise ValueError(f"Expected TimestampArray, got {type(ts)}")
 
     # Round to seconds, ie: strip subseconds
-    tsa_without_us = pc.floor_temporal(ts, unit="second")
+    tsa_without_us = cast(pa.Array, pc.floor_temporal(ts, unit="second"))
     epoch = pc.divide(tsa_without_us.cast(pa.int64()), 1_000_000)
 
     # Calculate fractional part as nanoseconds

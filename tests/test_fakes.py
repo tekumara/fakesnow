@@ -1,5 +1,4 @@
 # ruff: noqa: E501
-# pyright: reportOptionalMemberAccess=false, reportOptionalSubscript=false
 
 from __future__ import annotations
 
@@ -297,6 +296,7 @@ def test_date_trunc_date(cur: snowflake.connector.cursor.SnowflakeCursor, part: 
     # tests/integ/scala/test_function_suite.py::test_date_trunc.
     cur.execute(f"select date_trunc('{part}', mydate) from (select '2024-05-09'::date as mydate)")
     assert cur.fetchall() == [(expected,)]
+    assert cur.description
     assert cur.description[0].type_code == 3  # DATE
 
 
@@ -309,12 +309,14 @@ def test_date_trunc_timestamp(cur: snowflake.connector.cursor.SnowflakeCursor, p
         f"select date_trunc('{part}', mytimestamp) from (select '2024-05-09 08:50:57.891'::timestamp_ntz as mytimestamp)"
     )
     assert cur.fetchall() == [(expected,)]
+    assert cur.description
     assert cur.description[0].type_code == 8  # TIMESTAMP_NTZ
 
 
 def test_date_trunc_date_null(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select date_trunc('month', NULL::date)")
     assert cur.fetchall() == [(None,)]
+    assert cur.description
     assert cur.description[0].type_code == 3  # DATE
 
 
@@ -323,6 +325,7 @@ def test_date_trunc_untyped_null(cur: snowflake.connector.cursor.SnowflakeCursor
     # An untyped NULL isn't a DATE; Snowflake describes the result as TEXT.
     cur.execute(f"select {sql} as d")
     assert cur.fetchall() == [(None,)]
+    assert cur.description
     assert cur.description[0].name == "D"
     assert cur.description[0].type_code == 2  # TEXT
 
@@ -351,6 +354,7 @@ def test_date_trunc_star_replace(cur: snowflake.connector.cursor.SnowflakeCursor
 )
 def test_date_trunc_column_name(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str):
     cur.execute(f"select {sql} from (select '2024-05-09'::date as d)")
+    assert cur.description
     assert cur.description[0].name == sql.upper()
 
 
@@ -363,12 +367,14 @@ def test_date_trunc_untyped_null_distinct_columns(cur: snowflake.connector.curso
 def test_date_trunc_untyped_null_coalesce(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select coalesce(date_trunc('month', NULL), '2024-05-09'::date) as d")
     assert cur.fetchall() == [(datetime.date(2024, 5, 9),)]
+    assert cur.description
     assert cur.description[0].type_code == 3  # DATE
 
 
 def test_date_trunc_date_nested(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select date_trunc('year', date_trunc('month', d)) from (select '2024-05-09'::date as d)")
     assert cur.fetchall() == [(datetime.date(2024, 1, 1),)]
+    assert cur.description
     assert cur.description[0].type_code == 3  # DATE
 
 
@@ -385,6 +391,7 @@ def test_date_trunc_date_no_database():
         assert row is not None
         truncated, today = row
         assert truncated == today.replace(day=1)
+        assert cur.description
         assert cur.description[0].type_code == 3  # DATE
 
 
@@ -473,11 +480,11 @@ def test_floats_are_64bit(cur: snowflake.connector.cursor.SnowflakeCursor):
 def test_haversine(cur: snowflake.connector.cursor.SnowflakeCursor):
     # San Francisco (37.7749, -122.4194) to Los Angeles (34.0522, -118.2437) ~ 559 km
     cur.execute("SELECT ROUND(HAVERSINE(37.7749, -122.4194, 34.0522, -118.2437), 0)")
-    assert cur.fetchone()[0] == 559.0
+    assert cur.fetchone() == (559.0,)
 
     # same point -> 0 km
     cur.execute("SELECT HAVERSINE(0, 0, 0, 0)")
-    assert cur.fetchone()[0] == 0.0
+    assert cur.fetchone() == (0.0,)
 
 
 def test_hex_decode_binary(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -488,11 +495,11 @@ def test_hex_decode_binary(cur: snowflake.connector.cursor.SnowflakeCursor):
 
 def test_hex_string(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("SELECT x'48656C6C6F'")
-    assert cur.fetchone()[0] == bytearray(b"Hello")
+    assert cur.fetchone() == (bytearray(b"Hello"),)
 
     # binary parameters are converted to X'...' literals
     cur.execute("SELECT %s", (b"Hello",))
-    assert cur.fetchone()[0] == bytearray(b"Hello")
+    assert cur.fetchone() == (bytearray(b"Hello"),)
 
 
 def test_identifier(cur: snowflake.connector.cursor.SnowflakeCursor):

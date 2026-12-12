@@ -528,7 +528,7 @@ def show_sequences(expression: Expr, current_database: str | None, current_schem
     table = expression.find(exp.Table)
 
     if scope_kind == "DATABASE":
-        catalog = (table and table.name) or current_database
+        catalog = (table.name if table else None) or current_database
         schema = None
     elif scope_kind == "SCHEMA" and table:
         catalog = table.db or current_database
@@ -602,7 +602,7 @@ def show_stages(expression: Expr, current_database: str | None, current_schema: 
     table = expression.find(exp.Table)
 
     if scope_kind == "DATABASE":
-        catalog = (table and table.name) or current_database
+        catalog = (table.name if table else None) or current_database
         schema = None
     elif scope_kind == "SCHEMA" and table:
         catalog = table.db or current_database
@@ -731,7 +731,7 @@ def show_tables_etc(expression: Expr, current_database: str | None, current_sche
     table = expression.find(exp.Table)
 
     if scope_kind == "DATABASE":
-        catalog = (table and table.name) or current_database
+        catalog = (table.name if table else None) or current_database
         schema = None
     elif scope_kind == "SCHEMA" and table:
         catalog = table.db or current_database

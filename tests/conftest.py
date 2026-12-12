@@ -1,6 +1,5 @@
 import os
 from collections.abc import Iterator
-from typing import cast
 
 import boto3
 import pytest
@@ -39,7 +38,7 @@ def dcur(conn: snowflake.connector.SnowflakeConnection) -> Iterator[snowflake.co
     Yield a snowflake cursor once per session.
     """
     with conn.cursor(snowflake.connector.cursor.DictCursor) as cur:
-        yield cast(snowflake.connector.cursor.DictCursor, cur)
+        yield cur
 
 
 @pytest.fixture
@@ -91,7 +90,7 @@ def sdcur(
     sconn: snowflake.connector.SnowflakeConnection,
 ) -> Iterator[snowflake.connector.cursor.DictCursor]:
     with sconn.cursor(snowflake.connector.cursor.DictCursor) as cur:
-        yield cast(snowflake.connector.cursor.DictCursor, cur)
+        yield cur
 
 
 @pytest.fixture()

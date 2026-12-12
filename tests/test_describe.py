@@ -1,5 +1,4 @@
 # ruff: noqa: E501
-# pyright: reportOptionalMemberAccess=false
 
 import pytest
 import snowflake.connector

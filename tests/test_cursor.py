@@ -28,7 +28,7 @@ def test_binding_pyformat(conn: snowflake.connector.SnowflakeConnection):
 
 
 def test_binding_qmark(_fakesnow: None):
-    snowflake.connector.paramstyle = "qmark"
+    snowflake.connector.paramstyle = "qmark"  # ty: ignore[invalid-assignment]
 
     with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
         cur.execute("create table customers (ID int, FIRST_NAME varchar, ACTIVE boolean)")

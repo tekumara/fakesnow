@@ -1,7 +1,7 @@
 MAKEFLAGS += --warn-undefined-variables
 SHELL = /bin/bash -o pipefail
 .DEFAULT_GOAL := help
-.PHONY: help .uv .sync clean install check format pyright test dist hooks install-hooks
+.PHONY: help .uv .sync clean install check format ty test dist hooks install-hooks
 
 ## display help message
 help:
@@ -26,12 +26,12 @@ check: export SKIP=test
 check: hooks
 
 ## format and lint
-format: export SKIP=pyright,test
+format: export SKIP=ty,test
 format: hooks
 
-## pyright type check
-pyright:
-	PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run pyright
+## ty type check
+ty:
+	uv run ty check
 
 ## run tests
 test:
