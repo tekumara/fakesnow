@@ -2,6 +2,34 @@
 
 # Changelog
 
+## [0.14.1](https://github.com/tekumara/fakesnow/compare/v0.14.0...v0.14.1) (2026-12-12)
+
+
+### Features
+
+* add COPY INTO support for quoted parquet fields ([#536](https://github.com/tekumara/fakesnow/issues/536)) ([ab2a305](https://github.com/tekumara/fakesnow/commit/ab2a3059341d345b0f0705661a2885f2ca322d53))
+
+
+### Bug Fixes
+
+* escape quoted file format, schema and database names in file format SQL ([#527](https://github.com/tekumara/fakesnow/issues/527)) ([3ad4f34](https://github.com/tekumara/fakesnow/commit/3ad4f3431eb6ad4df58c96235c81c6e333a8f87b))
+* escape quoted names and URLs in stage SQL ([#467](https://github.com/tekumara/fakesnow/issues/467)) ([80ae50c](https://github.com/tekumara/fakesnow/commit/80ae50c59531efb509be7cf4762c5ed1c1c763e3))
+* format NaN floats as "NaN" in JSON results ([0d9d0cb](https://github.com/tekumara/fakesnow/commit/0d9d0cb04dd1d31142aed5f67cbdafe9e8e97e2a)), closes [#533](https://github.com/tekumara/fakesnow/issues/533)
+* report constraint violations as Snowflake errors ([#537](https://github.com/tekumara/fakesnow/issues/537)) ([78fc8a4](https://github.com/tekumara/fakesnow/commit/78fc8a4b1637a0c3718fb6d4f81fb885013dee7a))
+* resolve temporary tables and quoted names in write_pandas ([#468](https://github.com/tekumara/fakesnow/issues/468)) ([05092f3](https://github.com/tekumara/fakesnow/commit/05092f3023921cdd5a37e00d5db0f4bad3ef11d7))
+
+
+### Chores
+
+* **deps:** update sqlglot to 30.40.0 ([a80b8b4](https://github.com/tekumara/fakesnow/commit/a80b8b4dce7733708227ab2b9873d5a3c749ac29))
+* remove obsolete Pyright ignore ([19512e5](https://github.com/tekumara/fakesnow/commit/19512e54815ac533344d23966aefe45895196c5a))
+
+
+### Code Refactoring
+
+* escape all DDL status messages via _status_sql helper ([af5c5ca](https://github.com/tekumara/fakesnow/commit/af5c5cae92ab4847044f67344c8c4bec1a865035))
+* extract to_json_rows into fakesnow.json_rows ([d058403](https://github.com/tekumara/fakesnow/commit/d058403689532be3002ddfdb7f4dc730f4558e3e))
+
 ## [0.14.0](https://github.com/tekumara/fakesnow/compare/v0.13.2...v0.14.0) (2026-12-06)
 
 
