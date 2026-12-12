@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import json
 import struct
+import uuid
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-from duckdb import DuckDBPyConnection
-
 from fakesnow.conn import FakeSnowflakeConnection
-from fakesnow.expr import encode_ident
 
 if TYPE_CHECKING:
     # don't require pandas or numpy at import time
@@ -72,10 +70,6 @@ def _is_time(dtype: np.dtype | pd.api.extensions.ExtensionDtype) -> bool:
     return isinstance(dtype, pd.ArrowDtype) and pa.types.is_time(dtype.pyarrow_dtype)
 
 
-def _qualify(name: str, database: str | None, schema: str | None, fmt: Callable[[str], str]) -> str:
-    return ".".join(fmt(part) for part in (database, schema, name) if part)
-
-
 def write_pandas(
     conn: FakeSnowflakeConnection,
     df: pd.DataFrame,
@@ -97,10 +91,7 @@ def write_pandas(
     def _sf_ident(ident: str) -> str:
         return f'"{ident}"' if quote_identifiers else ident
 
-    def _duck_ident(ident: str) -> str:
-        return f'"{encode_ident(ident)}"' if quote_identifiers else ident.upper()
-
-    name = _qualify(table_name, database, schema, _sf_ident)
+    name = ".".join(_sf_ident(part) for part in (database, schema, table_name) if part)
 
     if auto_create_table:
         cols = [
@@ -117,8 +108,7 @@ def write_pandas(
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    duck_target = _qualify(table_name, database, schema, _duck_ident)
-    count = _insert_df(conn._duck_conn, df, duck_target, _duck_ident)  # noqa: SLF001
+    count = _insert_df(conn, df, name, _sf_ident)
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
@@ -128,7 +118,7 @@ def write_pandas(
 
 
 def _insert_df(
-    duck_conn: DuckDBPyConnection,
+    conn: FakeSnowflakeConnection,
     df: pd.DataFrame,
     table_name: str,
     fmt_ident: Callable[[str], str],
@@ -160,6 +150,12 @@ def _insert_df(
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
     escaped_cols = ",".join(fmt_ident(str(col)) for col in df.columns.to_list())
-    duck_conn.execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM df")
-
-    return duck_conn.fetchall()[0][0]
+    df_view = f"_FS_DF_{uuid.uuid4().hex.upper()}"
+    conn._duck_conn.register(df_view, df)  # noqa: SLF001
+    try:
+        cur = conn.cursor().execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM temp.main.{df_view}")
+        row = cur.fetchone()
+        assert row is not None
+        return row[0]
+    finally:
+        conn._duck_conn.unregister(df_view)  # noqa: SLF001
