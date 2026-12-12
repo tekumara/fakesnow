@@ -2,16 +2,11 @@ from __future__ import annotations
 
 import json
 import struct
+import uuid
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-import sqlglot
-from duckdb import DuckDBPyConnection
-from sqlglot import exp
-
-from fakesnow.catalog_store import TEMP_CATALOG, TEMP_SCHEMA
 from fakesnow.conn import FakeSnowflakeConnection
-from fakesnow.expr import encode_ident
 
 if TYPE_CHECKING:
     # don't require pandas or numpy at import time
@@ -75,10 +70,6 @@ def _is_time(dtype: np.dtype | pd.api.extensions.ExtensionDtype) -> bool:
     return isinstance(dtype, pd.ArrowDtype) and pa.types.is_time(dtype.pyarrow_dtype)
 
 
-def _qualify(name: str, database: str | None, schema: str | None, fmt: Callable[[str], str]) -> str:
-    return ".".join(fmt(part) for part in (database, schema, name) if part)
-
-
 def write_pandas(
     conn: FakeSnowflakeConnection,
     df: pd.DataFrame,
@@ -100,10 +91,7 @@ def write_pandas(
     def _sf_ident(ident: str) -> str:
         return f'"{ident}"' if quote_identifiers else ident
 
-    def _duck_ident(ident: str) -> str:
-        return f'"{encode_ident(ident)}"' if quote_identifiers else ident.upper()
-
-    name = _qualify(table_name, database, schema, _sf_ident)
+    name = ".".join(_sf_ident(part) for part in (database, schema, table_name) if part)
 
     if auto_create_table:
         cols = [
@@ -120,16 +108,7 @@ def write_pandas(
         # overwrite truncates the existing table before loading
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    duck_target = _qualify(table_name, database, schema, _duck_ident)
-    # as in Snowflake, a temporary table shadows a permanent one of the same name. Names that aren't non-empty strings,
-    # and a database without a schema, drop out of or change the qualified name, so those are left to DuckDB as given.
-    if (
-        table_name is not None
-        and all(isinstance(part, str) and part for part in (table_name, database, schema) if part is not None)
-        and (schema or database is None)
-    ):
-        duck_target = _temporary_table(conn, duck_target) or duck_target
-    count = _insert_df(conn._duck_conn, df, duck_target, _duck_ident)  # noqa: SLF001
+    count = _insert_df(conn, df, name, _sf_ident)
 
     # mocks https://docs.snowflake.com/en/sql-reference/sql/copy-into-table.html#output
     mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
@@ -138,40 +117,8 @@ def write_pandas(
     return (True, len(mock_copy_results), count, mock_copy_results)
 
 
-def _temporary_table(conn: FakeSnowflakeConnection, duck_target: str) -> str | None:
-    """The DuckDB name of the temporary table at exactly the database, schema and table duck_target names, if any."""
-    try:
-        table = sqlglot.parse_one(duck_target, into=exp.Table, dialect="duckdb")
-    except (sqlglot.ParseError, sqlglot.TokenError):
-        return None
-    args = {key: value for key, value in table.args.items() if value is not None and value != []}
-    # DuckDB reads only a plain name of non-empty parts, with no clause such as AT (...), as parsed here, and only if it
-    # reads back unchanged
-    if (
-        table.sql(dialect="duckdb") != duck_target
-        or not args.keys() <= {"catalog", "db", "this"}
-        or not all(isinstance(part, exp.Identifier) and part.name for part in args.values())
-    ):
-        return None
-    database, schema, name = (
-        (part.name if part.quoted else part.name.upper()) if (part := args.get(key)) else None
-        for key in ("catalog", "db", "this")
-    )
-    database = database or conn._database  # noqa: SLF001
-    schema = schema or conn._logical_schema  # noqa: SLF001
-    if (
-        database
-        and schema
-        and name
-        and (temp := conn.catalog.resolve_qualified(database, schema, name))
-        and temp.kind == "TABLE"
-    ):
-        return f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{temp.physical_name}"
-    return None
-
-
 def _insert_df(
-    duck_conn: DuckDBPyConnection,
+    conn: FakeSnowflakeConnection,
     df: pd.DataFrame,
     table_name: str,
     fmt_ident: Callable[[str], str],
@@ -203,6 +150,12 @@ def _insert_df(
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
     escaped_cols = ",".join(fmt_ident(str(col)) for col in df.columns.to_list())
-    duck_conn.execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM df")
-
-    return duck_conn.fetchall()[0][0]
+    df_view = f"_FS_DF_{uuid.uuid4().hex.upper()}"
+    conn._duck_conn.register(df_view, df)  # noqa: SLF001
+    try:
+        cur = conn.cursor().execute(f"INSERT INTO {table_name}({escaped_cols}) SELECT * FROM temp.main.{df_view}")
+        row = cur.fetchone()
+        assert row is not None
+        return row[0]
+    finally:
+        conn._duck_conn.unregister(df_view)  # noqa: SLF001
