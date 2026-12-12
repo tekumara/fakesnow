@@ -6,6 +6,7 @@ import asyncio
 import gzip
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -358,6 +359,9 @@ def to_json_rows(
                 row.append(f"{formatted} 1440" if info["type"] == "timestamp_tz" else formatted)
             elif info["type"] in {"variant", "object", "array"}:
                 row.append(json.dumps(json.loads(value), indent=2, ensure_ascii=False))
+            elif info["type"] == "real" and math.isnan(value):
+                # Python str(nan) is "nan", whereas Snowflake JSON uses "NaN" (required by JDBC Double.parseDouble).
+                row.append("NaN")
             else:
                 row.append(str(value))
         result.append(row)
