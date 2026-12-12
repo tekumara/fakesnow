@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -596,7 +596,7 @@ def temporary_table_stage_sessions(
         path = tmp_path / "data.csv"
         path.write_text("1,2\n")
         first.execute(f"PUT 'file://{path}' @%session_stage_table AUTO_COMPRESS=FALSE")
-        yield cast(snowflake.connector.cursor.DictCursor, first), cast(snowflake.connector.cursor.DictCursor, second)
+        yield first, second
 
 
 def test_list_temporary_table_stage_is_session_isolated(
@@ -863,7 +863,7 @@ def test_errors(dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client
 def test_errors_abort_statement(_fakesnow: None) -> None:
     with (
         snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
-        cast(snowflake.connector.cursor.DictCursor, conn.cursor(snowflake.connector.cursor.DictCursor)) as dcur,
+        conn.cursor(snowflake.connector.cursor.DictCursor) as dcur,
     ):
         create_table(dcur)
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
@@ -1355,8 +1355,8 @@ def test_copy_temp_table_load_history_is_session_isolated(_fakesnow: None, tmp_p
     with (
         snowflake.connector.connect(database="db1", schema="schema1") as conn1,
         snowflake.connector.connect(database="db1", schema="schema1") as conn2,
-        cast(snowflake.connector.cursor.DictCursor, conn1.cursor(snowflake.connector.cursor.DictCursor)) as cur1,
-        cast(snowflake.connector.cursor.DictCursor, conn2.cursor(snowflake.connector.cursor.DictCursor)) as cur2,
+        conn1.cursor(snowflake.connector.cursor.DictCursor) as cur1,
+        conn2.cursor(snowflake.connector.cursor.DictCursor) as cur2,
     ):
         cur1.execute("CREATE STAGE shared_temp_load_stage")
         cur1.execute(f"PUT 'file://{path}' @shared_temp_load_stage AUTO_COMPRESS=FALSE")

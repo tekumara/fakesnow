@@ -5,7 +5,7 @@ import importlib
 import os
 import sys
 import unittest.mock as mock
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 
 import snowflake.connector
@@ -22,7 +22,7 @@ def patch(
     create_schema_on_connect: bool = True,
     db_path: str | os.PathLike | None = None,
     nop_regexes: list[str] | None = None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Patch snowflake targets with fakes.
 
     The standard targets are:
@@ -44,7 +44,7 @@ def patch(
             Defaults to None.
 
     Yields:
-        Iterator[None]: None.
+        Generator[None]: None.
     """
 
     # don't allow re-patching because the keys in the fake_fns dict will point to the fakes, and so we
@@ -96,7 +96,7 @@ def patch(
 @contextmanager
 def server(
     port: int | None = None, host: str = "127.0.0.1", session_parameters: dict[str, str | int | bool] | None = None
-) -> Iterator[dict]:
+) -> Generator[dict]:
     """Start a fake snowflake server in a separate thread and yield connection kwargs.
 
     Args:
@@ -104,7 +104,7 @@ def server(
         host (str): Host to run the server on. Defaults to "127.0.0.1".
 
     Yields:
-        Iterator[dict]: Connection parameters for the fake snowflake server.
+        Generator[dict]: Connection parameters for the fake snowflake server.
     """
     import socket
     import threading

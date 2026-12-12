@@ -20,9 +20,9 @@ repos:
         language: system
         types: [python]
         require_serial: true
-      - id: pyright
-        name: pyright
-        entry: uv run pyright
+      - id: ty
+        name: ty
+        entry: uv run ty check
         # run on all files to catch type errors that affect unchanged files
         pass_filenames: false
         language: system

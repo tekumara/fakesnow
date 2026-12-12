@@ -221,17 +221,19 @@ def _params(
     current_database: str | None = None,
     current_schema: str | None = None,
 ) -> CopyParams:
-    kwargs = {}
+    files: list[str] = []
+    file_format: FileTypeHandler | None = None
     force = False
     purge = False
     on_error = "ABORT_STATEMENT"
+    match_by_column_name = MatchByColumnName.NONE
 
     cparams = CopyParams()
     for param in cast(list[exp.CopyParameter], expr.args.get("params", [])):
         assert isinstance(param.this, exp.Var), f"{param.this.__class__} is not a Var"
         var = param.this.name.upper()
         if var == "FILE_FORMAT":
-            if kwargs.get("file_format"):
+            if file_format:
                 raise ValueError(cparams)
 
             options = parse_options(param.expressions)
@@ -246,17 +248,17 @@ def _params(
             # Snowflake defaults to CSV when FILE_FORMAT omits TYPE.
             var_type = str(options.get("TYPE", "CSV")).upper()
             if var_type == "CSV":
-                kwargs["file_format"] = handle_csv(options)
+                file_format = handle_csv(options)
             elif var_type == "PARQUET":
-                kwargs["file_format"] = ReadParquet()
+                file_format = ReadParquet()
             elif var_type == "JSON":
-                kwargs["file_format"] = ReadJSON()
+                file_format = ReadJSON()
             else:
                 raise NotImplementedError(f"{var_type} FILE_FORMAT")
         elif var == "FORCE":
             force = True
         elif var == "FILES":
-            kwargs["files"] = [lit.name for lit in param.find_all(exp.Literal)]
+            files = [lit.name for lit in param.find_all(exp.Literal)]
         elif var == "PURGE":
             purge = True
         elif var == "ON_ERROR":
@@ -273,7 +275,7 @@ def _params(
             if isinstance(param.expression, exp.Var):
                 value = param.expression.name.upper()
                 try:
-                    kwargs["match_by_column_name"] = MatchByColumnName(value)
+                    match_by_column_name = MatchByColumnName(value)
                 except ValueError:
                     raise snowflake.connector.errors.ProgrammingError(
                         msg=f"SQL compilation error:\nInvalid value '{value}' for parameter MATCH_BY_COLUMN_NAME",
@@ -285,7 +287,14 @@ def _params(
         else:
             raise ValueError(f"Unknown copy parameter: {param.this}")
 
-    return CopyParams(force=force, purge=purge, on_error=on_error, **kwargs)
+    return CopyParams(
+        files=files,
+        file_format=file_format or ReadCSV(),
+        force=force,
+        purge=purge,
+        on_error=on_error,
+        match_by_column_name=match_by_column_name,
+    )
 
 
 def _from_source(expr: exp.Copy) -> str:
@@ -600,7 +609,6 @@ def handle_csv(options: dict[str, Any]) -> ReadCSV:
     )
 
 
-@dataclass
 class FileTypeHandler(Protocol):
     def read_expression(self, url: str) -> Expr: ...
 
