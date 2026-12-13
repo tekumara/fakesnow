@@ -196,6 +196,16 @@ def test_fetchall(conn: snowflake.connector.SnowflakeConnection):
         assert cur.fetchall() == []
 
 
+def test_fetch_duplicate_column_names(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select 1 as a, 2 as a")
+    assert cur.fetchall() == [(1, 2)]
+
+
+def test_fetchall_duplicate_column_names_dict(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("select 1 as a, 2 as a")
+    assert dcur.fetchall() == [{"A": 2}]
+
+
 def test_fetchone(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute("create table customers (ID int, FIRST_NAME varchar, LAST_NAME varchar)")
@@ -281,6 +291,13 @@ def test_get_result_batches(cur: snowflake.connector.cursor.SnowflakeCursor):
     rows = [row for batch in batches for row in batch]
     assert rows == [(1, "Jenny", "P"), (2, "Jasper", "M")]
     assert sum(batch.rowcount for batch in batches) == 2
+
+
+def test_get_result_batches_duplicate_column_names(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select 1 as a, 2 as a")
+    batches = cur.get_result_batches()
+    assert batches
+    assert [row for batch in batches for row in batch] == [(1, 2)]
 
 
 def test_get_result_batches_dict(dcur: snowflake.connector.cursor.DictCursor):

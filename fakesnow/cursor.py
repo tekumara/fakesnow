@@ -858,14 +858,14 @@ class FakeSnowflakeCursor:
         if self._arrow_table is None:
             # mimic snowflake python connector error type
             raise TypeError("No open result set")
-        tslice = self._arrow_table.slice(offset=self._arrow_table_fetch_index or 0, length=size).to_pylist()
+        tslice = self._arrow_table.slice(offset=self._arrow_table_fetch_index or 0, length=size)
 
         if self._arrow_table_fetch_index is None:
             self._arrow_table_fetch_index = size
         else:
             self._arrow_table_fetch_index += size
 
-        return tslice if self._use_dict_result else [tuple(d.values()) for d in tslice]
+        return tslice.to_pylist() if self._use_dict_result else list(_iter_arrow_tuples(tslice))
 
     def get_result_batches(self) -> list[ResultBatch] | None:
         if self._arrow_table is None:
@@ -919,7 +919,7 @@ class FakeResultBatch(ResultBatch):
         if self._use_dict_result:
             return iter(self._batch.to_pylist())
 
-        return iter(tuple(d.values()) for d in self._batch.to_pylist())
+        return _iter_arrow_tuples(self._batch)
 
     @property
     def rowcount(self) -> int:
@@ -954,3 +954,8 @@ def _first_row(table: pyarrow.Table | None) -> tuple | None:
     if table is None or table.num_rows == 0:
         return None
     return tuple(cast(pyarrow.Scalar, column[0]).as_py() for column in table.columns)
+
+
+def _iter_arrow_tuples(table: pyarrow.Table | pyarrow.RecordBatch) -> Iterator[tuple]:
+    # Read columns positionally; table.to_pylist() builds dicts and drops duplicate column names.
+    return zip(*(column.to_pylist() for column in table.columns), strict=True)
