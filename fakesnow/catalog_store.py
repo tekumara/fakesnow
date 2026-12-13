@@ -18,6 +18,7 @@ TEMP_SCHEMA = "main"
 TEMP_TABLE_PREFIX = "_fs_temp_tbl_"
 TEMP_CATALOG_TABLE = "_fs_temp_tables"
 TEMP_COLUMNS_EXT_TABLE = "_fs_temp_columns_ext"
+TEMP_CONSTRAINTS_TABLE = "_fs_temp_constraints"
 TEMP_LOAD_HISTORY_TABLE = "_fs_temp_load_history"
 TEMP_INFO_TABLES_VIEW = "_fs_temp_info_tables"
 TEMP_INFO_COLUMNS_VIEW = "_fs_temp_info_columns"
@@ -63,6 +64,14 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
     character_maximum_length INTEGER,
     character_octet_length INTEGER,
     PRIMARY KEY (temp_id, column_name)
+);
+
+CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE} (
+    temp_id VARCHAR NOT NULL,
+    constraint_type VARCHAR NOT NULL,
+    column_name VARCHAR NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (temp_id, constraint_type, column_name)
 );
 
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} (
@@ -152,6 +161,14 @@ JOIN duckdb_tables() t
 JOIN duckdb_schemas() s
   ON s.oid = r.owner_schema_oid;
 """
+
+
+class DeclaredConstraint(NamedTuple):
+    """A constraint declared on a table, which Snowflake records but does not enforce."""
+
+    constraint_type: Literal["PRIMARY KEY", "UNIQUE"]
+    column_name: str
+    position: int
 
 
 class LoadHistoryRecord(NamedTuple):
@@ -359,7 +376,7 @@ class TableMetadataStore:
         )
 
     def remove_temp_table(self, table: TempTable, *, drop_physical: bool) -> None:
-        for meta_table in (TEMP_CATALOG_TABLE, TEMP_COLUMNS_EXT_TABLE, TEMP_LOAD_HISTORY_TABLE):
+        for meta_table in (TEMP_CATALOG_TABLE, TEMP_COLUMNS_EXT_TABLE, TEMP_CONSTRAINTS_TABLE, TEMP_LOAD_HISTORY_TABLE):
             self._duck_conn.execute(
                 f"DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{meta_table} WHERE temp_id = ?",
                 [table.temp_id],
@@ -397,8 +414,62 @@ class TableMetadataStore:
             [target.database, target.schema, target.table],
         )
 
+    def delete_permanent_constraints(self, target: PermanentTable) -> None:
+        self._duck_conn.execute(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_constraints
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+            """,
+            [target.database, target.schema, target.table],
+        )
+
+    def rename_permanent_constraints(self, old: PermanentTable, new: PermanentTable) -> None:
+        if old.logical_name == new.logical_name:
+            return
+        self.delete_permanent_constraints(new)
+        self._duck_conn.execute(
+            """
+            UPDATE _fs_global._fs_information_schema._fs_constraints
+            SET ext_table_catalog = ?, ext_table_schema = ?, ext_table_name = ?
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+            """,
+            [new.database, new.schema, new.table, old.database, old.schema, old.table],
+        )
+
+    def write_constraints(self, target: ResolvedTable, constraints: Sequence[DeclaredConstraint]) -> None:
+        """Record constraints declared on a table, which Snowflake records but does not enforce."""
+        if not constraints:
+            return
+        if isinstance(target, TempTable):
+            self.ensure_initialized()
+            self._duck_conn.executemany(
+                f"""
+                INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
+                    (temp_id, constraint_type, column_name, position)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (temp_id, constraint_type, column_name) DO NOTHING
+                """,
+                [(target.temp_id, c.constraint_type, c.column_name, c.position) for c in constraints],
+            )
+            return
+        self._duck_conn.executemany(
+            """
+            INSERT INTO _fs_global._fs_information_schema._fs_constraints
+                (ext_table_catalog, ext_table_schema, ext_table_name, ext_constraint_type,
+                 ext_column_name, ext_position)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name,
+                         ext_constraint_type, ext_column_name) DO NOTHING
+            """,
+            [
+                (target.database, target.schema, target.table, c.constraint_type, c.column_name, c.position)
+                for c in constraints
+            ],
+        )
+
     def reset_permanent_table(self, target: PermanentTable) -> None:
         self.delete_permanent_column_ext(target)
+        self.delete_permanent_constraints(target)
         # A newly created table object has no load history.
         self._duck_conn.execute(
             f'DELETE FROM "{target.database}"._fs_information_schema._fs_load_history '
@@ -516,3 +587,31 @@ class TableMetadataStore:
             # Never interfere with an active or aborted transaction; stale rows are already
             # hidden from reads and views by the duckdb_schemas() OID join.
             pass
+
+
+def permanent_constraints_sql(catalog: str, schema: str, table: str) -> str:
+    """SQL selecting (col, pk, uq) for the constraints declared on a permanent table."""
+    return f"""
+    SELECT
+        {sql_decode("ext_column_name")} AS col,
+        bool_or(ext_constraint_type = 'PRIMARY KEY') AS pk,
+        bool_or(ext_constraint_type = 'UNIQUE') AS uq
+    FROM _fs_global._fs_information_schema._fs_constraints
+    WHERE ext_table_catalog = {exp.Literal.string(decode_ident(catalog)).sql(dialect="duckdb")}
+      AND ext_table_schema = {exp.Literal.string(decode_ident(schema)).sql(dialect="duckdb")}
+      AND ext_table_name = {exp.Literal.string(decode_ident(table)).sql(dialect="duckdb")}
+    GROUP BY col
+    """
+
+
+def temp_constraints_sql(temp_id: str) -> str:
+    """SQL selecting (col, pk, uq) for the constraints declared on a temporary table."""
+    return f"""
+    SELECT
+        {sql_decode("column_name")} AS col,
+        bool_or(constraint_type = 'PRIMARY KEY') AS pk,
+        bool_or(constraint_type = 'UNIQUE') AS uq
+    FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
+    WHERE temp_id = {exp.Literal.string(temp_id).sql(dialect="duckdb")}
+    GROUP BY col
+    """

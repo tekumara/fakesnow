@@ -10,6 +10,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
+from fakesnow.catalog_store import permanent_constraints_sql
 from fakesnow.expr import decode_ident, encode_ident, sql_decode
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.variables import Variables
@@ -333,7 +334,7 @@ def create_database(expression: Expr, db_path: Path | None = None) -> Expr:
 
 
 SQL_DESCRIBE_TABLE = Template(
-    f"""
+    """
 SELECT
     column_name AS "name",
     CASE WHEN data_type = 'NUMBER' THEN 'NUMBER(' || numeric_precision || ',' || numeric_scale || ')'
@@ -353,20 +354,9 @@ SELECT
     NULL::VARCHAR AS "comment",
     NULL::VARCHAR AS "policy name",
     NULL::JSON AS "privacy domain",
-FROM ${{source}}
-LEFT JOIN (
-    SELECT
-        {sql_decode("col")} AS col,
-        bool_or(constraint_type = 'PRIMARY KEY') AS pk,
-        bool_or(constraint_type = 'UNIQUE') AS uq
-    FROM duckdb_constraints(), UNNEST(constraint_column_names) AS u(col)
-    WHERE database_name = ${{constraint_catalog}}
-      AND schema_name = ${{constraint_schema}}
-      AND table_name = ${{constraint_table}}
-      AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
-    GROUP BY col
-) c ON c.col = column_name
-WHERE table_catalog = ${{catalog}} AND table_schema = ${{schema}} AND table_name = ${{table}}
+FROM ${source}
+LEFT JOIN (${constraints}) c ON lower(c.col) = lower(column_name)
+WHERE table_catalog = ${catalog} AND table_schema = ${schema} AND table_name = ${table}
 ORDER BY ordinal_position
 """
 )
@@ -378,17 +368,15 @@ def describe_table_sql(
     table: str,
     *,
     source: str = "_fs_information_schema._fs_columns",
-    constraint_target: tuple[str, str, str] | None = None,
+    constraint_source: str | None = None,
 ) -> str:
-    c_catalog, c_schema, c_table = constraint_target or (catalog or "", schema or "", table)
+    constraints = constraint_source or permanent_constraints_sql(catalog or "", schema or "", table)
     return SQL_DESCRIBE_TABLE.substitute(
         source=source,
+        constraints=constraints,
         catalog=exp.Literal.string(decode_ident(catalog or "")).sql(dialect="duckdb"),
         schema=exp.Literal.string(decode_ident(schema or "")).sql(dialect="duckdb"),
         table=exp.Literal.string(decode_ident(table)).sql(dialect="duckdb"),
-        constraint_catalog=exp.Literal.string(c_catalog).sql(dialect="duckdb"),
-        constraint_schema=exp.Literal.string(c_schema).sql(dialect="duckdb"),
-        constraint_table=exp.Literal.string(c_table).sql(dialect="duckdb"),
     )
 
 
