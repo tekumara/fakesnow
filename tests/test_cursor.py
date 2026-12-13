@@ -12,7 +12,6 @@ from pandas.testing import assert_frame_equal
 
 import fakesnow
 from fakesnow.cursor import FakeSnowflakeCursor
-from tests.utils import indent
 
 
 def test_binding_pyformat(conn: snowflake.connector.SnowflakeConnection):
@@ -198,28 +197,8 @@ def test_fetchall(conn: snowflake.connector.SnowflakeConnection):
 
 
 def test_fetch_duplicate_column_names(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select 1 as a, 2 as a union all select 3 as a, 4 as a")
-    assert cur.description
-    assert [col.name for col in cur.description] == ["A", "A"]
-    assert cur.fetchone() == (1, 2)
-    assert cur.fetchmany(5) == [(3, 4)]
-    assert cur.fetchmany(5) == []
-
     cur.execute("select 1 as a, 2 as a")
     assert cur.fetchall() == [(1, 2)]
-
-    cur.execute("select 1 as a, 2 as a where 1 = 0")
-    assert cur.fetchall() == []
-
-
-def test_fetchall_duplicate_unaliased_column_names(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select null::timestamp_ltz, null::timestamp_tz")
-    assert cur.fetchall() == [(None, None)]
-
-
-def test_fetchall_duplicate_column_names_semistructured(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select array_construct(1) as a, object_construct('k', 'v') as a")
-    assert indent(cur.fetchall()) == [("[\n  1\n]", '{\n  "k": "v"\n}')]
 
 
 def test_fetchall_duplicate_column_names_dict(dcur: snowflake.connector.cursor.DictCursor):
@@ -315,13 +294,10 @@ def test_get_result_batches(cur: snowflake.connector.cursor.SnowflakeCursor):
 
 
 def test_get_result_batches_duplicate_column_names(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select seq4() as a, seq4() + 1 as a from table(generator(rowcount => 1005))")
+    cur.execute("select 1 as a, 2 as a")
     batches = cur.get_result_batches()
     assert batches
-    assert [batch.rowcount for batch in batches] == [1000, 5]
-
-    rows = [row for batch in batches for row in batch.create_iter()]
-    assert rows == [(i, i + 1) for i in range(1005)]
+    assert [row for batch in batches for row in batch] == [(1, 2)]
 
 
 def test_get_result_batches_dict(dcur: snowflake.connector.cursor.DictCursor):

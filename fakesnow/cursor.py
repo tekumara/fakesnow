@@ -859,14 +859,13 @@ class FakeSnowflakeCursor:
             # mimic snowflake python connector error type
             raise TypeError("No open result set")
         tslice = self._arrow_table.slice(offset=self._arrow_table_fetch_index or 0, length=size)
-        rows = tslice.to_pylist() if self._use_dict_result else list(_iter_arrow_tuples(tslice))
 
         if self._arrow_table_fetch_index is None:
             self._arrow_table_fetch_index = size
         else:
             self._arrow_table_fetch_index += size
 
-        return rows
+        return tslice.to_pylist() if self._use_dict_result else list(_iter_arrow_tuples(tslice))
 
     def get_result_batches(self) -> list[ResultBatch] | None:
         if self._arrow_table is None:
@@ -958,6 +957,5 @@ def _first_row(table: pyarrow.Table | None) -> tuple | None:
 
 
 def _iter_arrow_tuples(table: pyarrow.Table | pyarrow.RecordBatch) -> Iterator[tuple]:
-    if not table.num_columns:
-        return (() for _ in range(table.num_rows))
+    # Read columns positionally; table.to_pylist() builds dicts and drops duplicate column names.
     return zip(*(column.to_pylist() for column in table.columns), strict=True)
