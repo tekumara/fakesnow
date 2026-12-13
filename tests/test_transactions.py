@@ -1,5 +1,4 @@
 # ruff: noqa: E501
-# pyright: reportOptionalMemberAccess=false, reportOptionalSubscript=false
 
 from __future__ import annotations
 
@@ -154,7 +153,7 @@ def test_autocommit_alter_session(conn: snowflake.connector.SnowflakeConnection)
         # Now if we rollback, the row should still be there because ALTER SESSION committed it.
         conn.rollback()
 
-        assert cur.execute("SELECT count(*) FROM alter_autocommit").fetchone()[0] == 1
+        assert cur.execute("SELECT count(*) FROM alter_autocommit").fetchone() == (1,)
 
         cur.execute("ALTER SESSION SET AUTOCOMMIT = TRUE")
 
@@ -162,7 +161,7 @@ def test_autocommit_alter_session(conn: snowflake.connector.SnowflakeConnection)
         cur.execute("INSERT INTO alter_autocommit VALUES (2)")
         conn.rollback()  # Should be no-op and not rollback the insert
 
-        assert cur.execute("SELECT count(*) FROM alter_autocommit").fetchone()[0] == 2
+        assert cur.execute("SELECT count(*) FROM alter_autocommit").fetchone() == (2,)
 
 
 def test_autocommit_create_stage(conn: snowflake.connector.SnowflakeConnection):

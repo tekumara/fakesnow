@@ -28,8 +28,9 @@ from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor, QueryResultM
 from fakesnow.dialect import parse_one
 from fakesnow.fakes import FakeSnowflakeConnection
 from fakesnow.instance import FakeSnow
+from fakesnow.json_rows import to_json_rows
 from fakesnow.rowtype import ColumnInfo, describe_as_rowtype
-from fakesnow.sql_api import SqlApi, to_json_rows
+from fakesnow.sql_api import SqlApi
 from fakesnow.statement_type import DML_TYPE_IDS, statement_type_id
 from fakesnow.transforms import SERVER_VERSION, stage
 
@@ -224,7 +225,7 @@ async def _query_request(request: Request, session: ServerSession) -> JSONRespon
         metadata = QueryResultMetadata(type_id, batch_rowcount if batch is not None else None)
         response = query_result_response(session, sfqid, cached, metadata)
 
-    except (snowflake.connector.errors.ProgrammingError, snowflake.connector.errors.OperationalError) as e:
+    except snowflake.connector.errors.DatabaseError as e:
         logger.info(f"{sql_text=} {type(e).__name__} {e}")
         code = f"{e.errno:06d}"
         return JSONResponse(

@@ -5,7 +5,7 @@
 [![PyPI](https://img.shields.io/pypi/v/fakesnow?color=violet)](https://pypi.org/project/fakesnow/)
 [![PyPI - Downloads](https://img.shields.io/pypi/dm/fakesnow?color=violet)](https://pypi.org/project/fakesnow/)
 
-Run, mock and test fake Snowflake databases locally.
+A Snowflake emulator to run, mock and test Snowflake databases locally.
 
 ## Usage
 

@@ -419,6 +419,16 @@ def test_server_close(server: dict) -> None:
         assert response.json()["success"]
 
 
+def test_server_constraint_error(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    # a constraint violation is a SQL error, not an unhandled server error that clients retry
+    scur.execute("create table example (a int not null)")
+
+    with pytest.raises(snowflake.connector.errors.IntegrityError) as excinfo:
+        scur.execute("insert into example values (null)")
+
+    assert excinfo.value.errno == 100072
+
+
 def test_server_errors(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur = scur
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:

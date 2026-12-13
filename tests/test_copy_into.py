@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -596,7 +596,7 @@ def temporary_table_stage_sessions(
         path = tmp_path / "data.csv"
         path.write_text("1,2\n")
         first.execute(f"PUT 'file://{path}' @%session_stage_table AUTO_COMPRESS=FALSE")
-        yield cast(snowflake.connector.cursor.DictCursor, first), cast(snowflake.connector.cursor.DictCursor, second)
+        yield first, second
 
 
 def test_list_temporary_table_stage_is_session_isolated(
@@ -863,7 +863,7 @@ def test_errors(dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client
 def test_errors_abort_statement(_fakesnow: None) -> None:
     with (
         snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
-        cast(snowflake.connector.cursor.DictCursor, conn.cursor(snowflake.connector.cursor.DictCursor)) as dcur,
+        conn.cursor(snowflake.connector.cursor.DictCursor) as dcur,
     ):
         create_table(dcur)
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
@@ -906,6 +906,20 @@ def test_errors_parquet(dcur: snowflake.connector.cursor.DictCursor, s3_client: 
         str(excinfo.value)
         == "002019 (0A000): SQL compilation error:\nPARQUET file format can produce one and only one column of type variant, object, or array. Load data into separate columns using the MATCH_BY_COLUMN_NAME copy option or copy with transformation."
     )
+
+
+def test_copy_parquet_transform_field_name_with_space(
+    cur: snowflake.connector.cursor.SnowflakeCursor, s3_client: S3Client
+) -> None:
+    bucket = upload_file(s3_client, pd.DataFrame({"my col": [7]}).to_parquet(), key="foo.parquet")
+    cur.execute("CREATE TABLE target (x INT)")
+    cur.execute(f"CREATE STAGE source_stage URL='s3://{bucket}/'")
+    cur.execute(
+        """COPY INTO target FROM (SELECT $1:"my col"::INT FROM @source_stage)
+        FILES=('foo.parquet') FILE_FORMAT=(TYPE=PARQUET)"""
+    )
+    cur.execute("SELECT x FROM target")
+    assert cur.fetchall() == [(7,)]
 
 
 def test_copy_parquet_match_by_column_name(dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client) -> None:
@@ -1341,8 +1355,8 @@ def test_copy_temp_table_load_history_is_session_isolated(_fakesnow: None, tmp_p
     with (
         snowflake.connector.connect(database="db1", schema="schema1") as conn1,
         snowflake.connector.connect(database="db1", schema="schema1") as conn2,
-        cast(snowflake.connector.cursor.DictCursor, conn1.cursor(snowflake.connector.cursor.DictCursor)) as cur1,
-        cast(snowflake.connector.cursor.DictCursor, conn2.cursor(snowflake.connector.cursor.DictCursor)) as cur2,
+        conn1.cursor(snowflake.connector.cursor.DictCursor) as cur1,
+        conn2.cursor(snowflake.connector.cursor.DictCursor) as cur2,
     ):
         cur1.execute("CREATE STAGE shared_temp_load_stage")
         cur1.execute(f"PUT 'file://{path}' @shared_temp_load_stage AUTO_COMPRESS=FALSE")
