@@ -467,6 +467,128 @@ class TableMetadataStore:
             ],
         )
 
+    def has_enforced_constraints(self, target: ResolvedTable) -> bool:
+        """Whether duckdb holds constraints for this table, which only hybrid tables have.
+
+        Snowflake enforces constraints on hybrid tables and only records them on standard tables, so
+        duckdb having none is how a standard table is told apart from a hybrid one.
+        """
+        if isinstance(target, TempTable):
+            return False
+        rows = self._duck_conn.execute(
+            """
+            SELECT 1 FROM duckdb_constraints()
+            WHERE lower(database_name) = lower(?)
+              AND lower(schema_name) = lower(?)
+              AND lower(table_name) = lower(?)
+              AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+            LIMIT 1
+            """,
+            [target.database, target.schema, target.table],
+        ).fetchall()
+        return bool(rows)
+
+    def set_not_null(self, target: ResolvedTable, columns: Sequence[str]) -> None:
+        """Make columns NOT NULL, which a primary key implies and Snowflake does enforce."""
+        if isinstance(target, TempTable):
+            self.ensure_initialized()
+            table = f'{TEMP_CATALOG}.{TEMP_SCHEMA}."{target.physical_name}"'
+        else:
+            table = f'"{target.database}"."{target.schema}"."{target.table}"'
+        for column in columns:
+            self._duck_conn.execute(f'ALTER TABLE {table} ALTER COLUMN "{column}" SET NOT NULL')
+
+    def rename_constraint_column(self, target: ResolvedTable, old_column: str, new_column: str) -> None:
+        """Keep the recorded constraints naming the column after a rename."""
+        if old_column == new_column:
+            return
+        if isinstance(target, TempTable):
+            self.ensure_initialized()
+            self._duck_conn.execute(
+                f"""
+                UPDATE {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
+                SET column_name = ?
+                WHERE temp_id = ? AND column_name = ?
+                """,
+                [new_column, target.temp_id, old_column],
+            )
+            return
+        self._duck_conn.execute(
+            """
+            UPDATE _fs_global._fs_information_schema._fs_constraints
+            SET ext_column_name = ?
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+              AND ext_column_name = ?
+            """,
+            [new_column, target.database, target.schema, target.table, old_column],
+        )
+
+    def delete_constraint_columns(self, target: ResolvedTable, columns: Sequence[str]) -> None:
+        """Forget the constraints that reference dropped columns.
+
+        A constraint disappears with any of its columns, so a multi-column constraint loses all of
+        its columns while single-column ones lose only their own. Positions tell the two apart: a
+        column of a multi-column constraint is recorded at position two or later.
+        """
+        if not columns:
+            return
+        dropped = {column.upper() for column in columns}
+        rows = self._constraint_rows(target)
+        multi_column = {constraint_type for constraint_type, _column, position in rows if position > 1}
+        affected = {constraint_type for constraint_type, column, _position in rows if column.upper() in dropped}
+        doomed = [
+            (constraint_type, column)
+            for constraint_type, column, _position in rows
+            if column.upper() in dropped or (constraint_type in multi_column and constraint_type in affected)
+        ]
+        self._delete_constraint_rows(target, doomed)
+
+    def _constraint_rows(self, target: ResolvedTable) -> list[tuple[str, str, int]]:
+        if isinstance(target, TempTable):
+            self.ensure_initialized()
+            rows = self._duck_conn.execute(
+                f"""
+                SELECT constraint_type, column_name, position
+                FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
+                WHERE temp_id = ?
+                """,
+                [target.temp_id],
+            ).fetchall()
+        else:
+            rows = self._duck_conn.execute(
+                """
+                SELECT ext_constraint_type, ext_column_name, ext_position
+                FROM _fs_global._fs_information_schema._fs_constraints
+                WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+                """,
+                [target.database, target.schema, target.table],
+            ).fetchall()
+        return [(str(constraint_type), str(column), int(position)) for constraint_type, column, position in rows]
+
+    def _delete_constraint_rows(self, target: ResolvedTable, rows: Sequence[tuple[str, str]]) -> None:
+        if not rows:
+            return
+        if isinstance(target, TempTable):
+            self._duck_conn.executemany(
+                f"""
+                DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
+                WHERE temp_id = ? AND constraint_type = ? AND column_name = ?
+                """,
+                [(target.temp_id, constraint_type, column) for constraint_type, column in rows],
+            )
+            return
+        self._duck_conn.executemany(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_constraints
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+              AND ext_constraint_type = ? AND ext_column_name = ?
+            """,
+            [
+                (target.database, target.schema, target.table, constraint_type, column)
+                for constraint_type, column in rows
+            ],
+        )
+
     def reset_permanent_table(self, target: PermanentTable) -> None:
         self.delete_permanent_column_ext(target)
         self.delete_permanent_constraints(target)
@@ -597,9 +719,9 @@ def permanent_constraints_sql(catalog: str, schema: str, table: str) -> str:
         bool_or(ext_constraint_type = 'PRIMARY KEY') AS pk,
         bool_or(ext_constraint_type = 'UNIQUE') AS uq
     FROM _fs_global._fs_information_schema._fs_constraints
-    WHERE ext_table_catalog = {exp.Literal.string(decode_ident(catalog)).sql(dialect="duckdb")}
-      AND ext_table_schema = {exp.Literal.string(decode_ident(schema)).sql(dialect="duckdb")}
-      AND ext_table_name = {exp.Literal.string(decode_ident(table)).sql(dialect="duckdb")}
+    WHERE ext_table_catalog = {exp.Literal.string(catalog).sql(dialect="duckdb")}
+      AND ext_table_schema = {exp.Literal.string(schema).sql(dialect="duckdb")}
+      AND ext_table_name = {exp.Literal.string(table).sql(dialect="duckdb")}
     GROUP BY col
     """
 

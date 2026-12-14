@@ -78,3 +78,91 @@ def test_show_keys_reports_declared_keys_after_duplicates_are_inserted(
 
     dcur.execute('show unique keys in table "orders"')
     assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [("orders", "code")]
+
+
+def test_primary_key_columns_are_not_null(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (id int primary key, name varchar)")
+
+    with pytest.raises(snowflake.connector.errors.IntegrityError) as excinfo:
+        dcur.execute("insert into example values (null, 'a')")
+
+    assert excinfo.value.errno == 100072
+
+
+def test_keys_added_with_alter_are_not_enforced(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (id int, name varchar)")
+    dcur.execute("alter table example add constraint example_uk unique (name)")
+    dcur.execute("alter table example add primary key (id)")
+    dcur.execute("insert into example values (1, 'a'), (1, 'a')")
+
+    dcur.execute("select count(*) as rows from example")
+    assert dcur.fetchone() == {"ROWS": 2}
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("ID", "Y", "N"),
+        ("NAME", "N", "Y"),
+    ]
+
+
+def test_hybrid_tables_report_their_declared_keys(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace hybrid table example (id int primary key, code varchar unique)")
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("ID", "Y", "N"),
+        ("CODE", "N", "Y"),
+    ]
+
+    dcur.execute("show primary keys in table example")
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [("EXAMPLE", "ID")]
+
+    dcur.execute("show unique keys in table example")
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [("EXAMPLE", "CODE")]
+
+
+def test_keys_follow_a_renamed_column(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (id int primary key, code varchar unique)")
+    dcur.execute("alter table example rename column id to new_id")
+
+    dcur.execute("show primary keys in table example")
+    assert [row["column_name"] for row in dcur.fetchall()] == ["NEW_ID"]
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["primary key"]) for row in dcur.fetchall()] == [("NEW_ID", "Y"), ("CODE", "N")]
+
+
+def test_keys_are_dropped_with_their_column(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (id int primary key, code varchar unique)")
+    dcur.execute("alter table example drop column code")
+    dcur.execute("alter table example add column code varchar")
+
+    dcur.execute("show unique keys in table example")
+    assert dcur.fetchall() == []
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("ID", "Y", "N"),
+        ("CODE", "N", "N"),
+    ]
+
+
+def test_hybrid_tables_still_enforce_keys_added_with_alter(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace hybrid table example (id int primary key, name varchar)")
+    dcur.execute("alter table example add constraint example_uk unique (name)")
+    dcur.execute("insert into example values (1, 'a')")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("insert into example values (2, 'a')")
+
+    assert excinfo.value.errno == 200006
+
+
+def test_describe_reports_declared_keys_for_a_quoted_table_name(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute('create or replace table "lower_case" ("id" int primary key, "code" varchar unique)')
+    dcur.execute('describe table "lower_case"')
+
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("id", "Y", "N"),
+        ("code", "N", "Y"),
+    ]
