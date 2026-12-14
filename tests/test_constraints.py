@@ -166,3 +166,41 @@ def test_describe_reports_declared_keys_for_a_quoted_table_name(dcur: snowflake.
         ("id", "Y", "N"),
         ("code", "N", "Y"),
     ]
+
+
+def test_dropping_a_column_keeps_the_tables_other_keys(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (a int, b int, c int, unique (a, b), unique (c))")
+    dcur.execute("alter table example drop column c")
+
+    dcur.execute("show unique keys in table example")
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [
+        ("EXAMPLE", "A"),
+        ("EXAMPLE", "B"),
+    ]
+
+
+def test_dropping_a_column_keeps_a_key_over_other_columns(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (a varchar unique, x int, y int, unique (x, y))")
+    dcur.execute("alter table example drop column a")
+
+    dcur.execute("show unique keys in table example")
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [
+        ("EXAMPLE", "X"),
+        ("EXAMPLE", "Y"),
+    ]
+
+
+def test_dropping_a_column_keeps_the_primary_key_over_other_columns(
+    dcur: snowflake.connector.cursor.DictCursor,
+):
+    dcur.execute("create or replace table example (a int, b int, c int, primary key (a, b), unique (c))")
+    dcur.execute("alter table example drop column c")
+
+    dcur.execute("show primary keys in table example")
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [
+        ("EXAMPLE", "A"),
+        ("EXAMPLE", "B"),
+    ]
+
+    dcur.execute("show unique keys in table example")
+    assert dcur.fetchall() == []

@@ -1065,7 +1065,18 @@ def _read_constraints(expression: exp.Create) -> list[DeclaredConstraint]:
             elif isinstance(kind, exp.UniqueColumnConstraint):
                 constraints.append(DeclaredConstraint("UNIQUE", column.this.name, 1))
 
-    return constraints
+    return _number_constraints(constraints)
+
+
+def _number_constraints(constraints: list[DeclaredConstraint]) -> list[DeclaredConstraint]:
+    """Tell the constraints of one statement apart: each one starts again at position one."""
+    numbered: list[DeclaredConstraint] = []
+    index = 0
+    for constraint in constraints:
+        if constraint.position == 1 and numbered:
+            index += 1
+        numbered.append(constraint._replace(constraint_index=index))
+    return numbered
 
 
 def _add_constraint_columns(action: exp.AddConstraint) -> tuple[list[DeclaredConstraint], bool]:
@@ -1081,7 +1092,7 @@ def _add_constraint_columns(action: exp.AddConstraint) -> tuple[list[DeclaredCon
                 constraints.extend(_declared_columns("UNIQUE", columns))
             elif isinstance(constraint, exp.ForeignKey):
                 foreign_key = True
-    return constraints, foreign_key
+    return _number_constraints(constraints), foreign_key
 
 
 def _pop_constraints(expression: exp.Create) -> list[DeclaredConstraint]:
@@ -1122,7 +1133,7 @@ def _pop_constraints(expression: exp.Create) -> list[DeclaredConstraint]:
                 continue
             constraint.pop()
 
-    return constraints
+    return _number_constraints(constraints)
 
 
 def _make_columns_not_null(schema: exp.Schema, columns: Sequence[str]) -> None:

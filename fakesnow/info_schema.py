@@ -31,10 +31,11 @@ create table if not exists _fs_global._fs_information_schema._fs_constraints (
     ext_table_catalog varchar,
     ext_table_schema varchar,
     ext_table_name varchar,
+    ext_constraint_id varchar,
     ext_constraint_type varchar,
     ext_column_name varchar,
     ext_position integer,
-    PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name, ext_constraint_type, ext_column_name)
+    PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name, ext_constraint_id, ext_column_name)
 )
 """
 
