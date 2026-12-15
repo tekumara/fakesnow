@@ -584,10 +584,15 @@ def show_schemas(expression: Expr, current_database: str | None) -> Expr:
         else:
             database = current_database
 
-        query = "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas"
-
+        where: list[str] = []
         if database:
-            query += f" WHERE database_name = '{decode_ident(database)}'"
+            where.append(f"database_name = '{decode_ident(database)}'")
+        if (like := expression.args.get("like")) and isinstance(like, Expr):
+            where.append(f"name ilike {like.sql()}")
+
+        query = "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas"
+        if where:
+            query += f" WHERE {' AND '.join(where)}"
         return sqlglot.parse_one(query, read="duckdb")
 
     return expression
