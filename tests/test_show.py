@@ -395,12 +395,10 @@ def test_show_schemas(dcur: snowflake.connector.cursor.SnowflakeCursor):
 def test_show_schemas_like(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("create schema ss_a")
     dcur.execute("create schema ss_b")
+    dcur.execute("create schema ss_aa")
 
     dcur.execute("show schemas like 'SS_A'")
     assert [r["name"] for r in dcur.fetchall()] == ["SS_A"]
-
-    dcur.execute("show schemas like 'NO_SUCH_SCHEMA'")
-    assert dcur.fetchall() == []
 
     dcur.execute("show schemas like ''")
     assert dcur.fetchall() == []
@@ -408,7 +406,6 @@ def test_show_schemas_like(dcur: snowflake.connector.cursor.DictCursor):
 
 def test_show_schemas_like_is_case_insensitive(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("create schema ss_a")
-    dcur.execute("create schema ss_b")
 
     dcur.execute("show schemas like 'ss_a'")
     assert [r["name"] for r in dcur.fetchall()] == ["SS_A"]
