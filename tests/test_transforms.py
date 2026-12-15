@@ -814,6 +814,14 @@ def test_show_schemas() -> None:
         sqlglot.parse_one("show terse schemas in database db1", read="snowflake").transform(_show_schemas).sql()
         == "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas WHERE database_name = 'db1'"
     )
+    assert (
+        sqlglot.parse_one("show schemas like 'ss_a'", read="snowflake").transform(_show_schemas).sql()
+        == "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas WHERE name ILIKE 'ss_a'"
+    )
+    assert (
+        sqlglot.parse_one("show schemas like 'ss_a' in database db1", read="snowflake").transform(_show_schemas).sql()
+        == "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas WHERE database_name = 'db1' AND name ILIKE 'ss_a'"  # noqa: E501
+    )
 
 
 def test_split() -> None:
