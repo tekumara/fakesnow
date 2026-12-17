@@ -156,7 +156,7 @@ def test_rejects_signature_from_another_key(registered: DuckDBPyConnection) -> N
 
 
 def test_rejects_tampered_payload(registered: DuckDBPyConnection) -> None:
-    header, payload, signature = jwt().split(".")
+    header, _payload, signature = jwt().split(".")
     forged = base64.urlsafe_b64encode(json.dumps({"iss": f"{ACCOUNT}.JWTUSER.{keys.FINGERPRINT}"}).encode())
 
     assert reason(registered, f"{header}.{forged.decode().rstrip('=')}.{signature}") == (

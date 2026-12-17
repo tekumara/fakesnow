@@ -42,5 +42,5 @@ def private_key(name: str = "rsa_key") -> bytes:
     )
 
 
-def private_key_object(name: str = "rsa_key"):  # noqa: ANN201
+def private_key_object(name: str = "rsa_key"):
     return serialization.load_pem_private_key((KEYS_DIR / f"{name}.p8").read_bytes(), password=None)

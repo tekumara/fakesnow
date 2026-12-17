@@ -387,9 +387,7 @@ def _key_pair_user(match: re.Match[str], duck_conn: DuckDBPyConnection) -> str |
 def _key_pair_name(match: re.Match[str]) -> str:
     key_name = _unquote_identifier(match["key_name"])
     if key_name in _RESERVED_KEY_PAIR_NAMES:
-        raise _invalid_key_pair(
-            f"'{key_name}' is a reserved key pair name for the RSA_PUBLIC_KEY user properties."
-        )
+        raise _invalid_key_pair(f"'{key_name}' is a reserved key pair name for the RSA_PUBLIC_KEY user properties.")
     return key_name
 
 
