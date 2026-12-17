@@ -5,7 +5,7 @@ repos:
     rev: v1.31.1
     hooks:
       - id: typos
-        args: [--exclude='*.p8', --exclude='*.pub']
+        args: [--exclude='*.p8']
   # formatters and linters are available in the virtualenv so they can be run from the makefile & vscode
   - repo: local
     hooks:
