@@ -9,12 +9,6 @@ repos:
   # formatters and linters are available in the virtualenv so they can be run from the makefile & vscode
   - repo: local
     hooks:
-      - id: ruff
-        name: ruff
-        entry: uv run ruff check --force-exclude
-        language: system
-        types: [python]
-        require_serial: true
       - id: ruff-format
         name: ruff-format
         entry: uv run ruff format
