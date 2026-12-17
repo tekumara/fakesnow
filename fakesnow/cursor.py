@@ -401,7 +401,12 @@ class FakeSnowflakeCursor:
             .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="UNIQUE"), copy=False)
             .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="FOREIGN"), copy=False)
             .transform(transforms.show_users, copy=False)
-            .transform(transforms.create_user, copy=False)
+            .transform(lambda e: transforms.create_user(e, self._duck_conn), copy=False)
+            .transform(lambda e: transforms.alter_user(e, self._duck_conn), copy=False)
+            .transform(lambda e: transforms.drop_user(e, self._duck_conn), copy=False)
+            .transform(lambda e: transforms.describe_user(e, self._duck_conn), copy=False)
+            .transform(lambda e: transforms.show_user_key_pairs(e, self._duck_conn), copy=False)
+            .transform(transforms.grant_role_to_user, copy=False)
             .transform(transforms.haversine, copy=False)
             .transform(transforms.hex_string, copy=False)
             .transform(transforms.sha256, copy=False)
@@ -496,6 +501,8 @@ class FakeSnowflakeCursor:
             )
             or bool(transformed.args.get("create_stage_name"))
             or bool(transformed.args.get("col_comments"))
+            # CREATE/ALTER/DROP USER run as DML against the users table but are DDL to snowflake
+            or bool(transformed.args.get("user_status"))
         )
         if is_ddl and (self._conn._in_transaction or not self._conn._autocommit):
             self._duck_conn.commit()
@@ -523,6 +530,7 @@ class FakeSnowflakeCursor:
             and isinstance(transformed, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Copy))
             and not transformed.args.get("create_stage_name")
             and not transformed.args.get("create_file_format_name")
+            and not transformed.args.get("user_status")
             and not self._conn._in_transaction
         ):
             self._duck_conn.begin()
@@ -679,6 +687,9 @@ class FakeSnowflakeCursor:
 
         elif transformed.args.get("list_stage_name") or transformed.args.get("put_stage_data"):
             result_sql = stage.complete_stage_lookup(transformed, _first_row(result))
+
+        elif user_status := transformed.args.get("user_status"):
+            result_sql = _status_sql(user_status)
 
         elif cmd == "INSERT":
             affected_count = _affected_count(result)

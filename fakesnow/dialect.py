@@ -13,6 +13,9 @@ from sqlglot.errors import ParseError
 class _Snowflake(Snowflake):
     class Parser(Snowflake.Parser):
         SCHEMA_KINDS: ClassVar[set[str]] = {*Snowflake.Parser.SCHEMA_KINDS, "INDEXES"}
+        # sqlglot has no grammar for DESCRIBE USER. Treating USER as a describe style parses it
+        # as exp.Describe(style="USER") with the user name as the target.
+        DESCRIBE_STYLES: ClassVar[set[str]] = {*Snowflake.Parser.DESCRIBE_STYLES, "USER"}
 
 
 def parse(command: str) -> list[Expr | None]:

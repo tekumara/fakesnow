@@ -43,7 +43,6 @@ from fakesnow.transforms.transforms import (
     create_clone as create_clone,
     create_database as create_database,
     create_table_as as create_table_as,
-    create_user as create_user,
     current_database_schema as current_database_schema,
     current_version as current_version,
     date_trunc_date as date_trunc_date,
@@ -94,4 +93,12 @@ from fakesnow.transforms.transforms import (
     update_variables as update_variables,
     upper_case_unquoted_identifiers as upper_case_unquoted_identifiers,
     values_columns as values_columns,
+)
+from fakesnow.transforms.user import (
+    alter_user as alter_user,
+    create_user as create_user,
+    describe_user as describe_user,
+    drop_user as drop_user,
+    grant_role_to_user as grant_role_to_user,
+    show_user_key_pairs as show_user_key_pairs,
 )
