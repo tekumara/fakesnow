@@ -67,6 +67,36 @@ def _use_json_results(data: dict[str, Any], session_params: dict[str, Any]) -> b
     return str(session_params.get(param) or default).upper() != "ARROW"
 
 
+_DEFAULT_QUERY_PARAMETERS: dict[str, Any] = {
+    "TIMEZONE": "Etc/UTC",
+    "BINARY_OUTPUT_FORMAT": "HEX",
+    "DATE_OUTPUT_FORMAT": "YYYY-MM-DD",
+    "TIME_OUTPUT_FORMAT": "HH24:MI:SS",
+    "TIMESTAMP_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
+    "TIMESTAMP_NTZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3",
+    "TIMESTAMP_TZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
+    "TIMESTAMP_LTZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
+    "JDBC_TREAT_DECIMAL_AS_INT": True,
+}
+
+
+def _parse_bool(value: object, *, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.lower() == "true"
+    return bool(value)
+
+
+def _session_query_parameters(session_params: dict[str, Any]) -> dict[str, Any]:
+    params = dict(_DEFAULT_QUERY_PARAMETERS)
+    for name, default in _DEFAULT_QUERY_PARAMETERS.items():
+        if name in session_params:
+            value = session_params[name]
+            params[name] = _parse_bool(value, default=default) if isinstance(default, bool) else value
+    return params
+
+
 @dataclass
 class ServerSession:
     conn: FakeSnowflakeConnection
@@ -74,6 +104,7 @@ class ServerSession:
     # execute multiple statements concurrently on that connection.
     query_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     json_results: bool = True
+    parameters: dict[str, Any] = field(default_factory=lambda: dict(_DEFAULT_QUERY_PARAMETERS))
 
 
 shared_fs = FakeSnow()
@@ -105,9 +136,8 @@ async def login_request(request: Request) -> JSONResponse:
     nop_regexes = session_params.get("NOP_REGEXES")
     if isinstance(nop_regexes, str):
         nop_regexes = json.loads(nop_regexes)
-    autocommit = session_params.get("AUTOCOMMIT", True)
-    if isinstance(autocommit, str):
-        autocommit = autocommit.lower() == "true"
+    autocommit = _parse_bool(session_params.get("AUTOCOMMIT"), default=True)
+    query_parameters = _session_query_parameters(session_params)
 
     if db_path := session_params.get("FAKESNOW_DB_PATH"):
         # isolated creates a new in-memory database, rather than using the shared in-memory database
@@ -122,6 +152,7 @@ async def login_request(request: Request) -> JSONResponse:
     sessions[token] = ServerSession(
         conn,
         json_results=_use_json_results(body_json["data"], session_params),
+        parameters=query_parameters,
     )
     return JSONResponse(
         {
@@ -141,6 +172,7 @@ async def login_request(request: Request) -> JSONResponse:
                     # clients read this to decide whether to bind an array inline or stage it
                     # first. 0 keeps them inline, ie: no PUT, which we don't support well yet.
                     {"name": "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD", "value": 0},
+                    *[{"name": name, "value": value} for name, value in query_parameters.items()],
                 ],
                 "sessionInfo": {
                     "databaseName": conn.database,
@@ -276,14 +308,7 @@ def query_result_response(
     return JSONResponse(
         {
             "data": {
-                "parameters": [
-                    {"name": "TIMEZONE", "value": "Etc/UTC"},
-                    {"name": "BINARY_OUTPUT_FORMAT", "value": "HEX"},
-                    {"name": "DATE_OUTPUT_FORMAT", "value": "YYYY-MM-DD"},
-                    {"name": "TIME_OUTPUT_FORMAT", "value": "HH24:MI:SS"},
-                    {"name": "TIMESTAMP_OUTPUT_FORMAT", "value": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM"},
-                    {"name": "TIMESTAMP_NTZ_OUTPUT_FORMAT", "value": "YYYY-MM-DD HH24:MI:SS.FF3"},
-                ],
+                "parameters": [{"name": name, "value": value} for name, value in session.parameters.items()],
                 "rowtype": rowtype,
                 "total": total,
                 # results are never chunked, so every row is returned inline. The Node.js connector
