@@ -459,3 +459,25 @@ def test_alter_user_comment_mentioning_a_key_pair(cur: snowflake.connector.curso
     cur.execute("ALTER USER foo SET COMMENT = 'add key pair here'")
 
     assert desc_user(cur, "foo")["COMMENT"] == "add key pair here"
+
+
+# These statements discard the user's key pairs while the statement is still being transformed,
+# which writes to _fs_global before _execute reaches the implicit DDL commit. The delete runs
+# whether or not the user has any key pairs, so the user here is created without one.
+@pytest.mark.xfail(reason="DuckDB rejects the transform-time write to _fs_global as a second attached database")
+@pytest.mark.parametrize("statement", ["DROP USER foo", "CREATE OR REPLACE USER foo"])
+def test_user_ddl_implicitly_commits_transaction_writing_another_database(
+    conn: snowflake.connector.SnowflakeConnection, statement: str
+):
+    # snowflake implicitly commits an open transaction before DDL
+    # see https://docs.snowflake.com/en/sql-reference/transactions#ddl
+    with conn.cursor() as cur:
+        cur.execute("CREATE OR REPLACE TABLE user_ddl_commit (id int)")
+        cur.execute("CREATE USER foo")
+
+        cur.execute("BEGIN")
+        cur.execute("INSERT INTO user_ddl_commit VALUES (1)")
+        cur.execute(statement)
+
+        conn.rollback()
+        assert cur.execute("SELECT count(*) FROM user_ddl_commit").fetchone() == (1,)
