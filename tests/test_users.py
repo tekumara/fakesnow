@@ -431,6 +431,16 @@ def test_key_pairs_dropped_on_create_or_replace_user(cur: snowflake.connector.cu
     assert key_pairs(cur, "foo") == []
 
 
+def test_key_pairs_kept_when_create_or_replace_user_fails(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("CREATE USER foo")
+    cur.execute(f"ALTER USER foo ADD KEY PAIR my_key PUBLIC_KEY = '{keys.public_key()}'")
+
+    with pytest.raises(ProgrammingError, match="invalid RSA public key"):
+        cur.execute("CREATE OR REPLACE USER foo RSA_PUBLIC_KEY = 'not a key'")
+
+    assert [k["name"] for k in key_pairs(cur, "foo")] == ["MY_KEY"]
+
+
 def test_modify_key_pair_not_implemented(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("CREATE USER foo")
 
