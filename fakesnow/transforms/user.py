@@ -272,8 +272,6 @@ def create_user(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
             return _with_status(SUCCESS_NOP.copy(), f"User {name} already exists, statement succeeded.")
         raise _already_exists(name)
 
-    # Parsed before the key pairs are discarded, so a statement that turns out to be invalid
-    # doesn't leave the existing user stripped of its keys.
     assignments = _assignments(_parse_properties(match["properties"], statement))
 
     if or_replace:
