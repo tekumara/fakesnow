@@ -233,7 +233,7 @@ def show_keys(
 
         pkey_name = f"LOWER({sql_decode('''CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')''')})"
 
-        declared = "_fs_global._fs_information_schema._fs_declared_constraints"
+        declared = "_fs_global._fs_information_schema._fs_constraints"
 
         if kind == "FOREIGN":
             statement = f"""
@@ -244,12 +244,12 @@ def show_keys(
                     '' as pk_schema_name,
                     '' as pk_table_name,
                     '' as pk_column_name,
-                    {sql_decode("column_name")} as pk_column_name,
+                    {sql_decode("unnest(constraint_column_names)")} as pk_column_name,
 
                     {sql_decode("database_name")} as fk_database_name,
                     {sql_decode("schema_name")} as fk_schema_name,
                     {sql_decode("table_name")} as fk_table_name,
-                    {sql_decode("column_name")} as fk_column_name,
+                    {sql_decode("unnest(constraint_column_names)")} as fk_column_name,
                     1 as key_sequence,
                     'NO ACTION' as update_rule,
                     'NO ACTION' as delete_rule,
@@ -270,7 +270,7 @@ def show_keys(
                     {sql_decode("database_name")} as database_name,
                     {sql_decode("schema_name")} as schema_name,
                     {sql_decode("table_name")} as table_name,
-                    {sql_decode("column_name")} as column_name,
+                    {sql_decode("unnest(constraint_column_names)")} as column_name,
                     1 as key_sequence,
                     {pkey_name} AS constraint_name,
                     'false' as rely,

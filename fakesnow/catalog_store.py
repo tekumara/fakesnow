@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
@@ -68,11 +68,8 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
 
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE} (
     temp_id VARCHAR NOT NULL,
-    constraint_id VARCHAR NOT NULL,
     constraint_type VARCHAR NOT NULL,
-    column_name VARCHAR NOT NULL,
-    position INTEGER NOT NULL,
-    PRIMARY KEY (temp_id, constraint_id, column_name)
+    constraint_column_names VARCHAR[] NOT NULL
 );
 
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} (
@@ -168,11 +165,7 @@ class DeclaredConstraint(NamedTuple):
     """A constraint declared on a table, which Snowflake records but does not enforce."""
 
     constraint_type: Literal["PRIMARY KEY", "UNIQUE"]
-    column_name: str
-    position: int
-    # which constraint of the statement this column belongs to, so that two keys of the same type
-    # stay apart: dropping a column of one of them must not take the other with it
-    constraint_index: int = 0
+    columns: tuple[str, ...]
 
 
 class LoadHistoryRecord(NamedTuple):
@@ -422,7 +415,7 @@ class TableMetadataStore:
         self._duck_conn.execute(
             """
             DELETE FROM _fs_global._fs_information_schema._fs_constraints
-            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+            WHERE database_name = ? AND schema_name = ? AND table_name = ?
             """,
             [target.database, target.schema, target.table],
         )
@@ -434,86 +427,33 @@ class TableMetadataStore:
         self._duck_conn.execute(
             """
             UPDATE _fs_global._fs_information_schema._fs_constraints
-            SET ext_table_catalog = ?, ext_table_schema = ?, ext_table_name = ?
-            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+            SET database_name = ?, schema_name = ?, table_name = ?
+            WHERE database_name = ? AND schema_name = ? AND table_name = ?
             """,
             [new.database, new.schema, new.table, old.database, old.schema, old.table],
+        )
+
+    def _constraint_target(self, target: ResolvedTable) -> tuple[str, str, list[str]]:
+        if isinstance(target, TempTable):
+            self.ensure_initialized()
+            return f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}", "temp_id = ?", [target.temp_id]
+        return (
+            "_fs_global._fs_information_schema._fs_constraints",
+            "database_name = ? AND schema_name = ? AND table_name = ?",
+            [target.database, target.schema, target.table],
         )
 
     def write_constraints(self, target: ResolvedTable, constraints: Sequence[DeclaredConstraint]) -> None:
         """Record constraints declared on a table, which Snowflake records but does not enforce."""
         if not constraints:
             return
-        ids = self._new_constraint_ids(target, constraints)
-        if isinstance(target, TempTable):
-            self.ensure_initialized()
-            self._duck_conn.executemany(
-                f"""
-                INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
-                    (temp_id, constraint_id, constraint_type, column_name, position)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT (temp_id, constraint_id, column_name) DO NOTHING
-                """,
-                [
-                    (target.temp_id, constraint_id, c.constraint_type, c.column_name, c.position)
-                    for constraint_id, c in zip(ids, constraints, strict=True)
-                ],
-            )
-            return
+        table_sql, _, key_params = self._constraint_target(target)
+        cols = "temp_id" if isinstance(target, TempTable) else "database_name, schema_name, table_name"
+        placeholders = ", ".join(["?"] * (len(key_params) + 2))
         self._duck_conn.executemany(
-            """
-            INSERT INTO _fs_global._fs_information_schema._fs_constraints
-                (ext_table_catalog, ext_table_schema, ext_table_name, ext_constraint_id,
-                 ext_constraint_type, ext_column_name, ext_position)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name,
-                         ext_constraint_id, ext_column_name) DO NOTHING
-            """,
-            [
-                (
-                    target.database,
-                    target.schema,
-                    target.table,
-                    constraint_id,
-                    c.constraint_type,
-                    c.column_name,
-                    c.position,
-                )
-                for constraint_id, c in zip(ids, constraints, strict=True)
-            ],
+            f"INSERT INTO {table_sql} ({cols}, constraint_type, constraint_column_names) VALUES ({placeholders})",
+            [(*key_params, c.constraint_type, list(c.columns)) for c in constraints],
         )
-
-    def _new_constraint_ids(self, target: ResolvedTable, constraints: Sequence[DeclaredConstraint]) -> list[str]:
-        """An id for each declared constraint, one the table does not already use."""
-        taken = self._constraint_ids(target)
-        base = len(taken)
-        while True:
-            ids = [f"{c.constraint_type}#{base + c.constraint_index}" for c in constraints]
-            if not taken.intersection(ids):
-                return ids
-            base += 1
-
-    def _constraint_ids(self, target: ResolvedTable) -> set[str]:
-        if isinstance(target, TempTable):
-            self.ensure_initialized()
-            rows = self._duck_conn.execute(
-                f"""
-                SELECT DISTINCT constraint_id
-                FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
-                WHERE temp_id = ?
-                """,
-                [target.temp_id],
-            ).fetchall()
-        else:
-            rows = self._duck_conn.execute(
-                """
-                SELECT DISTINCT ext_constraint_id
-                FROM _fs_global._fs_information_schema._fs_constraints
-                WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
-                """,
-                [target.database, target.schema, target.table],
-            ).fetchall()
-        return {str(row[0]) for row in rows}
 
     def has_enforced_constraints(self, target: ResolvedTable) -> bool:
         """Whether duckdb holds constraints for this table, which only hybrid tables have.
@@ -536,101 +476,30 @@ class TableMetadataStore:
         ).fetchall()
         return bool(rows)
 
-    def set_not_null(self, target: ResolvedTable, columns: Sequence[str]) -> None:
-        """Make columns NOT NULL, which a primary key implies and Snowflake does enforce."""
-        if isinstance(target, TempTable):
-            self.ensure_initialized()
-            table = f'{TEMP_CATALOG}.{TEMP_SCHEMA}."{target.physical_name}"'
-        else:
-            table = f'"{target.database}"."{target.schema}"."{target.table}"'
-        for column in columns:
-            self._duck_conn.execute(f'ALTER TABLE {table} ALTER COLUMN "{column}" SET NOT NULL')
-
     def rename_constraint_column(self, target: ResolvedTable, old_column: str, new_column: str) -> None:
         """Keep the recorded constraints naming the column after a rename."""
         if old_column == new_column:
             return
-        if isinstance(target, TempTable):
-            self.ensure_initialized()
-            self._duck_conn.execute(
-                f"""
-                UPDATE {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
-                SET column_name = ?
-                WHERE temp_id = ? AND column_name = ?
-                """,
-                [new_column, target.temp_id, old_column],
-            )
-            return
+        table_sql, where_sql, key_params = self._constraint_target(target)
         self._duck_conn.execute(
-            """
-            UPDATE _fs_global._fs_information_schema._fs_constraints
-            SET ext_column_name = ?
-            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
-              AND ext_column_name = ?
+            f"""
+            UPDATE {table_sql}
+            SET constraint_column_names = list_transform(
+                constraint_column_names, lambda c: CASE WHEN c = ? THEN ? ELSE c END
+            )
+            WHERE {where_sql} AND list_contains(constraint_column_names, ?)
             """,
-            [new_column, target.database, target.schema, target.table, old_column],
+            [old_column, new_column, *key_params, old_column],
         )
 
     def delete_constraint_columns(self, target: ResolvedTable, columns: Sequence[str]) -> None:
-        """Forget the constraints that reference dropped columns.
-
-        A constraint disappears with any of its columns, so a key over several columns loses all of
-        them while a key over other columns keeps its own.
-        """
+        """Forget constraints that reference any of the dropped columns."""
         if not columns:
             return
-        dropped = {column.upper() for column in columns}
-        doomed = {
-            constraint_id
-            for constraint_id, _type, column, _position in self._constraint_rows(target)
-            if column.upper() in dropped
-        }
-        self._delete_constraints(target, doomed)
-
-    def _constraint_rows(self, target: ResolvedTable) -> list[tuple[str, str, str, int]]:
-        if isinstance(target, TempTable):
-            self.ensure_initialized()
-            rows = self._duck_conn.execute(
-                f"""
-                SELECT constraint_id, constraint_type, column_name, position
-                FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
-                WHERE temp_id = ?
-                """,
-                [target.temp_id],
-            ).fetchall()
-        else:
-            rows = self._duck_conn.execute(
-                """
-                SELECT ext_constraint_id, ext_constraint_type, ext_column_name, ext_position
-                FROM _fs_global._fs_information_schema._fs_constraints
-                WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
-                """,
-                [target.database, target.schema, target.table],
-            ).fetchall()
-        return [
-            (str(constraint_id), str(constraint_type), str(column), int(position))
-            for constraint_id, constraint_type, column, position in rows
-        ]
-
-    def _delete_constraints(self, target: ResolvedTable, constraint_ids: Collection[str]) -> None:
-        if not constraint_ids:
-            return
-        if isinstance(target, TempTable):
-            self._duck_conn.executemany(
-                f"""
-                DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
-                WHERE temp_id = ? AND constraint_id = ?
-                """,
-                [(target.temp_id, constraint_id) for constraint_id in constraint_ids],
-            )
-            return
-        self._duck_conn.executemany(
-            """
-            DELETE FROM _fs_global._fs_information_schema._fs_constraints
-            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
-              AND ext_constraint_id = ?
-            """,
-            [(target.database, target.schema, target.table, constraint_id) for constraint_id in constraint_ids],
+        table_sql, where_sql, key_params = self._constraint_target(target)
+        self._duck_conn.execute(
+            f"DELETE FROM {table_sql} WHERE {where_sql} AND list_has_any(constraint_column_names, ?)",
+            [*key_params, list(columns)],
         )
 
     def reset_permanent_table(self, target: PermanentTable) -> None:
@@ -753,31 +622,3 @@ class TableMetadataStore:
             # Never interfere with an active or aborted transaction; stale rows are already
             # hidden from reads and views by the duckdb_schemas() OID join.
             pass
-
-
-def permanent_constraints_sql(catalog: str, schema: str, table: str) -> str:
-    """SQL selecting (col, pk, uq) for the constraints declared on a permanent table."""
-    return f"""
-    SELECT
-        {sql_decode("ext_column_name")} AS col,
-        bool_or(ext_constraint_type = 'PRIMARY KEY') AS pk,
-        bool_or(ext_constraint_type = 'UNIQUE') AS uq
-    FROM _fs_global._fs_information_schema._fs_constraints
-    WHERE ext_table_catalog = {exp.Literal.string(catalog).sql(dialect="duckdb")}
-      AND ext_table_schema = {exp.Literal.string(schema).sql(dialect="duckdb")}
-      AND ext_table_name = {exp.Literal.string(table).sql(dialect="duckdb")}
-    GROUP BY col
-    """
-
-
-def temp_constraints_sql(temp_id: str) -> str:
-    """SQL selecting (col, pk, uq) for the constraints declared on a temporary table."""
-    return f"""
-    SELECT
-        {sql_decode("column_name")} AS col,
-        bool_or(constraint_type = 'PRIMARY KEY') AS pk,
-        bool_or(constraint_type = 'UNIQUE') AS uq
-    FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}
-    WHERE temp_id = {exp.Literal.string(temp_id).sql(dialect="duckdb")}
-    GROUP BY col
-    """

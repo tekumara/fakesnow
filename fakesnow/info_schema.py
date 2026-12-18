@@ -28,28 +28,12 @@ create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
 # fakesnow keeps declared constraints here instead of handing them to duckdb, which would enforce them
 SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_CONSTRAINTS = """
 create table if not exists _fs_global._fs_information_schema._fs_constraints (
-    ext_table_catalog varchar,
-    ext_table_schema varchar,
-    ext_table_name varchar,
-    ext_constraint_id varchar,
-    ext_constraint_type varchar,
-    ext_column_name varchar,
-    ext_position integer,
-    PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name, ext_constraint_id, ext_column_name)
+    database_name varchar,
+    schema_name varchar,
+    table_name varchar,
+    constraint_type varchar,
+    constraint_column_names varchar[]
 )
-"""
-
-# flattened view of declared constraints, see https://docs.snowflake.com/en/sql-reference/sql/show-primary-keys
-SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_DECLARED_CONSTRAINTS_VIEW = """
-create or replace view _fs_global._fs_information_schema._fs_declared_constraints AS
-select
-    ext_table_catalog as database_name,
-    ext_table_schema as schema_name,
-    ext_table_name as table_name,
-    ext_column_name as column_name,
-    ext_constraint_type as constraint_type,
-    ext_position as key_sequence
-from _fs_global._fs_information_schema._fs_constraints
 """
 
 # replicates the output structure of https://docs.snowflake.com/en/sql-reference/sql/show-users
@@ -399,7 +383,6 @@ def fs_global_creation_sql() -> str:
         {SQL_CREATE_GLOBAL_FS_INFORMATION_SCHEMA};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_EXT};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_CONSTRAINTS};
-        {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_DECLARED_CONSTRAINTS_VIEW};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_VIEW};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_USERS_TABLE};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_STAGES_TABLE};
