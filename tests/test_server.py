@@ -280,6 +280,23 @@ def test_server_query_reports_returned_rows(server_query: ServerQuery) -> None:
     assert data["returned"] == 2
 
 
+def test_server_array_binding_batch_insert(server: dict) -> None:
+    count = 500
+    with (
+        snowflake.connector.connect(**server, database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table batch_items (id int, name varchar, price double)")
+        cur.executemany(
+            "insert into batch_items values (?, ?, ?)",
+            [(i, None if i == 0 else f"item_{i}", i * 1.5) for i in range(count)],
+        )
+        assert cur.rowcount == count
+
+        cur.execute("select count(*), min(id), max(id), count(name) from batch_items")
+        assert cur.fetchone() == (count, 0, count - 1, count - 1)
+
+
 def test_server_query_reports_output_format_parameters(server_query: ServerQuery) -> None:
     # the Node.js connector reads output formats from parameters and crashes on BINARY without BINARY_OUTPUT_FORMAT
     params = {p["name"]: p["value"] for p in server_query("select 1")["data"]["parameters"]}
