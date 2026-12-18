@@ -10,7 +10,7 @@ for SYSTEM$GET_LOGIN_FAILURE_DETAILS.
 import base64
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
 from typing import Any
 
 import pytest
@@ -18,6 +18,7 @@ import snowflake.connector
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding
 from duckdb import DuckDBPyConnection
+from snowflake.connector.cursor import SnowflakeCursorBase
 from snowflake.connector.errors import DatabaseError
 
 from fakesnow import users
@@ -28,7 +29,7 @@ ACCOUNT = "FAKESNOW"
 
 
 @pytest.fixture(scope="module")
-def register(fakesnow_server: dict[str, Any]) -> Iterator[Any]:
+def register(fakesnow_server: dict[str, Any]) -> Generator[Any, Any, None]:
     """Register users and their public keys, on the database the server authenticates against."""
     with (
         snowflake.connector.connect(**fakesnow_server, database="db1", schema="schema1") as conn,
@@ -85,26 +86,30 @@ def reason(duck_conn: DuckDBPyConnection, token: str) -> tuple[int, str]:
 # Logging in through the connector, end to end.
 
 
-def test_login_with_registered_key(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_with_registered_key(fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]) -> None:
     register(f"CREATE OR REPLACE USER registered RSA_PUBLIC_KEY = '{keys.public_key()}'")
 
     assert connect(fakesnow_server, "registered") == [(1,)]
 
 
-def test_login_with_login_name(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_with_login_name(fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]) -> None:
     register(f"CREATE OR REPLACE USER named LOGIN_NAME = 'named_login' RSA_PUBLIC_KEY = '{keys.public_key()}'")
 
     assert connect(fakesnow_server, "named_login") == [(1,)]
 
 
-def test_login_with_key_registered_by_alter_user(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_with_key_registered_by_alter_user(
+    fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]
+) -> None:
     register("CREATE OR REPLACE USER altered")
     register(f"ALTER USER altered SET RSA_PUBLIC_KEY = '{keys.public_key()}'")
 
     assert connect(fakesnow_server, "altered") == [(1,)]
 
 
-def test_login_with_second_registered_key(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_with_second_registered_key(
+    fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]
+) -> None:
     register(
         f"CREATE OR REPLACE USER rotating RSA_PUBLIC_KEY = '{keys.public_key()}' "
         f"RSA_PUBLIC_KEY_2 = '{keys.public_key('rsa_key_2')}'"
@@ -115,14 +120,18 @@ def test_login_with_second_registered_key(fakesnow_server: dict[str, Any], regis
     assert connect(fakesnow_server, "rotating", "rsa_key_2") == [(1,)]
 
 
-def test_login_rejects_unregistered_key(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_rejects_unregistered_key(
+    fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]
+) -> None:
     register(f"CREATE OR REPLACE USER unregistered RSA_PUBLIC_KEY = '{keys.public_key()}'")
 
     with pytest.raises(DatabaseError, match="JWT token is invalid"):
         connect(fakesnow_server, "unregistered", "rsa_key_2")
 
 
-def test_login_rejected_after_key_unset(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_rejected_after_key_unset(
+    fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]
+) -> None:
     register(f"CREATE OR REPLACE USER unsetting RSA_PUBLIC_KEY = '{keys.public_key()}'")
     assert connect(fakesnow_server, "unsetting") == [(1,)]
 
@@ -143,8 +152,6 @@ def test_password_login_unaffected(fakesnow_server: dict[str, Any]) -> None:
 
 
 # Why a token is rejected.
-
-
 def test_accepts_valid_token(registered: DuckDBPyConnection) -> None:
     assert users.verify_login_token(registered, jwt()) == "JWTUSER"
 
@@ -211,14 +218,16 @@ def test_rejects_malformed_token(registered: DuckDBPyConnection) -> None:
 # Named key pairs, which authenticate the same way as the legacy RSA_PUBLIC_KEY properties.
 
 
-def test_login_with_named_key_pair(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_with_named_key_pair(fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]) -> None:
     register("CREATE OR REPLACE USER named_pair")
     register(f"ALTER USER named_pair ADD KEY PAIR my_key PUBLIC_KEY = '{keys.public_key()}'")
 
     assert connect(fakesnow_server, "named_pair") == [(1,)]
 
 
-def test_login_with_one_of_several_named_key_pairs(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_with_one_of_several_named_key_pairs(
+    fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]
+) -> None:
     register("CREATE OR REPLACE USER two_pairs")
     register(f"ALTER USER two_pairs ADD KEY PAIR first_key PUBLIC_KEY = '{keys.public_key()}'")
     register(f"ALTER USER two_pairs ADD KEY PAIR second_key PUBLIC_KEY = '{keys.public_key('rsa_key_2')}'")
@@ -227,7 +236,9 @@ def test_login_with_one_of_several_named_key_pairs(fakesnow_server: dict[str, An
     assert connect(fakesnow_server, "two_pairs", "rsa_key_2") == [(1,)]
 
 
-def test_login_rejected_after_key_pair_removed(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_rejected_after_key_pair_removed(
+    fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]
+) -> None:
     register("CREATE OR REPLACE USER removing")
     register(f"ALTER USER removing ADD KEY PAIR my_key PUBLIC_KEY = '{keys.public_key()}'")
     assert connect(fakesnow_server, "removing") == [(1,)]
@@ -238,7 +249,9 @@ def test_login_rejected_after_key_pair_removed(fakesnow_server: dict[str, Any], 
         connect(fakesnow_server, "removing")
 
 
-def test_login_rejects_key_pair_of_another_user(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_rejects_key_pair_of_another_user(
+    fakesnow_server: dict[str, Any], register: Callable[[Any], Iterator[Any]]
+) -> None:
     register("CREATE OR REPLACE USER key_owner")
     register("CREATE OR REPLACE USER key_borrower")
     register(f"ALTER USER key_owner ADD KEY PAIR my_key PUBLIC_KEY = '{keys.public_key()}'")
@@ -247,7 +260,9 @@ def test_login_rejects_key_pair_of_another_user(fakesnow_server: dict[str, Any],
         connect(fakesnow_server, "key_borrower")
 
 
-def test_login_records_last_used_on(fakesnow_server: dict[str, Any], register: Any) -> None:
+def test_login_records_last_used_on(
+    fakesnow_server: dict[str, Any], register: Callable[[Any], SnowflakeCursorBase]
+) -> None:
     register("CREATE OR REPLACE USER tracked")
     register(f"ALTER USER tracked ADD KEY PAIR my_key PUBLIC_KEY = '{keys.public_key()}'")
     assert register("SHOW USER KEY PAIRS FOR USER tracked").fetchall()[0][8] is None
