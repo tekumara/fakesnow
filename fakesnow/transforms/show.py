@@ -783,13 +783,28 @@ def show_tables_etc(expression: Expr, current_database: str | None, current_sche
     return sqlglot.parse_one(query, read="duckdb")
 
 
+# The users table tracks more properties than SHOW USERS reports, so project its columns
+# explicitly. has_password and has_rsa_public_key are derived rather than stored.
+SQL_SHOW_USERS = """
+SELECT
+    name, created_on, login_name, display_name, first_name, last_name, email, mins_to_unlock,
+    days_to_expiry, comment, disabled, must_change_password, snowflake_lock, default_warehouse,
+    default_namespace, default_role, default_secondary_roles, ext_authn_duo, ext_authn_uid,
+    mins_to_bypass_mfa, owner, last_success_login, expires_at_time, locked_until_time,
+    case when password is null then 'false' else 'true' end as has_password,
+    case when rsa_public_key is null and rsa_public_key_2 is null then 'false' else 'true' end
+        as has_rsa_public_key,
+FROM _fs_global._fs_information_schema._fs_users
+"""
+
+
 def show_users(expression: Expr) -> Expr:
     """Transform SHOW USERS to a query against the global database's information_schema._fs_users table.
 
     https://docs.snowflake.com/en/sql-reference/sql/show-users
     """
     if isinstance(expression, exp.Show) and expression.name.upper() == "USERS":
-        return sqlglot.parse_one("SELECT * FROM _fs_global._fs_information_schema._fs_users", read="duckdb")
+        return sqlglot.parse_one(SQL_SHOW_USERS, read="duckdb")
 
     return expression
 

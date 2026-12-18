@@ -114,6 +114,11 @@ def _missing_qualifiers(node: exp.Table) -> tuple[bool, bool]:
             no_database = False
             no_schema = False
 
+    elif node.parent.key == "describe" and (style := node.parent.args.get("style")) and str(style).upper() == "USER":
+        # DESCRIBE USER names an account-level user rather than a table, so there's nothing to qualify
+        no_database = False
+        no_schema = False
+
     elif node.parent.key == "show":
         # don't require a database or schema for SHOW
         # TODO: make this more nuanced
