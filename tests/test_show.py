@@ -105,6 +105,30 @@ def test_show_columns(dcur: snowflake.connector.cursor.SnowflakeCursor):
     ]
 
 
+def test_show_columns_not_null(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table t_nullability (req int not null, opt varchar(10))")
+    dcur.execute("show columns in table t_nullability")
+    rows = {row["column_name"]: row for row in dcur.fetchall()}
+
+    assert rows["REQ"]["null?"] == "false"
+    assert rows["REQ"]["data_type"] == '{"type":"FIXED","precision":38,"scale":0,"nullable":false}'
+    assert rows["OPT"]["null?"] == "true"
+    assert rows["OPT"]["data_type"] == '{"type":"TEXT","length":10,"byteLength":40,"nullable":true,"fixed":false}'
+
+
+def test_show_tables_comment(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table t_comment (a int) comment = 'initial comment'")
+    dcur.execute("show tables like 't_comment'")
+    assert dcur.fetchall()[0]["comment"] == "initial comment"
+
+    dcur.execute("comment on table t_comment is 'updated comment'")
+    dcur.execute("show tables like 't_comment'")
+    assert dcur.fetchall()[0]["comment"] == "updated comment"
+
+    dcur.execute("show objects like 't_comment'")
+    assert dcur.fetchall()[0]["comment"] == "updated comment"
+
+
 def test_show_databases(dcur: snowflake.connector.cursor.SnowflakeCursor):
     dcur.execute("show databases")
     assert dcur.fetchall() == [
