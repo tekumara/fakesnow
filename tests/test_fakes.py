@@ -923,6 +923,16 @@ def test_numeric_aggs_varchar_implicit_cast(dcur: snowflake.connector.cursor.Dic
     assert row["MEDIAN(AMOUNT)"] == 200.0
 
 
+def test_numeric_aggs_distinct_and_decimal_precision(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("CREATE TABLE t_dec_agg (n INT, d DECIMAL(20, 10))")
+    dcur.execute("INSERT INTO t_dec_agg VALUES (1, 100000000.0000000001), (1, 123456789.9876543209), (2, 0.0000000000)")
+    dcur.execute("SELECT SUM(DISTINCT n) AS s_distinct, SUM(d) AS s_decimal FROM t_dec_agg")
+    row = dcur.fetchone()
+    assert row is not None
+    assert row["S_DISTINCT"] == 3
+    assert row["S_DECIMAL"] == Decimal("223456789.9876543210")
+
+
 def test_insert_overwrite(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("CREATE TABLE example (a INT)")
     dcur.execute("INSERT INTO example VALUES (1), (2)")

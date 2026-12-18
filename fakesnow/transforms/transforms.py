@@ -1892,30 +1892,35 @@ def _numeric_agg_col_name(expression: Expr, arg: Expr) -> str | None:
     return f"{function_name}({arg.sql(dialect='snowflake').upper()})"
 
 
+def _wrap_to_numeric(arg: Expr) -> Expr:
+    if isinstance(arg, (exp.Cast, exp.TryCast)):
+        return arg
+    if isinstance(arg, exp.Anonymous) and arg.this == "_fs_global.main._fs_to_numeric":
+        return arg
+    return exp.Anonymous(this="_fs_global.main._fs_to_numeric", expressions=[arg])
+
+
 def numeric_agg_implicit_cast(expression: Expr) -> Expr:
-    """Wrap arguments to numeric aggregate functions with TRY_CAST(... AS DOUBLE).
+    """Wrap arguments to numeric aggregate functions with _fs_to_numeric(...).
 
     Snowflake implicitly casts VARCHAR to numeric when used in aggregate functions
     like SUM(), AVG(), MEDIAN(), etc. DuckDB is strict and rejects these. This
-    transform adds an explicit TRY_CAST to match Snowflake's behavior while
-    preserving Snowflake-style column names for rewritten select projections.
-
-    Only applies when the argument is not already a Cast/TryCast expression.
+    transform wraps the argument in the typed _fs_to_numeric macro so VARCHAR values
+    are cast to DOUBLE while numeric types (such as DECIMAL and BIGINT) retain their
+    original type and precision.
 
     Example:
         >>> import sqlglot
         >>> sqlglot.parse_one("SELECT SUM(amount) FROM t").transform(numeric_agg_implicit_cast).sql()
-        'SELECT SUM(TRY_CAST(amount AS DOUBLE)) AS "SUM(AMOUNT)" FROM t'
+        'SELECT SUM(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "SUM(AMOUNT)" FROM t'
     """
     if isinstance(expression, _NUMERIC_ONLY_AGGS):
         arg = expression.this
         col_name = None if isinstance(expression.parent, exp.Alias) else _numeric_agg_col_name(expression, arg)
-        # Don't double-cast if already cast
-        if not isinstance(arg, (exp.Cast, exp.TryCast)):
-            expression.set(
-                "this",
-                exp.TryCast(this=arg, to=exp.DataType(this=exp.DataType.Type.DOUBLE)),
-            )
+        if isinstance(arg, exp.Distinct):
+            arg.set("expressions", [_wrap_to_numeric(expr) for expr in arg.expressions])
+        else:
+            expression.set("this", _wrap_to_numeric(arg))
         if col_name and isinstance(expression.parent, exp.Select):
             return exp.alias_(expression, col_name, quoted=True)
     return expression
