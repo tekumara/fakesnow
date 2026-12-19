@@ -15,6 +15,22 @@ def test_patch_nop_regexes():
         assert cur.fetchall() == [("Statement executed successfully.",)]
 
 
+def test_patch_nop_regexes_execute_string() -> None:
+    with fakesnow.patch(nop_regexes=["^CALL.*"]), snowflake.connector.connect() as conn:
+        cursors = list(conn.execute_string("CALL this_procedure_does_not_exist();"))
+        assert len(cursors) == 1
+        assert cursors[0].fetchall() == [("Statement executed successfully.",)]
+
+
+def test_patch_invalid_extra_target_cleans_up() -> None:
+    with pytest.raises(ModuleNotFoundError):  # noqa: SIM117
+        with fakesnow.patch(extra_targets="nonexistent_module_xyz.connect"):
+            pass
+
+    assert not isinstance(snowflake.connector.connect, MagicMock)
+    assert not isinstance(snowflake.connector.pandas_tools.write_pandas, MagicMock)
+
+
 def test_patch_snowflake_connector_connect(_fakesnow_no_auto_create: None) -> None:
     assert isinstance(snowflake.connector.connect, MagicMock), "snowflake.connector.connect is not mocked"
 

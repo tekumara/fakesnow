@@ -140,7 +140,6 @@ class SqlStep:
     merge_ops: tuple[str, ...] = ()
     seed: str | None = None
     switch_to_schema: tuple[str, str] | None = None
-    dropped_database: str | None = None
     dropped_schema: tuple[str, str] | None = None
 
 
@@ -663,15 +662,26 @@ def merge_operations(merge_expr: exp.Merge) -> tuple[str, ...]:
 
 
 def _prepare_native_merge(expression: exp.Merge) -> tuple[exp.Merge, tuple[str, ...]]:
-    """Lower Snowflake MERGE to DuckDB 2.0 native MERGE ... RETURNING merge_action."""
+    """Lower Snowflake MERGE to DuckDB 2.0 native MERGE (with RETURNING merge_action for multi-op)."""
     ops = merge_operations(expression)
     for when in expression.args["whens"]:
-        if isinstance(then := when.args.get("then"), exp.Update):
-            # DuckDB rejects table-qualified column names on the LHS of UPDATE SET.
+        then = when.args.get("then")
+        if isinstance(then, exp.Update):
+            # DuckDB rejects qualified column names on the LHS of UPDATE SET.
             for eq in then.expressions:
                 if isinstance(eq, exp.EQ) and isinstance(eq.this, exp.Column):
+                    eq.this.set("catalog", None)
+                    eq.this.set("db", None)
                     eq.this.set("table", None)
-    expression.set("returning", exp.Returning(expressions=[exp.var("merge_action")]))
+        elif isinstance(then, exp.Insert) and isinstance(then.this, exp.Tuple):
+            # DuckDB rejects qualified column names in WHEN NOT MATCHED THEN INSERT (t.col, ...).
+            for col in then.this.expressions:
+                if isinstance(col, exp.Column):
+                    col.set("catalog", None)
+                    col.set("db", None)
+                    col.set("table", None)
+    if len(ops) > 1:
+        expression.set("returning", exp.Returning(expressions=[exp.var("merge_action")]))
     return expression, ops
 
 
@@ -781,11 +791,8 @@ def _build_sql_step(
         if cmd.startswith("DROP"):
             table = statement.find(exp.Table)
             dname = (_ident_logical(table.this) if table else None) or ident
-            dropped_db: str | None = None
             dropped_schema: tuple[str, str] | None = None
-            if cmd == "DROP DATABASE":
-                dropped_db = dname
-            elif cmd == "DROP SCHEMA" and table and table.db:
+            if cmd == "DROP SCHEMA" and table and table.db:
                 db = _ident_logical(table.args.get("catalog")) or current_database
                 sc = _ident_logical(table.args.get("db"))
                 if db and sc:
@@ -796,7 +803,6 @@ def _build_sql_step(
                 is_ddl=True,
                 result_kind="status",
                 status_message=f"{dname} successfully dropped.",
-                dropped_database=dropped_db,
                 dropped_schema=dropped_schema,
             )
 
@@ -845,12 +851,12 @@ def plan_statement(
     # 3. Substitute $var parameters in AST.
     expression = substitute_variables(expression, variables)
 
-    # 4. Validate unqualified table/schema references.
-    check_db_and_schema(expression, database_set=database_set, schema_set=schema_set)
-
-    # 5. Resolve IDENTIFIER(...) and capture remaining parameters.
+    # 4. Resolve IDENTIFIER(...) and capture remaining parameters before checking qualifiers.
     binder = ParamBinder(expression, params)
     expression = _resolve_dynamic_identifiers(expression, binder)
+
+    # 5. Validate unqualified table/schema references.
+    check_db_and_schema(expression, database_set=database_set, schema_set=schema_set)
 
     # 6. Classify into closed typed Plan union.
     if (

@@ -98,15 +98,10 @@ def _pass1_anonymous(node: Expr) -> Expr:
     return node
 
 
-def _pass1_cast(node: Expr) -> Expr:
+def _pass2_cast(node: Expr) -> Expr:
     node = flatten_value_cast_as_varchar(node)
     if isinstance(node, exp.Cast):
-        node = timestamp_offsets(node)
-    return node
-
-
-def _pass2_cast(node: Expr) -> Expr:
-    node = json_extract_cast_as_varchar(node)
+        node = json_extract_cast_as_varchar(node)
     if isinstance(node, exp.Cast):
         node = to_timestamp(node)
     return node
@@ -132,7 +127,7 @@ _PASS1_BASE: DispatchTable = {
     exp.Drop: drop_schema_cascade,
     exp.Create: create_clone,
     exp.Trim: trim_cast_varchar,
-    exp.Cast: _pass1_cast,
+    exp.Cast: timestamp_offsets,
     exp.WithinGroup: array_agg_within_group,
     exp.StarMap: object_construct,
     exp.Struct: object_construct,
@@ -154,14 +149,12 @@ _PASS1_BASE: DispatchTable = {
     exp.Select: alias_date_trunc_projections,
 }
 
-# Pass 2: Core lowering (bracket indexing, json casts, flatten, to_timestamp, arrays, data types, date_trunc).
+# Pass 2: Core lowering (bracket indexing, flatten value & json casts, to_timestamp, arrays, data types, date_trunc).
 _PASS2_CORE: DispatchTable = {
     exp.Bracket: indices_to_json_extract,
     exp.Cast: _pass2_cast,
     exp.Upper: json_extract_cased_as_varchar,
     exp.Lower: json_extract_cased_as_varchar,
-    exp.Lateral: flatten,
-    exp.TableFromRows: flatten,
     exp.UnixToTime: to_timestamp,
     exp.Anonymous: to_timestamp,
     exp.ArrayAgg: array_agg,
@@ -176,10 +169,12 @@ _PASS2_CORE: DispatchTable = {
     exp.TimestampTrunc: date_trunc_date,
 }
 
-# Pass 3: Post-lowering (JSON precedence, regex_substr, temporal casts, join aliases, numeric agg casts).
+# Pass 3: Post-lowering (JSON precedence, flatten, regex_substr, temporal casts, join aliases, numeric agg casts).
 _PASS3_POST: DispatchTable = {
     exp.JSONExtract: json_extract_precedence,
     exp.JSONExtractScalar: json_extract_precedence,
+    exp.Lateral: flatten,
+    exp.TableFromRows: flatten,
     exp.RegexpExtract: regex_substr,
     exp.DateAdd: _pass3_dateadd,
     exp.DateDiff: datediff_string_literal_timestamp_cast,

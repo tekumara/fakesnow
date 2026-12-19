@@ -170,7 +170,13 @@ class ConnectorApi:
             fs = self.shared_fs
 
         token = secrets.token_urlsafe(32)
-        eng_session = fs.open_session(database, schema, nop_regexes=nop_regexes, autocommit=autocommit)
+        try:
+            eng_session = fs.open_session(database, schema, nop_regexes=nop_regexes, autocommit=autocommit)
+        except Exception:
+            if owned_fs is not None:
+                self._buckets.pop(owned_fs.storage.bucket_id, None)
+                owned_fs.close()
+            raise
         logger.info(f"Session login database={eng_session.database!r} schema={eng_session.schema!r} {nop_regexes=}")
         self._session_counter += 1
         self.sessions[token] = ServerSession(
@@ -251,12 +257,13 @@ class ConnectorApi:
             batch_result, _ = await run_in_threadpool(
                 eng_session.execute_batch, sql_text, batch, aggregate_all_dml=True
             )
-            assert batch_result is not None
+            if batch_result is None:
+                batch_result = QueryResult.from_rows((), (), statement_type=StatementType.UNKNOWN, rowcount=0)
             return self._query_result_response(sess, batch_result)
 
         except snowflake.connector.errors.DatabaseError as e:
             logger.info(f"{sql_text=} {type(e).__name__} {e}")
-            code = f"{e.errno:06d}"
+            code = f"{e.errno or 0:06d}"
             return JSONResponse(
                 {
                     "data": {
@@ -435,10 +442,11 @@ class ConnectorApi:
 
             if bool(request.query_params.get("delete")):
                 del self.sessions[token]
-                sess.session.close()
-                if sess.owned_fs is not None:
-                    self._buckets.pop(sess.owned_fs.storage.bucket_id, None)
-                    sess.owned_fs.close()
+                async with sess.query_lock:
+                    sess.session.close()
+                    if sess.owned_fs is not None:
+                        self._buckets.pop(sess.owned_fs.storage.bucket_id, None)
+                        sess.owned_fs.close()
 
             return JSONResponse({"data": None, "code": None, "message": None, "success": True})
         except ServerError as e:

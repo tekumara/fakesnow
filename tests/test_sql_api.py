@@ -318,3 +318,44 @@ def test_sql_api_retry_does_not_repeat_successful_statement(api: tuple[str, dict
     second = requests.post(f"{url}?requestId={request_id}&retry=true", headers=headers, json=body, timeout=30)
     assert first.status_code == second.status_code == 200
     assert submit(api, "select count(*) as n from retry_test").json()["data"] == [["1"]]
+
+
+def test_sql_api_put_returns_422(api: tuple[str, dict[str, str], str]) -> None:
+    response = submit(api, "PUT file:///tmp/nonexistent.csv @%t")
+    assert response.status_code == 422
+
+
+def test_sql_api_shutdown_interrupts_running_async_statement() -> None:
+    import contextlib
+    import socket
+    import threading
+    from time import sleep
+
+    import uvicorn
+
+    from fakesnow.server import create_app
+
+    with contextlib.closing(socket.socket(type=socket.SOCK_STREAM)) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    app = create_app()
+    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=srv.run, daemon=True)
+    thread.start()
+    while thread.is_alive() and not srv.started:
+        sleep(0.05)
+    assert srv.started
+
+    try:
+        response = requests.post(
+            f"http://127.0.0.1:{port}/api/v2/statements?async=true",
+            headers={"Authorization": "Bearer test-token", "Content-Type": "application/json"},
+            json={"statement": "select count(*) from table(generator(rowcount => 50000000))"},
+            timeout=10,
+        )
+        assert response.status_code == 202
+    finally:
+        srv.should_exit = True
+        thread.join(timeout=10)
+        assert not thread.is_alive()

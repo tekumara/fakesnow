@@ -226,3 +226,8 @@ def test_flatten_object_this_column(cur: snowflake.connector.cursor.SnowflakeCur
     """)
     rows = cur.fetchall()
     assert json.loads(rows[1][1]) == {"a": 1, "b": 2}
+
+
+def test_flatten_trim_value(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("""SELECT TRIM(f.value) FROM TABLE(FLATTEN(input => PARSE_JSON('["  hi  "]'))) f""")
+    assert cur.fetchall() == [("hi",)]

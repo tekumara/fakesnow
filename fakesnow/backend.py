@@ -227,10 +227,12 @@ def translate_duckdb_error(
         return snowflake.connector.errors.DatabaseError(msg=error.args[0], errno=250002, sqlstate="08003")
 
     if isinstance(error, duckdb.ParserException):
-        return snowflake.connector.errors.ProgrammingError(msg=error.args[0], errno=1003, sqlstate="42000")
+        return snowflake.connector.errors.ProgrammingError(
+            msg=decode_ident(error.args[0]), errno=1003, sqlstate="42000"
+        )
 
     if isinstance(error, duckdb.ConversionException):
-        msg = cast(str, error.args[0]).split("\n")[0]
+        msg = decode_ident(cast(str, error.args[0]).split("\n")[0])
         return snowflake.connector.errors.ProgrammingError(msg=msg, errno=100035, sqlstate="22007")
 
     if isinstance(error, duckdb.ConstraintException):
@@ -246,7 +248,7 @@ def translate_duckdb_error(
         return snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate="22000")
 
     if isinstance(error, duckdb.InvalidInputException):
-        message = str(error)
+        message = decode_ident(str(error))
         if "Values were not provided for the following parameters:" in message:
             return snowflake.connector.errors.ProgrammingError(msg=message, errno=2049, sqlstate="42601")
 
@@ -311,12 +313,6 @@ class DuckDBSession:
             if translated := translate_duckdb_error(exc, transformed=transformed, is_use_op=is_use_op):
                 raise translated from exc
             raise
-
-    def execute_meta(self, sql: str, params: Sequence[Any] | dict[Any, Any] | None = None) -> list[tuple[Any, ...]]:
-        """Execute metadata SQL on a separate DuckDB cursor (outside caller's DML transaction)."""
-        log_sql(sql, params)
-        with self.raw.cursor() as meta_conn:
-            return meta_conn.execute(sql, params).fetchall()
 
     def execute_raw(self, sql: str, params: Sequence[Any] | None = None) -> list[tuple[Any, ...]]:
         return self.raw.execute(sql, params).fetchall() if params is not None else self.raw.execute(sql).fetchall()

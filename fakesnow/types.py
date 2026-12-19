@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
-from typing import Any, Literal
+from typing import Any
 
 import pyarrow as pa
 
@@ -41,23 +41,6 @@ class Ident:
 
     def __str__(self) -> str:
         return self.value
-
-
-@dataclass(frozen=True)
-class SchemaName:
-    """A logical two-part Snowflake schema name."""
-
-    database: Ident
-    schema: Ident
-
-
-@dataclass(frozen=True)
-class ObjectName:
-    """A logical three-part Snowflake object name."""
-
-    database: Ident
-    schema: Ident
-    name: Ident
 
 
 class TypeKind(StrEnum):
@@ -351,24 +334,3 @@ class DescribeResult:
     columns: tuple[Column, ...] | None
     num_binds: int
     array_bind_supported: bool
-
-
-ErrorKind = Literal["programming", "integrity", "operational", "database"]
-
-
-class SnowflakeError(Exception):
-    """Engine-level Snowflake error mapped to DB-API or HTTP error responses at the edge."""
-
-    def __init__(
-        self,
-        msg: str,
-        errno: int | None = None,
-        sqlstate: str | None = None,
-        *,
-        kind: ErrorKind = "programming",
-    ) -> None:
-        super().__init__(msg)
-        self.msg = msg
-        self.errno = errno
-        self.sqlstate = sqlstate
-        self.kind = kind

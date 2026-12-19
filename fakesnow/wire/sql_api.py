@@ -75,6 +75,18 @@ class SqlApi:
             Route("/api/v2/statements/{handle}/cancel", self.cancel, methods=["POST"]),
         ]
 
+    async def close(self) -> None:
+        """Cancel and await all running SQL API tasks before shutting down FakeSnow."""
+        tasks: list[asyncio.Task[None]] = []
+        for statement in list(self.statements.values()):
+            if statement.task is not None and not statement.task.done():
+                statement.interrupt()
+                tasks.append(statement.task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.statements.clear()
+        self.requests.clear()
+
     @staticmethod
     def _authorize(request: Request) -> JSONResponse | None:
         # Like the connector login endpoint, Fakesnow does not authenticate credentials.
@@ -234,7 +246,12 @@ class SqlApi:
                 return {}
             statement.session = session
             result = session.execute(body["statement"], bindings)
-            assert isinstance(result, QueryResult)
+            if not isinstance(result, QueryResult):
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="PUT is not supported via the SQL API.",
+                    errno=1003,
+                    sqlstate="0A000",
+                )
             rows = to_json_rows(result.table, result.columns, nullable)
             partitions = [rows[i : i + PARTITION_ROWS] for i in range(0, len(rows), PARTITION_ROWS)] or [[]]
             partition_info = [{"rowCount": len(part), "uncompressedSize": 0} for part in partitions]

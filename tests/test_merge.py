@@ -377,3 +377,31 @@ def test_merge_no_rows_affected_returns_integer_counts(dcur: snowflake.connector
     dcur.execute(merge)
     assert dcur.fetchall() == [{"number of rows inserted": 0, "number of rows updated": 0}]
     assert dcur.rowcount == 0
+
+
+def test_merge_qualified_update_and_insert_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE OR REPLACE TABLE t (id INT, val VARCHAR)")
+    cur.execute("INSERT INTO t VALUES (1, 'old')")
+
+    cur.execute("""
+        MERGE INTO db1.schema1.t USING (SELECT 1 AS id, 'new' AS val UNION ALL SELECT 2, 'ins') s
+        ON db1.schema1.t.id = s.id
+        WHEN MATCHED THEN UPDATE SET db1.schema1.t.val = s.val
+        WHEN NOT MATCHED THEN INSERT (t.id, t.val) VALUES (s.id, s.val)
+    """)
+    assert cur.fetchall() == [(1, 1)]
+    cur.execute("SELECT id, val FROM t ORDER BY id")
+    assert cur.fetchall() == [(1, "new"), (2, "ins")]
+
+
+def test_merge_single_op_with_merge_action_column(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE OR REPLACE TABLE t (id INT, merge_action VARCHAR)")
+    cur.execute("INSERT INTO t VALUES (1, 'keep')")
+
+    cur.execute("""
+        MERGE INTO t USING (SELECT 1 AS id, 'updated' AS ma) s ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET t.merge_action = s.ma
+    """)
+    assert cur.fetchall() == [(1,)]
+    cur.execute("SELECT id, merge_action FROM t")
+    assert cur.fetchall() == [(1, "updated")]

@@ -288,3 +288,13 @@ def test_autocommit_false_runtime_failure_keeps_transaction(
         commit(conn, cur)
         conn.rollback()
         assert cur.execute("SELECT count(*) FROM runtime_failure").fetchone() == (1,)
+
+
+def test_set_autocommit_commits_explicit_begin_transaction(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute("CREATE OR REPLACE TABLE explicit_begin (id int)")
+        cur.execute("BEGIN")
+        cur.execute("INSERT INTO explicit_begin VALUES (1)")
+        conn.autocommit(False)
+        conn.rollback()
+        assert cur.execute("SELECT count(*) FROM explicit_begin").fetchone() == (1,)

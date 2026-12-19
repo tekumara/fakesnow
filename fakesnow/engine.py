@@ -126,8 +126,10 @@ class FakeSnow:
             )
 
     def close(self) -> None:
-        self._backend.close()
-        self.storage.close()
+        try:
+            self._backend.close()
+        finally:
+            self.storage.close()
 
 
 class Session:
@@ -199,7 +201,7 @@ class Session:
         return self._autocommit
 
     def set_autocommit(self, mode: bool) -> None:
-        if not self._autocommit:
+        if self._in_transaction or not self._autocommit:
             self._duck.commit()
             self._in_transaction = False
         self._autocommit = mode
@@ -321,7 +323,7 @@ class Session:
                 return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
 
             expression = parse_one(command)
-            return self.execute_parsed(expression, params)
+            return self.execute_parsed(expression, params, check_nop=False)
         except ParseError as e:
             raise syntax_error(e) from None
         except NotImplementedError as e:
@@ -332,9 +334,16 @@ class Session:
         self,
         expression: Expr,
         params: Sequence[Any] | dict[Any, Any] | None = None,
+        *,
+        check_nop: bool = True,
     ) -> QueryResult | UploadSpec:
         """Plan and execute an already-parsed Snowflake AST."""
         try:
+            if check_nop and self.nop_regexes:
+                sql_text = expression.sql(dialect="snowflake")
+                if any(re.match(p, sql_text, re.IGNORECASE) for p in self.nop_regexes):
+                    return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
+
             plan = plan_statement(
                 expression,
                 current_database=self._database,
@@ -345,11 +354,6 @@ class Session:
                 params=params,
             )
             return self._execute_plan(plan)
-        except duckdb.InvalidInputException as e:
-            message = str(e)
-            if "Values were not provided for the following parameters:" not in message:
-                raise
-            raise snowflake.connector.errors.ProgrammingError(msg=message, errno=2049, sqlstate="42601") from None
         except ParseError as e:
             raise syntax_error(e) from None
         except NotImplementedError as e:
@@ -698,10 +702,15 @@ class Session:
             bound.commit(in_transaction=self._in_transaction)
             return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
 
-        transformed = expand_create_table_as(
-            bound.expression,
-            lambda select: [str(row[0]) for row in self._duck.execute_raw(f"DESCRIBE {select}")],
-        )
+        def _describe_select_columns(select: Expr) -> list[str]:
+            desc_params = params if select.find(exp.Placeholder) else None
+            desc_sql = f"DESCRIBE {select.sql(dialect='duckdb')}"
+            desc_mat = self._duck.execute_relation(desc_sql, desc_params, transformed=bound.expression)
+            assert desc_mat is not None
+            desc_table, _ = desc_mat
+            return [str(col) for col in desc_table.column(0).to_pylist()]
+
+        transformed = expand_create_table_as(bound.expression, _describe_select_columns)
         sql = transformed.sql(dialect="duckdb")
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))
@@ -717,17 +726,16 @@ class Session:
 
         if step.switch_to_schema is not None:
             db, sc = step.switch_to_schema
-            self._duck.set_schema(db, sc)
+            try:
+                self._duck.set_schema(db, sc)
+            except Exception as e:
+                if translated := backend.translate_duckdb_error(e, is_use_op=True):
+                    raise translated from e
+                raise
             self._database = db
             self.database_set = True
             self._schema = sc
             self.schema_set = True
-
-        if step.dropped_database is not None and step.dropped_database == self._database:
-            self._database = None
-            self._schema = None
-            self.database_set = False
-            self.schema_set = False
 
         if step.dropped_schema is not None and self.schema_set:
             dropped_db, dropped_sc = step.dropped_schema
@@ -761,11 +769,16 @@ class Session:
 
         if step.result_kind == "merge":
             assert mat is not None
-            table, _ = mat
-            action_counts = Counter(
-                _MERGE_ACTION_TO_OP[action] for action in table.column(0).to_pylist() if action in _MERGE_ACTION_TO_OP
-            )
-            counts = [(f"number of rows {op}", action_counts[op]) for op in step.merge_ops]
+            if len(step.merge_ops) == 1:
+                counts = [(f"number of rows {step.merge_ops[0]}", _affected_count(mat))]
+            else:
+                table, _ = mat
+                action_counts = Counter(
+                    _MERGE_ACTION_TO_OP[action]
+                    for action in table.column(0).to_pylist()
+                    if action in _MERGE_ACTION_TO_OP
+                )
+                counts = [(f"number of rows {op}", action_counts[op]) for op in step.merge_ops]
             return self._cache(QueryResult.dml_counts(counts, statement_type=statement_type))
 
         if step.result_kind == "describe_table":

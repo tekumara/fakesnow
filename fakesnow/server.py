@@ -18,17 +18,32 @@ def create_app(*, db_path: str | os.PathLike | None = None) -> Starlette:
     shared_fs = FakeSnow(db_path=db_path)
     connector_api = ConnectorApi(shared_fs)
     sql_api = SqlApi(shared_fs)
+    closed = False
+
+    def _close_sync() -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        try:
+            connector_api.close()
+        finally:
+            shared_fs.close()
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncGenerator[None]:
         try:
             yield
         finally:
-            connector_api.close()
-            shared_fs.close()
+            try:
+                await sql_api.close()
+            finally:
+                _close_sync()
 
-    return Starlette(
+    app = Starlette(
         debug=True,
         routes=[*connector_api.routes, *sql_api.routes],
         lifespan=lifespan,
     )
+    app.state.cleanup = _close_sync
+    return app
