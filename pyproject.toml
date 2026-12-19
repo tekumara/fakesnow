@@ -1,7 +1,7 @@
 [project]
 name = "fakesnow"
 description = "Fake Snowflake Connector for Python. Run, mock and test Snowflake DB locally."
-version = "0.14.1"
+version = "0.14.2"
 readme = "README.md"
 license = { file = "LICENSE" }
 classifiers = ["License :: OSI Approved :: MIT License"]
@@ -11,7 +11,7 @@ dependencies = [
     "duckdb~=2.0.1",
     "pyarrow",
     "snowflake-connector-python",
-    "sqlglot~=30.40.0",
+    "sqlglot~=30.41.0",
 ]
 
 [project.urls]
@@ -32,7 +32,7 @@ dev = [
     # to fix https://github.com/pandas-dev/pandas/issues/56995
     "pandas-stubs",
     "pre-commit~=4.7",
-    "pyarrow-stubs==20.0.0.20260819",
+    "pyarrow-stubs==20.0.0.20261214",
     "pytest~=9.2",
     "ruff~=0.17.6",
     "snowflake-connector-python[pandas]",

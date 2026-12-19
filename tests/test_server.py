@@ -289,6 +289,70 @@ def test_server_query_reports_output_format_parameters(server_query: ServerQuery
     assert params["TIME_OUTPUT_FORMAT"] == "HH24:MI:SS"
     assert params["TIMESTAMP_OUTPUT_FORMAT"] == "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM"
     assert params["TIMESTAMP_NTZ_OUTPUT_FORMAT"] == "YYYY-MM-DD HH24:MI:SS.FF3"
+    assert params["TIMESTAMP_TZ_OUTPUT_FORMAT"] == ""
+    assert params["TIMESTAMP_LTZ_OUTPUT_FORMAT"] == ""
+    assert "JDBC_TREAT_DECIMAL_AS_INT" not in params
+
+
+@pytest.mark.parametrize(
+    ("login_extra", "overrides", "expected"),
+    [
+        pytest.param(
+            {},
+            {
+                "TIME_OUTPUT_FORMAT": "HH24:MI:SS.FF9",
+                "TIMESTAMP_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM',
+                "TIMESTAMP_NTZ_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF6',
+                "TIMESTAMP_TZ_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF3 TZHTZM',
+                "TIMESTAMP_LTZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM",
+            },
+            None,
+            id="output-formats",
+        ),
+        pytest.param(
+            {"CLIENT_APP_ID": "JDBC", "CLIENT_APP_VERSION": "3.20.0"},
+            {},
+            {"JDBC_TREAT_DECIMAL_AS_INT": True},
+            id="jdbc-decimal-default",
+        ),
+        pytest.param(
+            {"CLIENT_APP_ID": "JDBC", "CLIENT_APP_VERSION": "3.20.0"},
+            {"JDBC_TREAT_DECIMAL_AS_INT": "FALSE"},
+            {"JDBC_TREAT_DECIMAL_AS_INT": False},
+            id="jdbc-decimal-false",
+        ),
+    ],
+)
+def test_server_echoes_login_session_parameters(
+    server: dict,
+    login_extra: dict[str, str],
+    overrides: dict[str, str],
+    expected: dict[str, str | bool] | None,
+) -> None:
+    expected_params = overrides if expected is None else expected
+    base_url = f"http://{server['host']}:{server['port']}"
+    login = requests.post(
+        f"{base_url}/session/v1/login-request",
+        json={"data": login_extra | {"SESSION_PARAMETERS": server["session_parameters"] | overrides}},
+        timeout=5,
+    )
+    login.raise_for_status()
+    login_data = login.json()["data"]
+    headers = {"Authorization": f'Snowflake Token="{login_data["token"]}"'}
+    try:
+        query = requests.post(
+            f"{base_url}/queries/v1/query-request",
+            headers=headers,
+            json={"sqlText": "select 1"},
+            timeout=5,
+        )
+        query.raise_for_status()
+        for response_data in (login_data, query.json()["data"]):
+            params = {p["name"]: p["value"] for p in response_data["parameters"]}
+            assert {k: params.get(k) for k in expected_params} == expected_params
+            assert all(type(params.get(k)) is type(v) for k, v in expected_params.items())
+    finally:
+        requests.post(f"{base_url}/session?delete=true", headers=headers, timeout=5).raise_for_status()
 
 
 @pytest.mark.parametrize(
@@ -340,19 +404,17 @@ def test_server_query_result_format_selection(
 
 
 def test_server_executemany_qmark(server: dict) -> None:
+    rows = [(1, None, 1.5), (2, "two", 3.0), (3, "three", 4.5)]
     with (
         snowflake.connector.connect(**server, database="db1", schema="schema1", paramstyle="qmark") as conn,
         conn.cursor() as cur,
     ):
-        cur.execute("create or replace table example (id int, name varchar)")
-        cur.executemany("insert into example values (?, ?)", [(1, "one"), (2, "two"), (3, "three")])
+        cur.execute("create or replace table example (id int, name varchar, price double)")
+        cur.executemany("insert into example values (?, ?, ?)", rows)
+        assert cur.rowcount == len(rows)
 
-        cur.execute("select id, name from example order by id")
-        assert cur.fetchall() == [
-            (1, "one"),
-            (2, "two"),
-            (3, "three"),
-        ]
+        cur.execute("select id, name, price from example order by id")
+        assert cur.fetchall() == rows
 
 
 def test_server_array_binding_returns_one_count_row(server_query: ServerQuery) -> None:

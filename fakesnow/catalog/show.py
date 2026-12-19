@@ -241,6 +241,7 @@ def _show_keys(
         allow_table=True,
     )
     pkey_name = f"LOWER({sql_decode('''CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')''')})"
+    declared = "_fs_global._fs_information_schema._fs_constraints"
     if kind == "FOREIGN":
         select_sql = f"""
             SELECT
@@ -262,11 +263,11 @@ def _show_keys(
                 'NOT DEFERRABLE' as deferrability,
                 'false' as rely,
                 null as "comment"
-            FROM duckdb_constraints
+            FROM {declared}
             WHERE constraint_type = 'PRIMARY KEY'
-              AND table_name NOT LIKE '_fs_%'
         """
     else:
+        declared_type = "PRIMARY KEY" if kind == "PRIMARY" else "UNIQUE"
         select_sql = f"""
             SELECT
                 to_timestamp(0)::timestamptz as created_on,
@@ -278,9 +279,8 @@ def _show_keys(
                 {pkey_name} AS constraint_name,
                 'false' as rely,
                 null as "comment"
-            FROM duckdb_constraints
-            WHERE constraint_type = '{kind} KEY'
-              AND table_name NOT LIKE '_fs_%'
+            FROM {declared}
+            WHERE constraint_type = '{declared_type}'
         """
 
     extra: list[str] = []
@@ -484,11 +484,8 @@ LEFT JOIN (
         {sql_decode("col")} AS col,
         bool_or(constraint_type = 'PRIMARY KEY') AS pk,
         bool_or(constraint_type = 'UNIQUE') AS uq
-    FROM duckdb_constraints(), UNNEST(constraint_column_names) AS u(col)
-    WHERE database_name = ${{constraint_catalog}}
-      AND schema_name = ${{constraint_schema}}
-      AND table_name = ${{constraint_table}}
-      AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+    FROM ${{constraint_source}}, UNNEST(constraint_column_names) AS u(col)
+    WHERE ${{constraint_where}}
     GROUP BY col
 ) c ON c.col = column_name
 WHERE table_catalog = ${{catalog}} AND table_schema = ${{schema}} AND table_name = ${{table}}
@@ -522,18 +519,22 @@ def describe_table_sql(
     table: str,
     *,
     source: str = "_fs_information_schema._fs_columns",
-    constraint_target: tuple[str, str, str] | None = None,
+    constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
+    constraint_where: str | None = None,
 ) -> str:
     """Build Snowflake-compatible DESCRIBE TABLE/VIEW SQL."""
-    c_catalog, c_schema, c_table = constraint_target or (catalog or "", schema or "", table)
+    if constraint_where is None:
+        c_cat = exp.Literal.string(catalog or "").sql(dialect="duckdb")
+        c_sch = exp.Literal.string(schema or "").sql(dialect="duckdb")
+        c_tbl = exp.Literal.string(table).sql(dialect="duckdb")
+        constraint_where = f"database_name = {c_cat} AND schema_name = {c_sch} AND table_name = {c_tbl}"
     return _SQL_DESCRIBE_TABLE.substitute(
         source=source,
+        constraint_source=constraint_source,
+        constraint_where=constraint_where,
         catalog=exp.Literal.string(decode_ident(catalog or "")).sql(dialect="duckdb"),
         schema=exp.Literal.string(decode_ident(schema or "")).sql(dialect="duckdb"),
         table=exp.Literal.string(decode_ident(table)).sql(dialect="duckdb"),
-        constraint_catalog=exp.Literal.string(c_catalog).sql(dialect="duckdb"),
-        constraint_schema=exp.Literal.string(c_schema).sql(dialect="duckdb"),
-        constraint_table=exp.Literal.string(c_table).sql(dialect="duckdb"),
     )
 
 

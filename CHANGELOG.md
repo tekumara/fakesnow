@@ -2,6 +2,29 @@
 
 # Changelog
 
+## [0.14.2](https://github.com/tekumara/fakesnow/compare/v0.14.1...v0.14.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* echo login session parameters in server responses ([#544](https://github.com/tekumara/fakesnow/issues/544)) ([beabd0b](https://github.com/tekumara/fakesnow/commit/beabd0b5f99229238632a407d95625028fb417aa))
+* preserve DISTINCT and DECIMAL precision in numeric aggregates ([#546](https://github.com/tekumara/fakesnow/issues/546)) ([d2ba204](https://github.com/tekumara/fakesnow/commit/d2ba204089f9665e9e178cb98b4b7cc15cd0d16c))
+* record constraints on standard tables without enforcing them ([#540](https://github.com/tekumara/fakesnow/issues/540)) ([60faa9d](https://github.com/tekumara/fakesnow/commit/60faa9d8b479cdc53bd6adbc195e2489b7ae1c62))
+* reject unquoted names Snowflake reserves, such as QUALIFY and ORDER ([#482](https://github.com/tekumara/fakesnow/issues/482)) ([eddaf33](https://github.com/tekumara/fakesnow/commit/eddaf33c35ea3ec50ddc2e31ee28c48238889733))
+* reject unquoted ROWS as an identifier or alias ([0d2eda5](https://github.com/tekumara/fakesnow/commit/0d2eda5223cb4ccf4446967bf6623fc98a089097))
+* return column nullability in SHOW COLUMNS and table comments in SHOW TABLES ([#545](https://github.com/tekumara/fakesnow/issues/545)) ([532f688](https://github.com/tekumara/fakesnow/commit/532f688f0effc9c93ccb744683e2b8fcf640a6c6))
+
+
+### Performance Improvements
+
+* batch simple INSERT VALUES via Arrow in executemany ([#547](https://github.com/tekumara/fakesnow/issues/547)) ([bcbd2d2](https://github.com/tekumara/fakesnow/commit/bcbd2d293804cf3843c4cce6cc26c7970f2415a2))
+
+
+### Chores
+
+* **deps:** update sqlglot to 30.41.0 ([fcc07f7](https://github.com/tekumara/fakesnow/commit/fcc07f73535c1a5584626296a77bd040bb844af4))
+* **deps:** upgrade pyarrow-stubs to 20.0.0.20261214 ([9ee0684](https://github.com/tekumara/fakesnow/commit/9ee0684027e5799f42a10c9c4b9deb2de7e06b9d))
+
 ## [0.14.1](https://github.com/tekumara/fakesnow/compare/v0.14.0...v0.14.1) (2026-12-15)
 
 

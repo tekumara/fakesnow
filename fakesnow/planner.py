@@ -14,7 +14,7 @@ from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import traverse_scope
 
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, is_show_statement, parts_from_var
-from fakesnow.dialect import parse_options, statement_type_of
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, parse_options, statement_type_of
 from fakesnow.lowering import expand_statements
 from fakesnow.types import StatementType
 
@@ -362,20 +362,22 @@ def _resolve_dynamic_identifiers(expression: Expr, binder: ParamBinder) -> Expr:
         if val.startswith('"') and val.endswith('"'):
             return exp.Table(this=exp.Identifier(this=val[1:-1], quoted=True))
 
-        parts = [(p[1:-1], True) if p.startswith('"') and p.endswith('"') else (p, False) for p in val.split(".")]
+        parts: list[exp.Identifier] = []
+        for p in val.split("."):
+            if p.startswith('"') and p.endswith('"'):
+                parts.append(exp.Identifier(this=p[1:-1], quoted=True))
+            elif p.lower() in SNOWFLAKE_RESERVED_NAMES:
+                # Quote reserved names so FakesnowDuckDB leaves only real SQL keywords unquoted;
+                # uppercase first because upper_case_unquoted_identifiers treats quoted lowercase as case-sensitive.
+                parts.append(exp.Identifier(this=p.upper(), quoted=True))
+            else:
+                parts.append(exp.Identifier(this=p, quoted=False))
         if len(parts) == 1:
-            return exp.Table(this=exp.Identifier(this=parts[0][0], quoted=parts[0][1]))
+            return exp.Table(this=parts[0])
         if len(parts) == 2:
-            return exp.Table(
-                this=exp.Identifier(this=parts[1][0], quoted=parts[1][1]),
-                db=exp.Identifier(this=parts[0][0], quoted=parts[0][1]),
-            )
+            return exp.Table(this=parts[1], db=parts[0])
         if len(parts) == 3:
-            return exp.Table(
-                this=exp.Identifier(this=parts[2][0], quoted=parts[2][1]),
-                db=exp.Identifier(this=parts[1][0], quoted=parts[1][1]),
-                catalog=exp.Identifier(this=parts[0][0], quoted=parts[0][1]),
-            )
+            return exp.Table(this=parts[2], db=parts[1], catalog=parts[0])
         return exp.Table(this=exp.Identifier(this=val, quoted=False))
 
     return expression.transform(_transform, copy=False)

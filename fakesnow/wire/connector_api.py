@@ -63,6 +63,24 @@ def _use_json_results(data: dict[str, Any], session_params: dict[str, Any]) -> b
     return str(session_params.get(param) or default).upper() != "ARROW"
 
 
+_DEFAULT_QUERY_PARAMETERS: dict[str, str] = {
+    "TIMEZONE": "Etc/UTC",
+    "BINARY_OUTPUT_FORMAT": "HEX",
+    "DATE_OUTPUT_FORMAT": "YYYY-MM-DD",
+    "TIME_OUTPUT_FORMAT": "HH24:MI:SS",
+    "TIMESTAMP_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
+    "TIMESTAMP_NTZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3",
+    "TIMESTAMP_TZ_OUTPUT_FORMAT": "",
+    "TIMESTAMP_LTZ_OUTPUT_FORMAT": "",
+}
+
+
+def _parse_bool(value: object) -> bool:
+    if value is None:
+        return True
+    return value.lower() == "true" if isinstance(value, str) else bool(value)
+
+
 @dataclass
 class ServerSession:
     session: Session
@@ -72,6 +90,7 @@ class ServerSession:
     query_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     json_results: bool = True
     owned_fs: FakeSnow | None = None
+    parameters: dict[str, Any] = field(default_factory=lambda: dict(_DEFAULT_QUERY_PARAMETERS))
 
 
 @dataclass
@@ -154,9 +173,12 @@ class ConnectorApi:
         nop_regexes = session_params.get("NOP_REGEXES")
         if isinstance(nop_regexes, str):
             nop_regexes = json.loads(nop_regexes)
-        autocommit = session_params.get("AUTOCOMMIT", True)
-        if isinstance(autocommit, str):
-            autocommit = autocommit.lower() == "true"
+        autocommit = _parse_bool(session_params.get("AUTOCOMMIT"))
+        query_parameters: dict[str, Any] = {
+            name: session_params.get(name, default) for name, default in _DEFAULT_QUERY_PARAMETERS.items()
+        }
+        if body_json["data"].get("CLIENT_APP_ID") == "JDBC":
+            query_parameters["JDBC_TREAT_DECIMAL_AS_INT"] = _parse_bool(session_params.get("JDBC_TREAT_DECIMAL_AS_INT"))
 
         owned_fs: FakeSnow | None = None
         if db_path := session_params.get("FAKESNOW_DB_PATH"):
@@ -184,6 +206,7 @@ class ConnectorApi:
             storage=fs.storage,
             json_results=_use_json_results(body_json["data"], session_params),
             owned_fs=owned_fs,
+            parameters=query_parameters,
         )
         return JSONResponse(
             {
@@ -203,6 +226,7 @@ class ConnectorApi:
                         # clients read this to decide whether to bind an array inline or stage it
                         # first. 0 keeps them inline, ie: no PUT, which we don't support well yet.
                         {"name": "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD", "value": 0},
+                        *({"name": name, "value": value} for name, value in query_parameters.items()),
                     ],
                     "sessionInfo": {
                         "databaseName": eng_session.database,
@@ -301,14 +325,7 @@ class ConnectorApi:
         return JSONResponse(
             {
                 "data": {
-                    "parameters": [
-                        {"name": "TIMEZONE", "value": "Etc/UTC"},
-                        {"name": "BINARY_OUTPUT_FORMAT", "value": "HEX"},
-                        {"name": "DATE_OUTPUT_FORMAT", "value": "YYYY-MM-DD"},
-                        {"name": "TIME_OUTPUT_FORMAT", "value": "HH24:MI:SS"},
-                        {"name": "TIMESTAMP_OUTPUT_FORMAT", "value": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM"},
-                        {"name": "TIMESTAMP_NTZ_OUTPUT_FORMAT", "value": "YYYY-MM-DD HH24:MI:SS.FF3"},
-                    ],
+                    "parameters": [{"name": name, "value": value} for name, value in sess.parameters.items()],
                     "rowtype": rowtype,
                     "total": total,
                     # results are never chunked, so every row is returned inline. The Node.js connector

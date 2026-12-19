@@ -23,6 +23,18 @@ create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
 )
 """
 
+# Snowflake records PRIMARY KEY and UNIQUE constraints on standard tables without enforcing them, so
+# fakesnow keeps declared constraints here instead of handing them to duckdb, which would enforce them
+SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_CONSTRAINTS = """
+create table if not exists _fs_global._fs_information_schema._fs_constraints (
+    database_name varchar,
+    schema_name varchar,
+    table_name varchar,
+    constraint_type varchar,
+    constraint_column_names varchar[]
+)
+"""
+
 # Replicates the output structure of https://docs.snowflake.com/en/sql-reference/sql/show-users
 SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_USERS_TABLE = """
 create table if not exists _fs_global._fs_information_schema._fs_users (
@@ -225,18 +237,19 @@ SELECT
     column_name as "column_name",
     CASE
         WHEN data_type = 'NUMBER' THEN
-            '{"type":"FIXED","precision":' || numeric_precision || ',"scale":' || numeric_scale || ',"nullable":true}'
+            '{"type":"FIXED","precision":' || numeric_precision || ',"scale":' ||
+            numeric_scale || ',"nullable":' || nullable || '}'
         WHEN data_type = 'TEXT' THEN
             '{"type":"TEXT","length":' || coalesce(character_maximum_length,16777216) || ',"byteLength":' ||
-            coalesce(character_octet_length, 67108864) || ',"nullable":true,"fixed":false}'
+            coalesce(character_octet_length, 67108864) || ',"nullable":' || nullable || ',"fixed":false}'
         WHEN data_type in ('TIMESTAMP_NTZ','TIMESTAMP_TZ','TIME') THEN
-            '{"type":"' || data_type || '","precision":0,"scale":9,"nullable":true}'
-        WHEN data_type = 'FLOAT' THEN '{"type":"REAL","nullable":true}'
+            '{"type":"' || data_type || '","precision":0,"scale":9,"nullable":' || nullable || '}'
+        WHEN data_type = 'FLOAT' THEN '{"type":"REAL","nullable":' || nullable || '}'
         WHEN data_type = 'BINARY' THEN
-            '{"type":"BINARY","length":8388608,"byteLength":8388608,"nullable":true,"fixed":true}'
-        ELSE '{"type":"' || data_type || '","nullable":true}'
+            '{"type":"BINARY","length":8388608,"byteLength":8388608,"nullable":' || nullable || ',"fixed":true}'
+        ELSE '{"type":"' || data_type || '","nullable":' || nullable || '}'
     END as "data_type",
-    CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'false' END as "null?",
+    CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'NOT_NULL' END as "null?",
     COALESCE(column_default, '') as "default",
     'COLUMN' as "kind",
     '' as "expression",
@@ -244,7 +257,10 @@ SELECT
     table_catalog as "database_name",
     '' as "autoincrement",
     NULL as "schema_evolution_record"
-FROM _fs_global._fs_information_schema._fs_columns
+FROM (
+    SELECT *, CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable
+    FROM _fs_global._fs_information_schema._fs_columns
+)
 ORDER BY table_catalog, table_schema, table_name, ordinal_position
 """
 
@@ -370,11 +386,11 @@ SQL_CREATE_VIEW_SHOW_OBJECTS = f"""
 create view if not exists _fs_global._fs_information_schema._fs_show_objects as
 select
     to_timestamp(0)::timestamptz as created_on,
-    {sql_decode("table_name")} as name,
-    {sql_decode("table_catalog")} as database_name,
-    {sql_decode("table_schema")} as schema_name,
-    case when table_type='BASE TABLE' then 'TABLE' else table_type end as 'kind',
-    '' as comment,
+    {sql_decode("tables.table_name")} as name,
+    {sql_decode("tables.table_catalog")} as database_name,
+    {sql_decode("tables.table_schema")} as schema_name,
+    case when tables.table_type='BASE TABLE' then 'TABLE' else tables.table_type end as 'kind',
+    coalesce(ddb_tables.comment, '') as comment,
     '' as cluster_by,
     0 as rows,
     0 as bytes,
@@ -384,9 +400,13 @@ select
     'N' as is_hybrid,
     'N' as is_dynamic,
     'N' as is_iceberg
-from information_schema.tables
-where not (table_schema == '_fs_information_schema')
-  and table_catalog != 'temp'
+from information_schema.tables tables
+left join duckdb_tables ddb_tables
+  on ddb_tables.database_name = tables.table_catalog
+ and ddb_tables.schema_name = tables.table_schema
+ and ddb_tables.table_name = tables.table_name
+where not (tables.table_schema == '_fs_information_schema')
+  and tables.table_catalog != 'temp'
 """
 
 SQL_CREATE_VIEW_SHOW_TABLES = f"""
@@ -395,9 +415,9 @@ select
     to_timestamp(0)::timestamptz as created_on,
     {sql_decode("table_name")} as name,
     'TABLE' as kind,
-    {sql_decode("table_catalog")} as database_name,
-    {sql_decode("table_schema")} as schema_name,
-    '' as comment,
+    {sql_decode("database_name")} as database_name,
+    {sql_decode("schema_name")} as schema_name,
+    coalesce(comment, '') as comment,
     '' as cluster_by,
     0 as rows,
     0 as bytes,
@@ -417,9 +437,9 @@ select
     'N' as is_iceberg,
     'N' as is_dynamic,
     'N' as is_immutable
-from information_schema.tables
-where not (table_schema == '_fs_information_schema')
-and table_type = 'BASE TABLE'
+from duckdb_tables
+where not (schema_name == '_fs_information_schema')
+and not temporary
 """
 
 SQL_CREATE_VIEW_SHOW_VIEWS = f"""
@@ -594,6 +614,7 @@ def global_init_sql() -> str:
     return f"""
         {SQL_CREATE_GLOBAL_FS_INFORMATION_SCHEMA};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_EXT};
+        {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_CONSTRAINTS};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_VIEW};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_USERS_TABLE};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_STAGES_TABLE};

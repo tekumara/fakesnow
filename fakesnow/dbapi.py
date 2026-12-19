@@ -238,7 +238,7 @@ class FakeSnowflakeCursor:
     def executemany(
         self,
         command: str,
-        seqparams: Sequence[Any] | dict[str, Any],
+        seqparams: Iterable[Any] | dict[str, Any],
         **kwargs: Any,
     ) -> FakeSnowflakeCursor:
         if isinstance(seqparams, dict):
@@ -251,12 +251,15 @@ class FakeSnowflakeCursor:
         self._rowcount_override = None
 
         try:
-            statements = (
-                (self._rewrite_with_params(command, p) for p in seqparams)
-                if self._paramstyle in ("pyformat", "format")
-                else ((command, p) for p in seqparams)
-            )
-            result, affected_count = self._session.execute_statements(statements, aggregate_all_dml=False)
+            if self._paramstyle in ("pyformat", "format"):
+                statements = (self._rewrite_with_params(command, p) for p in seqparams)
+                result, affected_count = self._session.execute_statements(statements, aggregate_all_dml=False)
+            elif self._paramstyle == "qmark":
+                result, affected_count = self._session.execute_batch(command, seqparams, aggregate_all_dml=False)
+            else:
+                result, affected_count = self._session.execute_statements(
+                    ((command, p) for p in seqparams), aggregate_all_dml=False
+                )
             self._result = result
             self._rowcount_override = affected_count
             return self

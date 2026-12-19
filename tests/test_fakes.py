@@ -793,6 +793,87 @@ def test_unquoted_identifiers_are_upper_cased(dcur: snowflake.connector.cursor.S
     ]
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "all",
+        "by",
+        "check",
+        "column",
+        "create",
+        "group",
+        "ilike",
+        "in",
+        "is",
+        "order",
+        "qualify",
+        "some",
+        "table",
+        "tablesample",
+        "to",
+    ],
+)
+def test_unquoted_column_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create table example ({name} int)")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+
+
+@pytest.mark.parametrize("name", ["any", "null", "unique"])
+def test_unquoted_table_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, name: str):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"create table {name} (x int)")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select count(*) as rows from example",
+        "select * from (values (1)) as rows(x)",
+        "create table rows (x int)",
+    ],
+)
+def test_unquoted_rows_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, query: str):
+    if "from example" in query:
+        cur.execute("create table example (id int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(query)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+
+
+def test_quoted_rows_alias_allowed(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (id int)")
+    cur.execute('select count(*) as "ROWS" from example')
+    assert cur.fetchall() == [(0,)]
+
+
+def test_rows_window_frame_allowed(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (id int)")
+    cur.execute("select sum(id) over (order by id rows between unbounded preceding and current row) from example")
+    assert cur.fetchall() == []
+
+
+def test_identifier_reserved_table_qualifier(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create table "GROUP" (x int)')
+    cur.execute('insert into "GROUP" values (7)')
+    cur.execute("""select identifier('group.x') from "GROUP" """)
+    assert cur.fetchall() == [(7,)]
+
+
+def test_identifier_reserved_table_name(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table identifier('group') (x int)")
+    cur.execute("insert into identifier('group') values (7)")
+    cur.execute("select x from identifier('group')")
+    assert cur.fetchall() == [(7,)]
+
+
+def test_identifier_table_rejects_reserved_column_name(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("create table identifier('example') (qualify int)")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+
+
 def test_timestamp_ltz_with_precision(cur: snowflake.connector.cursor.SnowflakeCursor):
     # snowflake accepts a precision on TIMESTAMP_LTZ, duckdb's TIMESTAMPTZ does not
     cur.execute("CREATE TABLE example (ts TIMESTAMP_LTZ(9))")
@@ -921,6 +1002,25 @@ def test_numeric_aggs_varchar_implicit_cast(dcur: snowflake.connector.cursor.Dic
     assert row["STDDEV_POP(AMOUNT)"] == 81.64965809277261
     assert row["VARIANCE_POP(AMOUNT)"] == 6666.666666666667
     assert row["MEDIAN(AMOUNT)"] == 200.0
+
+
+def test_numeric_aggs_distinct(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("CREATE TABLE t_distinct_agg (n INT)")
+    dcur.execute("INSERT INTO t_distinct_agg VALUES (1), (1), (2)")
+    dcur.execute("SELECT SUM(DISTINCT n) AS s_distinct FROM t_distinct_agg")
+    assert dcur.fetchone() == {"S_DISTINCT": 3}
+
+
+def test_numeric_aggs_decimal_precision(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("CREATE TABLE t_dec_agg (d DECIMAL(20, 10))")
+    dcur.execute("INSERT INTO t_dec_agg VALUES (100000000.0000000001), (123456789.9876543209), (0.0000000000)")
+    dcur.execute("SELECT SUM(d) AS s_decimal FROM t_dec_agg")
+    assert dcur.fetchone() == {"S_DECIMAL": Decimal("223456789.9876543210")}
+
+
+def test_numeric_aggs_variant_numeric_string(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("""SELECT SUM(PARSE_JSON('"123"')) AS s_variant""")
+    assert dcur.fetchone() == {"S_VARIANT": 123.0}
 
 
 def test_insert_overwrite(dcur: snowflake.connector.cursor.DictCursor):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from decimal import Decimal
 
 import pandas as pd
@@ -10,6 +11,15 @@ from dirty_equals import IsUUID
 from pandas.testing import assert_frame_equal
 
 import fakesnow
+
+
+@pytest.fixture
+def qcur(_fakesnow: None) -> Iterator[snowflake.connector.cursor.SnowflakeCursor]:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as cur,
+    ):
+        yield cur
 
 
 def test_binding_pyformat(conn: snowflake.connector.SnowflakeConnection):
@@ -39,13 +49,9 @@ def test_binding_qmark(_fakesnow: None):
         cur.execute("select * from customers where id = ?", (1,))
 
 
-def test_binding_qmark_adjacent_cast(_fakesnow: None) -> None:
-    with (
-        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
-        conn.cursor() as cur,
-    ):
-        cur.execute("select ?::number(10,2)", (Decimal("12.50"),))
-        assert cur.fetchone() == (Decimal("12.50"),)
+def test_binding_qmark_adjacent_cast(qcur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    qcur.execute("select ?::number(10,2)", (Decimal("12.50"),))
+    assert qcur.fetchone() == (Decimal("12.50"),)
 
 
 @pytest.mark.parametrize(
@@ -55,13 +61,11 @@ def test_binding_qmark_adjacent_cast(_fakesnow: None) -> None:
         ("select ?, ?", ("x",)),
     ],
 )
-def test_binding_qmark_missing_reports_compilation_error(_fakesnow: None, sql: str, params: tuple[str, ...]) -> None:
-    with (
-        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
-        conn.cursor() as cur,
-        pytest.raises(snowflake.connector.errors.ProgrammingError) as error,
-    ):
-        cur.execute(sql, params)
+def test_binding_qmark_missing_reports_compilation_error(
+    qcur: snowflake.connector.cursor.SnowflakeCursor, sql: str, params: tuple[str, ...]
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as error:
+        qcur.execute(sql, params)
     assert error.value.errno == 2049
     assert error.value.sqlstate == "42601"
     assert error.value.raw_msg
@@ -88,6 +92,38 @@ def test_executemany(cur: snowflake.connector.cursor.SnowflakeCursor):
 
     cur.execute("select id, first_name, last_name from customers")
     assert cur.fetchall() == customers
+
+
+def test_executemany_qmark_large_int_falls_back(qcur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    qcur.execute("create temporary table big_int (v varchar)")
+    qcur.executemany("insert into big_int values (?)", [(10**30,), (1,)])
+
+    qcur.execute("select v from big_int")
+    assert qcur.fetchall() == [("1000000000000000000000000000000",), ("1",)]
+
+
+def test_executemany_qmark_accepts_generator(qcur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    qcur.execute("create temporary table gen_rows (id int)")
+    qcur.executemany("insert into gen_rows values (?)", ((i,) for i in range(3)))
+
+    qcur.execute("select id from gen_rows order by id")
+    assert qcur.fetchall() == [(0,), (1,), (2,)]
+
+
+def test_executemany_qmark_qualified_table_without_current_database(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as setup_conn,
+        setup_conn.cursor() as setup_cur,
+    ):
+        setup_cur.execute("create table qualified_batch (id int)")
+
+    with (
+        snowflake.connector.connect(paramstyle="qmark") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.executemany("insert into db1.schema1.qualified_batch values (?)", [(1,), (2,)])
+        cur.execute("select id from db1.schema1.qualified_batch order by id")
+        assert cur.fetchall() == [(1,), (2,)]
 
 
 def test_executemany_reports_total_rowcount(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:

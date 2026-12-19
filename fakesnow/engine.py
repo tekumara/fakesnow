@@ -21,7 +21,7 @@ import fakesnow.backend as backend
 from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns
 from fakesnow.catalog import Catalog, global_init_sql
 from fakesnow.copy_into import copy_into
-from fakesnow.dialect import parse_one, statement_type_of, syntax_error
+from fakesnow.dialect import FakesnowDuckDB, parse_one, statement_type_of, syntax_error
 from fakesnow.lowering import expand_create_table_as, lower_ast
 from fakesnow.planner import (
     CopyIntoPlan,
@@ -351,14 +351,74 @@ class Session:
             msg = f"{e} not implemented. Please raise an issue via https://github.com/tekumara/fakesnow/issues/new"
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=9999, sqlstate="99999") from e
 
+    def _try_batch_insert(
+        self,
+        command: str,
+        rows: Iterable[Any],
+        *,
+        is_batch: bool,
+    ) -> tuple[QueryResult, int] | None:
+        """Fast-path simple parameterized INSERT ... VALUES (?, ...) batches via Arrow."""
+        if not isinstance(rows, Sequence) or len(rows) <= 1 or self.nop_regexes:
+            return None
+
+        try:
+            expression = parse_one(command)
+        except snowflake.connector.errors.ProgrammingError:
+            return None
+
+        if not (
+            isinstance(expression, exp.Insert)
+            and isinstance(expression.expression, exp.Values)
+            and len(expression.expression.expressions) == 1
+            and isinstance(row_tuple := expression.expression.expressions[0], exp.Tuple)
+            and (num_cols := len(row_tuple.expressions))
+            and all(isinstance(e, exp.Placeholder) and e.this is None for e in row_tuple.expressions)
+            and sum(1 for _ in expression.find_all(exp.Placeholder)) == num_cols
+        ):
+            return None
+
+        if any(not isinstance(row, (tuple, list)) or len(row) != num_cols for row in rows):
+            return None
+
+        try:
+            columns = [pa.array([row[i] for row in rows]) for i in range(num_cols)]
+        except (pa.ArrowException, OverflowError, TypeError, ValueError):
+            return None
+        if any(pa.types.is_nested(c.type) or pa.types.is_decimal256(c.type) for c in columns):
+            return None
+
+        batch_name = f"_FS_BATCH_{uuid.uuid4().hex.upper()}"
+        expression.set("expression", exp.select(exp.Star()).from_(exp.table_(batch_name, db="main", catalog="temp")))
+        self._duck.register_df(batch_name, pa.Table.from_arrays(columns, names=[f"_c{i}" for i in range(num_cols)]))
+        try:
+            outcome = self.execute_parsed(expression, check_nop=False)
+        finally:
+            self._duck.unregister_df(batch_name)
+        assert isinstance(outcome, QueryResult)
+        if is_batch and not outcome.is_batch:
+            outcome = self._cache(
+                QueryResult(
+                    sfqid=outcome.sfqid,
+                    statement_type=outcome.statement_type,
+                    columns=outcome.columns,
+                    table=outcome.table,
+                    rowcount=outcome.rowcount,
+                    is_batch=True,
+                )
+            )
+        return outcome, outcome.rowcount
+
     def execute_batch(
         self,
         command: str,
-        rows: Sequence[Any],
+        rows: Iterable[Any],
         *,
         aggregate_all_dml: bool = True,
     ) -> tuple[QueryResult | None, int | None]:
         """Execute a statement across a sequence of parameter sets."""
+        if fast := self._try_batch_insert(command, rows, is_batch=aggregate_all_dml):
+            return fast
         return self.execute_statements(((command, p) for p in rows), aggregate_all_dml=aggregate_all_dml)
 
     def execute_statements(
@@ -703,14 +763,14 @@ class Session:
 
         def _describe_select_columns(select: Expr) -> list[str]:
             desc_params = params if select.find(exp.Placeholder) else None
-            desc_sql = f"DESCRIBE {select.sql(dialect='duckdb')}"
+            desc_sql = f"DESCRIBE {select.sql(dialect=FakesnowDuckDB)}"
             desc_mat = self._duck.execute_relation(desc_sql, desc_params, transformed=bound.expression)
             assert desc_mat is not None
             desc_table, _ = desc_mat
             return [str(col) for col in desc_table.column(0).to_pylist()]
 
         transformed = expand_create_table_as(bound.expression, _describe_select_columns)
-        sql = transformed.sql(dialect="duckdb")
+        sql = transformed.sql(dialect=FakesnowDuckDB)
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))
         if step.seed and transformed.find(exp.Select):

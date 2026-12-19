@@ -148,6 +148,16 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_date_trunc(part, input DATE) AS CAST
     (part, input) AS date_trunc(part, input);
 """
 
+# Snowflake implicitly casts VARCHAR and VARIANT arguments in numeric aggregates (SUM, AVG, etc.).
+# Overload on VARCHAR so numeric inputs (including DECIMAL) keep their exact type and precision.
+# DuckDB binds JSON/VARIANT to the VARCHAR overload as JSON text (e.g. '"123"' or 'true'),
+# so fall back to TRY_CAST(TRY_CAST(input AS JSON) AS DOUBLE) when direct casting fails.
+_FS_TO_NUMERIC = """
+CREATE OR REPLACE MACRO _fs_global.main._fs_to_numeric(input VARCHAR) AS
+    COALESCE(TRY_CAST(input AS DOUBLE), TRY_CAST(TRY_CAST(input AS JSON) AS DOUBLE)),
+    (input) AS input;
+"""
+
 
 def macros_creation_sql() -> str:
     return "\n".join(
@@ -157,6 +167,7 @@ def macros_creation_sql() -> str:
             _FS_HAVERSINE,
             _FS_OBJECT_CONSTRUCT,
             _FS_OBJECT_CONSTRUCT_STAR,
+            _FS_TO_NUMERIC,
             _FS_TO_TIMESTAMP,
             _FS_TZ_OFFSET,
         ]
@@ -377,8 +388,8 @@ class DuckDBSession:
     def interrupt(self) -> None:
         self.raw.interrupt()
 
-    def register_df(self, name: str, df: pd.DataFrame) -> None:
-        self.raw.register(name, df)
+    def register_df(self, name: str, data: pd.DataFrame | pa.Table) -> None:
+        self.raw.register(name, data)
 
     def unregister_df(self, name: str) -> None:
         self.raw.unregister(name)

@@ -234,8 +234,7 @@ def regex_substr(expression: Expr) -> Expr:
 
         position = expression.args["position"] or exp.Literal(this="1", is_string=False)
         occurrence_raw = expression.args["occurrence"]
-        occurrence_int = int(occurrence_raw.this) if occurrence_raw else 1
-        occurrence = exp.Literal(this=str(occurrence_int - 1), is_string=False)
+        occurrence = exp.Literal.number(int(occurrence_raw.this)) if occurrence_raw else exp.Literal.number(1)
 
         has_e_param = False
         if parameters := expression.args["parameters"]:
@@ -261,6 +260,7 @@ def regex_substr(expression: Expr) -> Expr:
                 ],
             ),
             expressions=[occurrence],
+            offset=1,
         )
     return expression
 
@@ -477,13 +477,21 @@ def _numeric_agg_col_name(expression: Expr, arg: Expr) -> str | None:
     return f"{function_name}({arg.sql(dialect='snowflake').upper()})"
 
 
+def _wrap_to_numeric(arg: Expr) -> Expr:
+    if isinstance(arg, (exp.Cast, exp.TryCast)):
+        return arg
+    return exp.Anonymous(this="_fs_global.main._fs_to_numeric", expressions=[arg])
+
+
 def numeric_agg_implicit_cast(expression: Expr) -> Expr:
-    """Wrap numeric-only aggregate arguments with TRY_CAST(... AS DOUBLE)."""
+    """Wrap numeric-only aggregate arguments with _fs_to_numeric(...)."""
     if isinstance(expression, NUMERIC_ONLY_AGGS):
         arg = expression.this
         col_name = None if isinstance(expression.parent, exp.Alias) else _numeric_agg_col_name(expression, arg)
-        if not isinstance(arg, (exp.Cast, exp.TryCast)):
-            expression.set("this", exp.TryCast(this=arg, to=exp.DataType(this=exp.DataType.Type.DOUBLE)))
+        if isinstance(arg, exp.Distinct):
+            arg.set("expressions", [_wrap_to_numeric(expr) for expr in arg.expressions])
+        else:
+            expression.set("this", _wrap_to_numeric(arg))
         if col_name and isinstance(expression.parent, exp.Select):
             return exp.alias_(expression, col_name, quoted=True)
     return expression
