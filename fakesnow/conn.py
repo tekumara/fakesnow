@@ -12,11 +12,12 @@ from snowflake.connector.cursor import DictCursor, SnowflakeCursor
 from sqlglot import exp
 
 import fakesnow.info_schema as info_schema
-from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor
+from fakesnow.cursor import FakeSnowflakeCursor
 from fakesnow.dialect import parse
 from fakesnow.expr import decode_ident, encode_ident, normalise_ident
 from fakesnow.session_catalog import SessionCatalog
 from fakesnow.transforms.stage import TableStages
+from fakesnow.types import QueryResult
 from fakesnow.variables import Variables
 
 
@@ -24,7 +25,7 @@ class FakeSnowflakeConnection:
     def __init__(
         self,
         duck_conn: DuckDBPyConnection,
-        results_cache: dict[str, CachedQueryResult],
+        results_cache: dict[str, QueryResult],
         database: str | None = None,
         schema: str | None = None,
         create_database: bool = True,

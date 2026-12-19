@@ -19,11 +19,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from fakesnow.converter import from_binding
 from fakesnow.dialect import parse
 from fakesnow.fakes import FakeSnowflakeConnection
 from fakesnow.instance import FakeSnow
-from fakesnow.json_rows import to_json_rows
+from fakesnow.wire.codec import columns_to_sql_api_rowtype, from_binding, to_json_rows
 
 logger = logging.getLogger("fakesnow.sql_api")
 
@@ -242,22 +241,13 @@ class SqlApi:
             sfqid = cursor.sfqid
             assert sfqid
             result = connection.results_cache[sfqid]
-            rowtype = result.rowtype()
-            rows = to_json_rows(result.table, rowtype, nullable)
+            rows = to_json_rows(result.table, result.columns, nullable)
             partitions = [rows[i : i + PARTITION_ROWS] for i in range(0, len(rows), PARTITION_ROWS)] or [[]]
             partition_info = [{"rowCount": len(part), "uncompressedSize": 0} for part in partitions]
             metadata = {
                 "format": "jsonv2",
                 "numRows": len(rows),
-                "rowType": [
-                    {
-                        "name": column["name"],
-                        "type": column["type"],
-                        "nullable": column["nullable"],
-                        **{key: column[key] for key in ("length", "precision", "scale") if column[key] is not None},
-                    }
-                    for column in rowtype
-                ],
+                "rowType": columns_to_sql_api_rowtype(result.columns),
                 "partitionInfo": partition_info,
             }
             status = statement.status("090001", "Statement executed successfully.")

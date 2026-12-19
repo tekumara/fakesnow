@@ -21,18 +21,20 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from fakesnow import statement_type
-from fakesnow.arrow import to_ipc, to_sf
-from fakesnow.converter import from_binding
-from fakesnow.cursor import CachedQueryResult, FakeSnowflakeCursor, QueryResultMetadata
-from fakesnow.dialect import parse_one
+from fakesnow.cursor import FakeSnowflakeCursor
+from fakesnow.dialect import parse_one, statement_type_of
 from fakesnow.fakes import FakeSnowflakeConnection
 from fakesnow.instance import FakeSnow
-from fakesnow.json_rows import to_json_rows
-from fakesnow.rowtype import ColumnInfo, describe_as_rowtype
 from fakesnow.sql_api import SqlApi
-from fakesnow.statement_type import DML_TYPE_IDS, statement_type_id
 from fakesnow.transforms import SERVER_VERSION, stage
+from fakesnow.types import Column, QueryResult, StatementType
+from fakesnow.wire.codec import (
+    columns_to_connector_rowtype,
+    from_binding,
+    to_arrow_ipc,
+    to_json_rows,
+    to_sf_arrow,
+)
 
 logger = logging.getLogger("fakesnow.server")
 # use same format as uvicorn
@@ -193,18 +195,16 @@ async def _query_request(request: Request, session: ServerSession) -> JSONRespon
             params = tuple(from_binding(bindings[str(pos)]) for pos in range(1, len(bindings) + 1))
         logger.debug(f"Bindings: {batch if batch is not None else params}")
 
-    batch_rowcount = 0
-
     try:
         expr = parse_one(sql_text)
-        type_id = statement_type_id(expr)
+        stmt_type = statement_type_of(expr)
         cur = conn.cursor()
 
         if (
             body_json.get("describeOnly")
             and (described := await run_in_threadpool(cur._describe_only, sql_text)) is not None  # noqa: SLF001
         ):
-            return describe_only_response(session, cur, describe_as_rowtype(described), expr, type_id)
+            return describe_only_response(session, cur, described, expr, stmt_type)
         # Statements without a describe-only shortcut are described by executing them.
 
         # only a single sql statement is sent at a time by the python snowflake connector
@@ -213,7 +213,6 @@ async def _query_request(request: Request, session: ServerSession) -> JSONRespon
         else:
             # An array binding is one statement; the cursor retains its aggregate result.
             await run_in_threadpool(cur.executemany, sql_text, batch, server=True)
-            batch_rowcount = cur.rowcount or 0
         transformed = cur._last_transformed  # noqa: SLF001
         assert transformed
         if put_stage_data := transformed.args.get("put_stage_data"):
@@ -222,8 +221,7 @@ async def _query_request(request: Request, session: ServerSession) -> JSONRespon
         sfqid = cur.sfqid
         assert sfqid
         cached = conn.results_cache[sfqid]
-        metadata = QueryResultMetadata(type_id, batch_rowcount if batch is not None else None)
-        response = query_result_response(session, sfqid, cached, metadata)
+        return query_result_response(session, cached)
 
     except snowflake.connector.errors.DatabaseError as e:
         logger.info(f"{sql_text=} {type(e).__name__} {e}")
@@ -247,32 +245,26 @@ async def _query_request(request: Request, session: ServerSession) -> JSONRespon
         # and https://github.com/snowflakedb/gosnowflake/blob/8ed4c75ffd707dd712ad843f40189843ace683c4/restful.go#L318
         raise ServerError(status_code=500, code="261000", message=msg) from None
 
-    cached.metadata = metadata
-    return response
-
 
 def query_result_response(
     session: ServerSession,
-    sfqid: str,
-    cached: CachedQueryResult,
-    metadata: QueryResultMetadata,
+    cached: QueryResult,
 ) -> JSONResponse:
     arrow_table = cached.table
-    rowtype = cached.rowtype()
-    batch_rowcount = metadata.batch_rowcount
-    if batch_rowcount is not None and arrow_table and metadata.type_id in DML_TYPE_IDS:
+    rowtype = columns_to_connector_rowtype(cached.columns)
+    if cached.is_batch and arrow_table and cached.statement_type.is_dml:
         # the batch ran as multiple statements, but the client sent one, so report the total
-        result: dict[str, Any] = {"queryResultFormat": "json", "rowset": [[str(batch_rowcount)]]}
-    elif session.json_results or metadata.type_id in DML_TYPE_IDS:
+        result: dict[str, Any] = {"queryResultFormat": "json", "rowset": [[str(cached.rowcount)]]}
+    elif session.json_results or cached.statement_type.is_dml:
         # DML results are returned as json, because clients read the affected row counts from rowset.
-        result = {"queryResultFormat": "json", "rowset": to_json_rows(arrow_table, rowtype, bool_as_int=True)}
+        result = {"queryResultFormat": "json", "rowset": to_json_rows(arrow_table, cached.columns, bool_as_int=True)}
     elif arrow_table:
-        batch_bytes = to_ipc(to_sf(arrow_table, rowtype))
+        batch_bytes = to_arrow_ipc(to_sf_arrow(arrow_table, cached.columns))
         result = {"queryResultFormat": "arrow", "rowsetBase64": b64encode(batch_bytes).decode("utf-8")}
     else:
         result = {"queryResultFormat": "arrow", "rowsetBase64": ""}
 
-    total = 1 if batch_rowcount is not None else arrow_table.num_rows
+    total = 1 if cached.is_batch else arrow_table.num_rows
     return JSONResponse(
         {
             "data": {
@@ -289,8 +281,8 @@ def query_result_response(
                 # results are never chunked, so every row is returned inline. The Node.js connector
                 # waits forever for rows when this is missing.
                 "returned": total,
-                "queryId": sfqid,
-                "statementTypeId": metadata.type_id,
+                "queryId": cached.sfqid,
+                "statementTypeId": int(cached.statement_type),
                 "finalDatabaseName": session.conn.database,
                 "finalSchemaName": session.conn.schema,
                 **result,
@@ -305,9 +297,9 @@ def query_result(request: Request) -> JSONResponse:
         session = to_session(to_token(request))
         sfqid = request.path_params["sfqid"]
         cached = session.conn.results_cache.get(sfqid)
-        if cached is None or cached.metadata is None:
+        if cached is None or (cached.transformed is not None and cached.transformed.args.get("put_stage_data")):
             raise ServerError(status_code=404, code="000709", message=f"Statement {sfqid} not found")
-        return query_result_response(session, sfqid, cached, cached.metadata)
+        return query_result_response(session, cached)
     except ServerError as e:
         return e.response()
 
@@ -395,30 +387,30 @@ async def bucket_upload(request: Request) -> Response:
 def describe_only_response(
     session: ServerSession,
     cur: FakeSnowflakeCursor,
-    rowtype: list[ColumnInfo],
+    columns: tuple[Column, ...],
     expr: Expr,
-    type_id: int,
+    stmt_type: StatementType,
 ) -> JSONResponse:
     """Describe the statement's result without any rows, as snowflake does for describeOnly."""
 
     # snowflake returns json for everything but a query
     result = (
         {"queryResultFormat": "arrow", "rowsetBase64": ""}
-        if type_id == statement_type.SELECT and not session.json_results
+        if stmt_type == StatementType.SELECT and not session.json_results
         else {"queryResultFormat": "json", "rowset": []}
     )
     return JSONResponse(
         {
             "data": {
-                "rowtype": rowtype,
+                "rowtype": columns_to_connector_rowtype(columns),
                 "total": 0,
                 "returned": 0,
                 "queryId": cur.sfqid,
-                "statementTypeId": type_id,
+                "statementTypeId": int(stmt_type),
                 "numberOfBinds": len(list(expr.find_all(exp.Placeholder))),
                 # clients read this to decide whether they can send the batch as an array binding.
                 # snowflake only supports it for inserts.
-                "arrayBindSupported": type_id == statement_type.INSERT,
+                "arrayBindSupported": stmt_type == StatementType.INSERT,
                 "finalDatabaseName": session.conn.database,
                 "finalSchemaName": session.conn.schema,
                 **result,

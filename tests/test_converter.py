@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import pytest
 
-from fakesnow.converter import from_binding
+from fakesnow.wire.codec import from_binding
 
 
 def test_from_binding_fixed_decimal() -> None:

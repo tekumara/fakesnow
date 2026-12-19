@@ -7,13 +7,11 @@ import re
 import sys
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
-from string import Template
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import duckdb
-import pyarrow  # needed by to_arrow_table()
+import pyarrow
 import snowflake.connector.errors
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
 from snowflake.connector.cursor import ResultMetadata
@@ -26,11 +24,12 @@ import fakesnow.expr as expr
 import fakesnow.transforms as transforms
 from fakesnow import logger
 from fakesnow.copy_into import copy_into
-from fakesnow.dialect import parse_one, syntax_error
+from fakesnow.dialect import parse_one, statement_type_of, syntax_error
 from fakesnow.params import MutableParams
-from fakesnow.rowtype import ColumnInfo, columns_as_rowtype, describe_as_result_metadata, rowtype_as_result_metadata
 from fakesnow.transforms import stage
 from fakesnow.transforms.merge import operations as merge_operations
+from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
+from fakesnow.wire.codec import columns_to_result_metadata, describe_rows_to_columns
 
 if TYPE_CHECKING:
     # don't require pandas at import time
@@ -49,46 +48,34 @@ except ModuleNotFoundError as e:  # Connector 4.x
     _Converter = importlib.import_module("snowflake.connector.converter").SnowflakeConverter  # ty: ignore[missing-attribute]
 
 
-SQL_SUCCESS = "SELECT 'Statement executed successfully.' as 'status'"
-SQL_INSERTED_ROWS = Template("SELECT ${count} as 'number of rows inserted'")
-SQL_UPDATED_ROWS = Template("SELECT ${count} as 'number of rows updated', 0 as 'number of multi-joined rows updated'")
-SQL_DELETED_ROWS = Template("SELECT ${count} as 'number of rows deleted'")
+_STATUS_COLUMNS: tuple[Column, ...] = (Column("status", SnowflakeType.text()),)
+_INSERT_COLUMNS: tuple[Column, ...] = (Column("number of rows inserted", SnowflakeType.fixed()),)
+_UPDATE_COLUMNS: tuple[Column, ...] = (
+    Column("number of rows updated", SnowflakeType.fixed()),
+    Column("number of multi-joined rows updated", SnowflakeType.fixed()),
+)
+_DELETE_COLUMNS: tuple[Column, ...] = (Column("number of rows deleted", SnowflakeType.fixed()),)
+_PUT_COLUMNS: tuple[Column, ...] = (
+    Column("source", SnowflakeType.text()),
+    Column("target", SnowflakeType.text()),
+    Column("source_size", SnowflakeType.fixed()),
+    Column("target_size", SnowflakeType.fixed()),
+    Column("source_compression", SnowflakeType.text()),
+    Column("target_compression", SnowflakeType.text()),
+    Column("status", SnowflakeType.text()),
+    Column("message", SnowflakeType.text()),
+)
 
-
-def _status_sql(message: str) -> str:
-    return f"SELECT {exp.Literal.string(message).sql(dialect='duckdb')} AS status"
-
-
-# The result columns snowflake reports when asked to describe a statement without running it.
-# The counts are placeholders, only the column names and types are used.
-DESCRIBE_RESULT_SQL: dict[type[Expr], str] = {
-    exp.Create: SQL_SUCCESS,
-    exp.Drop: SQL_SUCCESS,
-    exp.Alter: SQL_SUCCESS,
-    exp.TruncateTable: SQL_SUCCESS,
-    exp.Insert: SQL_INSERTED_ROWS.substitute(count=0),
-    exp.Update: SQL_UPDATED_ROWS.substitute(count=0),
-    exp.Delete: SQL_DELETED_ROWS.substitute(count=0),
+# The result columns Snowflake reports when asked to describe a statement without running it.
+_DESCRIBE_COLUMNS: dict[type[Expr], tuple[Column, ...]] = {
+    exp.Create: _STATUS_COLUMNS,
+    exp.Drop: _STATUS_COLUMNS,
+    exp.Alter: _STATUS_COLUMNS,
+    exp.TruncateTable: _STATUS_COLUMNS,
+    exp.Insert: _INSERT_COLUMNS,
+    exp.Update: _UPDATE_COLUMNS,
+    exp.Delete: _DELETE_COLUMNS,
 }
-
-
-@dataclass
-class QueryResultMetadata:
-    type_id: int
-    batch_rowcount: int | None = None
-
-
-@dataclass
-class CachedQueryResult:
-    table: pyarrow.Table
-    rowcount: int
-    columns: tuple[tuple[str, str], ...]
-    transformed: Expr
-    # Statement metadata is only populated for queries submitted to the HTTP server.
-    metadata: QueryResultMetadata | None = None
-
-    def rowtype(self) -> list[ColumnInfo]:
-        return columns_as_rowtype(self.columns)
 
 
 class FakeSnowflakeCursor:
@@ -109,7 +96,7 @@ class FakeSnowflakeCursor:
         self._conn = conn
         self._duck_conn = duck_conn
         self._use_dict_result = use_dict_result
-        self._current_result: CachedQueryResult | None = None
+        self._current_result: QueryResult | None = None
         self._last_transformed = None
         self._sqlstate = None
         self._arraysize = 1
@@ -155,15 +142,15 @@ class FakeSnowflakeCursor:
 
         describe = f"DESCRIBE {command}"
         self.execute(describe, *args, **kwargs)
-        return describe_as_result_metadata(self.fetchall())
+        return columns_to_result_metadata(describe_rows_to_columns(self.fetchall()))
 
     @property
     def description(self) -> list[ResultMetadata] | None:
         if self._current_result is None:
             return None
-        return rowtype_as_result_metadata(self._current_result.rowtype())
+        return columns_to_result_metadata(self._current_result.columns)
 
-    def _describe_only(self, command: str) -> list | None:
+    def _describe_only(self, command: str) -> tuple[Column, ...] | None:
         """Describe the result columns of command without executing it.
 
         Snowflake does this for describeOnly requests, which clients send before executing a
@@ -174,26 +161,25 @@ class FakeSnowflakeCursor:
 
         expression = parse_one(command)
 
-        if result_sql := DESCRIBE_RESULT_SQL.get(type(expression)):
-            describe = result_sql
-        elif isinstance(expression, exp.Merge):
-            # a merge reports a count per operation it performs, so the columns depend on its
-            # WHEN clauses. the counts are placeholders, only the names and types are used.
-            counts = ", ".join(
-                f"0 as 'number of rows {op}'" for op, indices in merge_operations(expression).items() if indices
+        if cols := _DESCRIBE_COLUMNS.get(type(expression)):
+            self._sfqid = str(uuid.uuid4())
+            return cols
+        if isinstance(expression, exp.Merge):
+            self._sfqid = str(uuid.uuid4())
+            return tuple(
+                Column(f"number of rows {op}", SnowflakeType.fixed())
+                for op, indices in merge_operations(expression).items()
+                if indices
             )
-            describe = f"SELECT {counts}"
-        elif isinstance(expression, exp.Select):
+        if isinstance(expression, exp.Select):
             # a describe request carries no bindings, so replace the placeholders with null to
             # make the statement runnable. it doesn't change the columns the query returns.
             describe = expression.transform(lambda e: exp.Null() if isinstance(e, exp.Placeholder) else e).sql(
                 dialect="snowflake"
             )
-        else:
-            return None
-
-        self.execute(f"DESCRIBE {describe}")
-        return self.fetchall()
+            self.execute(f"DESCRIBE {describe}")
+            return describe_rows_to_columns(self.fetchall())
+        return None
 
     def execute(
         self,
@@ -223,17 +209,22 @@ class FakeSnowflakeCursor:
 
             if self._conn.nop_regexes and any(re.match(p, command, re.IGNORECASE) for p in self._conn.nop_regexes):
                 transformed = transforms.SUCCESS_NOP
-                self._execute(transformed, params)
+                self._execute(transformed, params, statement_type=StatementType.UNKNOWN)
                 return self
 
             expression = parse_one(command)
+            stmt_type = statement_type_of(expression)
             self.check_db_and_schema(expression)
 
             for statement in self._transform_explode(expression):
                 transformed = self._transform(statement, params)
                 # a statement split into several, eg: MERGE, keeps the placeholders in whichever
                 # part reads the source rows. duckdb rejects params for the parts without any.
-                self._execute(transformed, params if transformed.find(exp.Placeholder) else None)
+                self._execute(
+                    transformed,
+                    params if transformed.find(exp.Placeholder) else None,
+                    statement_type=stmt_type,
+                )
 
             if not kwargs.get("server") and (put_stage_data := transformed.args.get("put_stage_data")):
                 self._put_file(put_stage_data)
@@ -282,29 +273,34 @@ class FakeSnowflakeCursor:
             return False
         if result.transformed.args.get("put_stage_data"):
             raise snowflake.connector.errors.ProgrammingError(msg="Result not found", errno=612, sqlstate="02000")
-        self._use_result(sfqid, result)
+        self._use_result(result)
         return True
 
-    def _use_result(self, sfqid: str, result: CachedQueryResult) -> None:
+    def _use_result(self, result: QueryResult) -> None:
         self._current_result = result
         self._arrow_table = result.table
         self._rowcount = result.rowcount
         self._last_transformed = result.transformed
-        self._sfqid = sfqid
+        self._sfqid = result.sfqid
         self._arrow_table_fetch_index = None
 
-    def _store_result(self, result: CachedQueryResult, sfqid: str | None = None) -> None:
-        sfqid = sfqid or str(uuid.uuid4())
-        self._conn.results_cache[sfqid] = result
-        self._use_result(sfqid, result)
+    def _store_result(self, result: QueryResult) -> None:
+        self._conn.results_cache[result.sfqid] = result
+        self._use_result(result)
 
     def _put_file(self, put_stage_data: stage.PutStage) -> None:
-        _df = pyarrow.Table.from_pylist([stage.upload_file(put_stage_data)])
-        relation = self._duck_conn.sql("select * from _df")
-        assert relation is not None
-        table, columns = _materialize_relation(relation)
+        uploaded = stage.upload_file(put_stage_data)
+        row = tuple(uploaded[col.name] for col in _PUT_COLUMNS)
         assert self._sfqid and self._last_transformed is not None
-        self._store_result(CachedQueryResult(table, table.num_rows, columns, self._last_transformed), self._sfqid)
+        self._store_result(
+            QueryResult.from_rows(
+                _PUT_COLUMNS,
+                (row,),
+                sfqid=self._sfqid,
+                statement_type=StatementType.UNKNOWN,
+                transformed=self._last_transformed,
+            )
+        )
 
     def check_db_and_schema(self, expression: Expr) -> None:
         no_database, no_schema = checks.is_unqualified_table_expression(expression)
@@ -439,7 +435,13 @@ class FakeSnowflakeCursor:
         # Return original expression if no transform applied
         return [expression]
 
-    def _execute(self, transformed: Expr, params: MutableParams | None = None) -> None:
+    def _execute(
+        self,
+        transformed: Expr,
+        params: MutableParams | None = None,
+        *,
+        statement_type: StatementType = StatementType.UNKNOWN,
+    ) -> None:
         self._current_result = None
         self._arrow_table = None
         self._arrow_table_fetch_index = None
@@ -472,7 +474,16 @@ class FakeSnowflakeCursor:
                     msg=f"Result for query {sfqid} has expired", errno=710, sqlstate="02000"
                 )
             # RESULT_SCAN is a new SELECT, not a restoration of the original statement.
-            self._store_result(CachedQueryResult(source.table, source.table.num_rows, source.columns, transformed))
+            self._store_result(
+                QueryResult(
+                    sfqid=str(uuid.uuid4()),
+                    statement_type=StatementType.SELECT,
+                    columns=source.columns,
+                    table=source.table,
+                    rowcount=source.table.num_rows,
+                    transformed=transformed,
+                )
+            )
             return
 
         # Snowflake implicitly commits any active transaction before executing DDL statements,
@@ -505,7 +516,8 @@ class FakeSnowflakeCursor:
         if transformed.find(exp.Select) and (seed := transformed.args.get("seed")):
             sql = f"SELECT setseed({seed}); {sql}"
 
-        result_sql = None
+        result_sql: str | None = None
+        synthetic_result: QueryResult | None = None
 
         if (
             not self._conn._autocommit
@@ -522,11 +534,11 @@ class FakeSnowflakeCursor:
 
         affected_count = None
         result: pyarrow.Table | None = None
-        columns: tuple[tuple[str, str], ...] | None = None
+        columns: tuple[Column, ...] | None = None
         try:
             if isinstance(transformed, exp.Copy):
                 assert bound.target is not None
-                sql = copy_into(
+                synthetic_result = copy_into(
                     self._duck_conn,
                     self._conn._database,
                     self._conn._logical_schema,
@@ -536,9 +548,6 @@ class FakeSnowflakeCursor:
                     bound.target,
                     params,
                 )
-                relation = self._duck_conn.sql(sql)
-                assert relation is not None
-                result, columns = _materialize_relation(relation)
             elif transformed.args.get("create_file_format_name"):
                 # File formats persist without committing the caller's DML. A separate DuckDB
                 # cursor uses an independent transaction, avoiding cross-database writes too.
@@ -591,7 +600,7 @@ class FakeSnowflakeCursor:
                 e
             ) or "cannot commit - no transaction is active" in str(e):
                 # snowflake doesn't error on rollback or commit outside a tx
-                result_sql = SQL_SUCCESS
+                synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
             else:
                 raise e
         except duckdb.ConnectionException as e:
@@ -629,26 +638,38 @@ class FakeSnowflakeCursor:
             self._conn.database_set = True
             if not transformed.args.get("set_schema"):
                 self._conn._reset_schema()
-            result_sql = SQL_SUCCESS
+            synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
         if set_schema := transformed.args.get("set_schema"):
             self._conn._schema = set_schema
             self._conn.schema_set = True
-            result_sql = SQL_SUCCESS
+            synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
         elif (set_autocommit := transformed.args.get("set_autocommit")) is not None:
             self._conn.autocommit(set_autocommit)
 
         elif create_db_name := transformed.args.get("create_db_name"):
             self._conn._init_database(create_db_name)
-            result_sql = _status_sql(f"Database {expr.decode_ident(create_db_name)} successfully created.")
+            synthetic_result = QueryResult.status(
+                f"Database {expr.decode_ident(create_db_name)} successfully created.",
+                statement_type=statement_type,
+                transformed=transformed,
+            )
 
         elif stage_name := transformed.args.get("create_stage_name"):
             affected_count = _affected_count(result)
             if affected_count > 0:
-                result_sql = _status_sql(f"Stage area {stage_name} successfully created.")
+                synthetic_result = QueryResult.status(
+                    f"Stage area {stage_name} successfully created.",
+                    statement_type=statement_type,
+                    transformed=transformed,
+                )
             elif transformed.args.get("create_stage_if_not_exists"):
-                result_sql = _status_sql(f"{stage_name} already exists, statement succeeded.")
+                synthetic_result = QueryResult.status(
+                    f"{stage_name} already exists, statement succeeded.",
+                    statement_type=statement_type,
+                    transformed=transformed,
+                )
             else:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"SQL compilation error:\nObject '{stage_name}' already exists.",
@@ -659,9 +680,17 @@ class FakeSnowflakeCursor:
         elif format_name := transformed.args.get("create_file_format_name"):
             assert affected_count is not None
             if affected_count > 0:
-                result_sql = _status_sql(f"File format {format_name} successfully created.")
+                synthetic_result = QueryResult.status(
+                    f"File format {format_name} successfully created.",
+                    statement_type=statement_type,
+                    transformed=transformed,
+                )
             elif transformed.args.get("create_file_format_if_not_exists"):
-                result_sql = _status_sql(f"{format_name} already exists, statement succeeded.")
+                synthetic_result = QueryResult.status(
+                    f"{format_name} already exists, statement succeeded.",
+                    statement_type=statement_type,
+                    transformed=transformed,
+                )
             else:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"SQL compilation error:\nObject '{format_name}' already exists.",
@@ -674,18 +703,31 @@ class FakeSnowflakeCursor:
 
         elif cmd == "INSERT":
             affected_count = _affected_count(result)
-            result_sql = SQL_INSERTED_ROWS.substitute(count=affected_count)
+            synthetic_result = QueryResult.dml_counts(
+                [("number of rows inserted", affected_count)],
+                statement_type=statement_type,
+                transformed=transformed,
+            )
 
         elif cmd == "UPDATE":
             affected_count = _affected_count(result)
-            result_sql = SQL_UPDATED_ROWS.substitute(count=affected_count)
+            synthetic_result = QueryResult.dml_counts(
+                [("number of rows updated", affected_count), ("number of multi-joined rows updated", 0)],
+                statement_type=statement_type,
+                rowcount=affected_count,
+                transformed=transformed,
+            )
 
         elif cmd == "DELETE":
             affected_count = _affected_count(result)
-            result_sql = SQL_DELETED_ROWS.substitute(count=affected_count)
+            synthetic_result = QueryResult.dml_counts(
+                [("number of rows deleted", affected_count)],
+                statement_type=statement_type,
+                transformed=transformed,
+            )
 
         elif cmd in {"TRUNCATETABLE", "COMMIT", "ROLLBACK", "TRANSACTION"}:
-            result_sql = SQL_SUCCESS
+            synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
         elif cmd in {"DESCRIBE TABLE", "DESCRIBE VIEW"}:
             # DESCRIBE TABLE/VIEW has already been run above to detect and error if the table exists
@@ -706,22 +748,32 @@ class FakeSnowflakeCursor:
                 self._conn.database_set = True
                 self._conn._schema = schema
                 self._conn.schema_set = True
-                result_sql = _status_sql(f"Schema {ident} successfully created.")
+                synthetic_result = QueryResult.status(
+                    f"Schema {ident} successfully created.", statement_type=statement_type, transformed=transformed
+                )
 
             elif cmd == "CREATE SEQUENCE" and ident:
-                result_sql = _status_sql(f"Sequence {ident} successfully created.")
+                synthetic_result = QueryResult.status(
+                    f"Sequence {ident} successfully created.", statement_type=statement_type, transformed=transformed
+                )
 
             elif cmd == "CREATE TABLE" and ident:
-                result_sql = _status_sql(f"Table {ident} successfully created.")
+                synthetic_result = QueryResult.status(
+                    f"Table {ident} successfully created.", statement_type=statement_type, transformed=transformed
+                )
 
             elif cmd.startswith("ALTER") and ident:
-                result_sql = SQL_SUCCESS
+                synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
             elif cmd == "CREATE VIEW" and ident:
-                result_sql = _status_sql(f"View {ident} successfully created.")
+                synthetic_result = QueryResult.status(
+                    f"View {ident} successfully created.", statement_type=statement_type, transformed=transformed
+                )
 
             elif cmd.startswith("DROP") and ident:
-                result_sql = _status_sql(f"{ident} successfully dropped.")
+                synthetic_result = QueryResult.status(
+                    f"{ident} successfully dropped.", statement_type=statement_type, transformed=transformed
+                )
 
                 # if dropping the current database/schema then reset conn metadata
                 if cmd == "DROP DATABASE" and raw_ident == self._conn._database:
@@ -745,7 +797,13 @@ class FakeSnowflakeCursor:
         ):
             match = re.search(r"SECRET\s+(\w+)\s*\(", transformed.expression, re.IGNORECASE)
             secret_name = match[1].upper() if match else "UNKNOWN"
-            result_sql = _status_sql(f"Secret {secret_name} successfully created.")
+            synthetic_result = QueryResult.status(
+                f"Secret {secret_name} successfully created.", statement_type=statement_type, transformed=transformed
+            )
+
+        if synthetic_result is not None:
+            self._store_result(synthetic_result)
+            return
 
         if result_sql:
             logger.log_sql(result_sql)
@@ -759,7 +817,16 @@ class FakeSnowflakeCursor:
             # rows affected, not the single row those counts are in
             affected_count = int(sum(cast(pyarrow.Scalar, c[0]).as_py() for c in result.columns))
         rowcount = affected_count if affected_count is not None else result.num_rows
-        self._store_result(CachedQueryResult(result, rowcount, columns, transformed))
+        self._store_result(
+            QueryResult(
+                sfqid=str(uuid.uuid4()),
+                statement_type=statement_type,
+                columns=columns,
+                table=result,
+                rowcount=rowcount,
+                transformed=transformed,
+            )
+        )
 
     def executemany(
         self,
@@ -814,7 +881,15 @@ class FakeSnowflakeCursor:
                 schema=result.table.schema,
             )
             self._store_result(
-                CachedQueryResult(table, affected_count, result.columns, result.transformed), self._sfqid
+                QueryResult(
+                    sfqid=self._sfqid,
+                    statement_type=result.statement_type,
+                    columns=result.columns,
+                    table=table,
+                    rowcount=affected_count,
+                    transformed=result.transformed,
+                    is_batch=bool(kwargs.get("server")),
+                )
             )
         elif affected_count is not None:
             self._rowcount = affected_count
@@ -927,10 +1002,13 @@ class FakeResultBatch(ResultBatch):
         raise NotImplementedError()
 
 
-def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tuple[tuple[str, str], ...]]:
+def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tuple[Column, ...]]:
     # Arrow physical types alone lose DuckDB logical types such as JSON.
     decoded_names = [expr.decode_ident(col) for col in relation.columns]
-    columns = tuple(zip(decoded_names, (str(type_) for type_ in relation.types), strict=True))
+    columns = tuple(
+        Column(name, SnowflakeType.from_duckdb(str(type_)))
+        for name, type_ in zip(decoded_names, relation.types, strict=True)
+    )
     table = relation.to_arrow_table()
     if decoded_names != table.column_names:
         table = table.rename_columns(decoded_names)

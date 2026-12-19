@@ -21,11 +21,26 @@ from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.session_catalog import LoadHistoryRecord
 from fakesnow.transforms.file_format import lookup_file_format
 from fakesnow.transforms.options import parse_options
+from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
 
 if TYPE_CHECKING:
     from fakesnow.session_catalog import ResolvedTable, SessionCatalog
 
 Params = Sequence[Any] | dict[Any, Any]
+
+
+_COPY_RESULT_COLUMNS = (
+    Column("file", SnowflakeType.text()),
+    Column("status", SnowflakeType.text()),
+    Column("rows_parsed", SnowflakeType.fixed()),
+    Column("rows_loaded", SnowflakeType.fixed()),
+    Column("error_limit", SnowflakeType.fixed()),
+    Column("errors_seen", SnowflakeType.fixed()),
+    Column("first_error", SnowflakeType.text()),
+    Column("first_error_line", SnowflakeType.fixed()),
+    Column("first_error_character", SnowflakeType.fixed()),
+    Column("first_error_column_name", SnowflakeType.text()),
+)
 
 
 def copy_into(
@@ -37,7 +52,7 @@ def copy_into(
     catalog: SessionCatalog,
     target: ResolvedTable,
     params: MutableParams | None = None,
-) -> str:
+) -> QueryResult:
     cparams = _params(
         expr, params, duck_conn=duck_conn, current_database=current_database, current_schema=current_schema
     )
@@ -62,7 +77,9 @@ def copy_into(
         # and reports 0 files processed if none remain.
         urls = [url for url in urls if not catalog.has_loaded_file(target, url)]
     if not urls:
-        return "SELECT 'Copy executed with 0 files processed.' AS status"
+        return QueryResult.status(
+            "Copy executed with 0 files processed.", statement_type=StatementType.COPY, transformed=expr
+        )
 
     parquet_info = None
     if isinstance(cparams.file_format, ReadParquet):
@@ -132,38 +149,27 @@ def copy_into(
         if insert_histories := [h for h in histories if h.status != "LOAD_SKIPPED"]:
             catalog.record_load_history(target, insert_histories)
 
-        columns = (
-            "file",
-            "status",
-            "rows_parsed",
-            "rows_loaded",
-            "error_limit",
-            "errors_seen",
-            "first_error",
-            "first_error_line",
-            "first_error_character",
-            "first_error_column_name",
+        rows = [
+            (
+                _result_file_name(h.file_name),
+                h.status,
+                h.row_parsed,
+                h.row_count,
+                h.error_limit,
+                h.error_count,
+                h.first_error_message,
+                h.first_error_line_number,
+                h.first_error_character_position,
+                h.first_error_col_name,
+            )
+            for h in histories
+        ]
+        return QueryResult.from_rows(
+            _COPY_RESULT_COLUMNS,
+            rows,
+            statement_type=StatementType.COPY,
+            transformed=expr,
         )
-        values = exp.values(
-            [
-                (
-                    _result_file_name(h.file_name),
-                    h.status,
-                    h.row_parsed,
-                    h.row_count,
-                    h.error_limit,
-                    h.error_count,
-                    h.first_error_message,
-                    h.first_error_line_number,
-                    h.first_error_character_position,
-                    h.first_error_col_name,
-                )
-                for h in histories
-            ],
-            alias="t",
-            columns=columns,
-        )
-        return exp.select("*").from_(values).sql(dialect="duckdb")
     except duckdb.HTTPException as e:
         raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=91016, sqlstate="22000") from None
     except duckdb.ConversionException as e:

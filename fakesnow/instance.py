@@ -8,8 +8,8 @@ import duckdb
 
 import fakesnow.fakes as fakes
 from fakesnow import info_schema, macros
-from fakesnow.cursor import CachedQueryResult
 from fakesnow.transforms import show
+from fakesnow.types import QueryResult
 
 GLOBAL_DATABASE_NAME = "_fs_global"
 
@@ -27,7 +27,7 @@ class FakeSnow:
         self.db_path = db_path
         self.nop_regexes = nop_regexes
 
-        self.results_cache: dict[str, CachedQueryResult] = {}
+        self.results_cache: dict[str, QueryResult] = {}
         # Connection setup can create shared databases and schemas. Serialize the
         # existence checks and creation so concurrent connections cannot race.
         self._connect_lock = threading.Lock()
