@@ -106,10 +106,13 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_date_trunc(part, input DATE) AS CAST
     (part, input) AS date_trunc(part, input);
 """
 
-# Snowflake implicitly casts VARCHAR arguments in numeric aggregates (SUM, AVG, etc.).
+# Snowflake implicitly casts VARCHAR and VARIANT arguments in numeric aggregates (SUM, AVG, etc.).
 # Overload on VARCHAR so numeric inputs (including DECIMAL) keep their exact type and precision.
+# DuckDB binds JSON/VARIANT to the VARCHAR overload as JSON text (e.g. '"123"' or 'true'),
+# so fall back to TRY_CAST(TRY_CAST(input AS JSON) AS DOUBLE) when direct casting fails.
 FS_TO_NUMERIC = """
-CREATE OR REPLACE MACRO _fs_global.main._fs_to_numeric(input VARCHAR) AS TRY_CAST(input AS DOUBLE),
+CREATE OR REPLACE MACRO _fs_global.main._fs_to_numeric(input VARCHAR) AS
+    COALESCE(TRY_CAST(input AS DOUBLE), TRY_CAST(TRY_CAST(input AS JSON) AS DOUBLE)),
     (input) AS input;
 """
 

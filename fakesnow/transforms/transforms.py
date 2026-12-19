@@ -1895,8 +1895,6 @@ def _numeric_agg_col_name(expression: Expr, arg: Expr) -> str | None:
 def _wrap_to_numeric(arg: Expr) -> Expr:
     if isinstance(arg, (exp.Cast, exp.TryCast)):
         return arg
-    if isinstance(arg, exp.Anonymous) and arg.this == "_fs_global.main._fs_to_numeric":
-        return arg
     return exp.Anonymous(this="_fs_global.main._fs_to_numeric", expressions=[arg])
 
 
