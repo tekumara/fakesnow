@@ -795,10 +795,7 @@ class FakeSnowflakeCursor:
         ):
             return False
 
-        if any(
-            not isinstance(row, Sequence) or isinstance(row, (str, bytes, bytearray)) or len(row) != num_cols
-            for row in seqparams
-        ):
+        if any(not isinstance(row, (tuple, list)) or len(row) != num_cols for row in seqparams):
             return False
 
         try:
@@ -809,10 +806,11 @@ class FakeSnowflakeCursor:
             return False
 
         batch_name = f"_FS_BATCH_{uuid.uuid4().hex.upper()}"
-        batch_table = pyarrow.Table.from_arrays(columns, names=[f"_c{i}" for i in range(num_cols)])
         expression.set("expression", exp.select(exp.Star()).from_(exp.table_(batch_name, db="main", catalog="temp")))
 
-        self._duck_conn.register(batch_name, batch_table)
+        self._duck_conn.register(
+            batch_name, pyarrow.Table.from_arrays(columns, names=[f"_c{i}" for i in range(num_cols)])
+        )
         try:
             self.execute(expression.sql(dialect="snowflake"), **kwargs)
         finally:

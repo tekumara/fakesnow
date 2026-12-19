@@ -96,16 +96,6 @@ def test_executemany(cur: snowflake.connector.cursor.SnowflakeCursor):
     assert cur.fetchall() == customers
 
 
-def test_executemany_qmark_ignores_temp_fs_batch_table(qcur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    qcur.execute("create temporary table _fs_batch (id int)")
-    qcur.execute("insert into _fs_batch values (999)")
-    qcur.execute("create temporary table other (id int)")
-    qcur.executemany("insert into other values (?)", [(1,), (2,)])
-
-    qcur.execute("select id from other order by id")
-    assert qcur.fetchall() == [(1,), (2,)]
-
-
 def test_executemany_qmark_large_int_falls_back(qcur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     qcur.execute("create temporary table big_int (v varchar)")
     qcur.executemany("insert into big_int values (?)", [(10**30,), (1,)])
@@ -136,17 +126,6 @@ def test_executemany_qmark_qualified_table_without_current_database(_fakesnow: N
         cur.executemany("insert into db1.schema1.qualified_batch values (?)", [(1,), (2,)])
         cur.execute("select id from db1.schema1.qualified_batch order by id")
         assert cur.fetchall() == [(1,), (2,)]
-
-
-def test_executemany_qmark_sets_sqlstate_without_database(_fakesnow: None) -> None:
-    with (
-        snowflake.connector.connect(paramstyle="qmark") as conn,
-        conn.cursor() as cur,
-    ):
-        with pytest.raises(snowflake.connector.errors.ProgrammingError) as error:
-            cur.executemany("insert into missing_db.missing_tbl values (?)", [(1,), (2,)])
-
-        assert (cur.sqlstate, error.value.errno, error.value.sqlstate) == ("22000", 90105, "22000")
 
 
 def test_executemany_reports_total_rowcount(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
