@@ -359,11 +359,8 @@ LEFT JOIN (
         {sql_decode("col")} AS col,
         bool_or(constraint_type = 'PRIMARY KEY') AS pk,
         bool_or(constraint_type = 'UNIQUE') AS uq
-    FROM duckdb_constraints(), UNNEST(constraint_column_names) AS u(col)
-    WHERE database_name = ${{constraint_catalog}}
-      AND schema_name = ${{constraint_schema}}
-      AND table_name = ${{constraint_table}}
-      AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+    FROM ${{constraint_source}}, UNNEST(constraint_column_names) AS u(col)
+    WHERE ${{constraint_where}}
     GROUP BY col
 ) c ON c.col = column_name
 WHERE table_catalog = ${{catalog}} AND table_schema = ${{schema}} AND table_name = ${{table}}
@@ -378,17 +375,21 @@ def describe_table_sql(
     table: str,
     *,
     source: str = "_fs_information_schema._fs_columns",
-    constraint_target: tuple[str, str, str] | None = None,
+    constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
+    constraint_where: str | None = None,
 ) -> str:
-    c_catalog, c_schema, c_table = constraint_target or (catalog or "", schema or "", table)
+    if constraint_where is None:
+        c_cat = exp.Literal.string(catalog or "").sql(dialect="duckdb")
+        c_sch = exp.Literal.string(schema or "").sql(dialect="duckdb")
+        c_tbl = exp.Literal.string(table).sql(dialect="duckdb")
+        constraint_where = f"database_name = {c_cat} AND schema_name = {c_sch} AND table_name = {c_tbl}"
     return SQL_DESCRIBE_TABLE.substitute(
         source=source,
+        constraint_source=constraint_source,
+        constraint_where=constraint_where,
         catalog=exp.Literal.string(decode_ident(catalog or "")).sql(dialect="duckdb"),
         schema=exp.Literal.string(decode_ident(schema or "")).sql(dialect="duckdb"),
         table=exp.Literal.string(decode_ident(table)).sql(dialect="duckdb"),
-        constraint_catalog=exp.Literal.string(c_catalog).sql(dialect="duckdb"),
-        constraint_schema=exp.Literal.string(c_schema).sql(dialect="duckdb"),
-        constraint_table=exp.Literal.string(c_table).sql(dialect="duckdb"),
     )
 
 

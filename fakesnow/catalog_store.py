@@ -18,6 +18,7 @@ TEMP_SCHEMA = "main"
 TEMP_TABLE_PREFIX = "_fs_temp_tbl_"
 TEMP_CATALOG_TABLE = "_fs_temp_tables"
 TEMP_COLUMNS_EXT_TABLE = "_fs_temp_columns_ext"
+TEMP_CONSTRAINTS_TABLE = "_fs_temp_constraints"
 TEMP_LOAD_HISTORY_TABLE = "_fs_temp_load_history"
 TEMP_INFO_TABLES_VIEW = "_fs_temp_info_tables"
 TEMP_INFO_COLUMNS_VIEW = "_fs_temp_info_columns"
@@ -63,6 +64,12 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
     character_maximum_length INTEGER,
     character_octet_length INTEGER,
     PRIMARY KEY (temp_id, column_name)
+);
+
+CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE} (
+    temp_id VARCHAR NOT NULL,
+    constraint_type VARCHAR NOT NULL,
+    constraint_column_names VARCHAR[] NOT NULL
 );
 
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} (
@@ -152,6 +159,13 @@ JOIN duckdb_tables() t
 JOIN duckdb_schemas() s
   ON s.oid = r.owner_schema_oid;
 """
+
+
+class DeclaredConstraint(NamedTuple):
+    """A constraint declared on a table, which Snowflake records but does not enforce."""
+
+    constraint_type: Literal["PRIMARY KEY", "UNIQUE"]
+    columns: tuple[str, ...]
 
 
 class LoadHistoryRecord(NamedTuple):
@@ -359,7 +373,7 @@ class TableMetadataStore:
         )
 
     def remove_temp_table(self, table: TempTable, *, drop_physical: bool) -> None:
-        for meta_table in (TEMP_CATALOG_TABLE, TEMP_COLUMNS_EXT_TABLE, TEMP_LOAD_HISTORY_TABLE):
+        for meta_table in (TEMP_CATALOG_TABLE, TEMP_COLUMNS_EXT_TABLE, TEMP_CONSTRAINTS_TABLE, TEMP_LOAD_HISTORY_TABLE):
             self._duck_conn.execute(
                 f"DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{meta_table} WHERE temp_id = ?",
                 [table.temp_id],
@@ -397,8 +411,100 @@ class TableMetadataStore:
             [target.database, target.schema, target.table],
         )
 
+    def delete_permanent_constraints(self, target: PermanentTable) -> None:
+        self._duck_conn.execute(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_constraints
+            WHERE database_name = ? AND schema_name = ? AND table_name = ?
+            """,
+            [target.database, target.schema, target.table],
+        )
+
+    def rename_permanent_constraints(self, old: PermanentTable, new: PermanentTable) -> None:
+        if old.logical_name == new.logical_name:
+            return
+        self.delete_permanent_constraints(new)
+        self._duck_conn.execute(
+            """
+            UPDATE _fs_global._fs_information_schema._fs_constraints
+            SET database_name = ?, schema_name = ?, table_name = ?
+            WHERE database_name = ? AND schema_name = ? AND table_name = ?
+            """,
+            [new.database, new.schema, new.table, old.database, old.schema, old.table],
+        )
+
+    def _constraint_target(self, target: ResolvedTable) -> tuple[str, str, list[str]]:
+        if isinstance(target, TempTable):
+            self.ensure_initialized()
+            return f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}", "temp_id = ?", [target.temp_id]
+        return (
+            "_fs_global._fs_information_schema._fs_constraints",
+            "database_name = ? AND schema_name = ? AND table_name = ?",
+            [target.database, target.schema, target.table],
+        )
+
+    def write_constraints(self, target: ResolvedTable, constraints: Sequence[DeclaredConstraint]) -> None:
+        """Record constraints declared on a table, which Snowflake records but does not enforce."""
+        if not constraints:
+            return
+        table_sql, _, key_params = self._constraint_target(target)
+        cols = "temp_id" if isinstance(target, TempTable) else "database_name, schema_name, table_name"
+        placeholders = ", ".join(["?"] * (len(key_params) + 2))
+        self._duck_conn.executemany(
+            f"INSERT INTO {table_sql} ({cols}, constraint_type, constraint_column_names) VALUES ({placeholders})",
+            [(*key_params, c.constraint_type, list(c.columns)) for c in constraints],
+        )
+
+    def has_enforced_constraints(self, target: ResolvedTable) -> bool:
+        """Whether duckdb holds constraints for this table, which only hybrid tables have.
+
+        Snowflake enforces constraints on hybrid tables and only records them on standard tables, so
+        duckdb having none is how a standard table is told apart from a hybrid one.
+        """
+        if isinstance(target, TempTable):
+            return False
+        rows = self._duck_conn.execute(
+            """
+            SELECT 1 FROM duckdb_constraints()
+            WHERE lower(database_name) = lower(?)
+              AND lower(schema_name) = lower(?)
+              AND lower(table_name) = lower(?)
+              AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+            LIMIT 1
+            """,
+            [target.database, target.schema, target.table],
+        ).fetchall()
+        return bool(rows)
+
+    def rename_constraint_column(self, target: ResolvedTable, old_column: str, new_column: str) -> None:
+        """Keep the recorded constraints naming the column after a rename."""
+        if old_column == new_column:
+            return
+        table_sql, where_sql, key_params = self._constraint_target(target)
+        self._duck_conn.execute(
+            f"""
+            UPDATE {table_sql}
+            SET constraint_column_names = list_transform(
+                constraint_column_names, lambda c: CASE WHEN c = ? THEN ? ELSE c END
+            )
+            WHERE {where_sql} AND list_contains(constraint_column_names, ?)
+            """,
+            [old_column, new_column, *key_params, old_column],
+        )
+
+    def delete_constraint_columns(self, target: ResolvedTable, columns: Sequence[str]) -> None:
+        """Forget constraints that reference any of the dropped columns."""
+        if not columns:
+            return
+        table_sql, where_sql, key_params = self._constraint_target(target)
+        self._duck_conn.execute(
+            f"DELETE FROM {table_sql} WHERE {where_sql} AND list_has_any(constraint_column_names, ?)",
+            [*key_params, list(columns)],
+        )
+
     def reset_permanent_table(self, target: PermanentTable) -> None:
         self.delete_permanent_column_ext(target)
+        self.delete_permanent_constraints(target)
         # A newly created table object has no load history.
         self._duck_conn.execute(
             f'DELETE FROM "{target.database}"._fs_information_schema._fs_load_history '

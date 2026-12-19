@@ -233,6 +233,8 @@ def show_keys(
 
         pkey_name = f"LOWER({sql_decode('''CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')''')})"
 
+        declared = "_fs_global._fs_information_schema._fs_constraints"
+
         if kind == "FOREIGN":
             statement = f"""
                 SELECT
@@ -256,12 +258,12 @@ def show_keys(
                     'NOT DEFERRABLE' as deferrability,
                     'false' as rely,
                     null as "comment"
-                FROM duckdb_constraints
+                FROM {declared}
                 WHERE constraint_type = 'PRIMARY KEY'
                   {database_filter}
-                  AND table_name NOT LIKE '_fs_%'
                 """
         else:
+            declared_type = "PRIMARY KEY" if kind == "PRIMARY" else "UNIQUE"
             statement = f"""
                 SELECT
                     to_timestamp(0)::timestamptz as created_on,
@@ -273,10 +275,9 @@ def show_keys(
                     {pkey_name} AS constraint_name,
                     'false' as rely,
                     null as "comment"
-                FROM duckdb_constraints
-                WHERE constraint_type = '{kind} KEY'
+                FROM {declared}
+                WHERE constraint_type = '{declared_type}'
                   {database_filter}
-                  AND table_name NOT LIKE '_fs_%'
                 """
 
         if scope_kind:

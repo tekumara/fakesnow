@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 
 import snowflake.connector.errors
 import sqlglot
@@ -14,11 +15,13 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from fakesnow.catalog_store import (
     TEMP_CATALOG,
+    TEMP_CONSTRAINTS_TABLE,
     TEMP_INFO_COLUMNS_VIEW,
     TEMP_INFO_LOAD_HISTORY_VIEW,
     TEMP_INFO_TABLES_VIEW,
     TEMP_SCHEMA,
     TEMP_TABLE_PREFIX,
+    DeclaredConstraint,
     LoadHistoryRecord,
     LogicalName,
     PermanentTable,
@@ -88,6 +91,7 @@ class _PendingEffects:
     altered_temp: TempTable | None = None
     table_comment: _PendingTableComment | None = None
     text_lengths: _PendingTextLengths | None = None
+    post_commit: list[Callable[[], None]] = field(default_factory=list)
 
 
 class SessionCatalog:
@@ -275,7 +279,8 @@ class SessionCatalog:
                 t.schema,
                 t.table,
                 source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}",
-                constraint_target=(TEMP_CATALOG, TEMP_SCHEMA, t.physical_name),
+                constraint_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}",
+                constraint_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
             )
         return bound.expression.transform(lambda e: describe_table(e, current_database, current_schema)).sql(
             dialect="duckdb"
@@ -301,6 +306,9 @@ class SessionCatalog:
         # Always strip Snowflake's COMMENT = ... property before DuckDB sees the statement.
         comment = _pop_create_comment(expression)
         text_lengths = _extract_text_lengths(expression)
+        # Snowflake enforces constraints on hybrid tables but only records them on standard tables, so
+        # both kinds are recorded and only the standard ones are taken away from duckdb.
+        constraints = _extract_constraints(expression, strip=not expression.find(exp.HybridProperty))
 
         logical_name = _extract_logical_name(target, current_database, current_schema)
         if logical_name is None:
@@ -321,10 +329,6 @@ class SessionCatalog:
                     errno=2003,
                     sqlstate="42S02",
                 )
-
-            # DuckDB rejects foreign-key constraints on temp tables referencing permanent tables;
-            # Snowflake parses FK syntax without enforcing it.
-            _strip_foreign_key_constraints(expression)
 
             existing = live.get(logical_name)
             replace = bool(expression.args.get("replace"))
@@ -384,6 +388,8 @@ class SessionCatalog:
             replaced_temp=replaced_temp,
             like_source=like_source,
         )
+        if constraints:
+            effects.post_commit.append(partial(self._store.write_constraints, resolved, constraints))
         if comment is not None:
             effects.table_comment = _PendingTableComment(target=resolved, comment=comment)
         if text_lengths:
@@ -532,7 +538,11 @@ class SessionCatalog:
         if resolved is None:
             return None, None
 
+        self._prepare_alter_constraints(expression, resolved, effects)
         actions = expression.args.get("actions") or []
+        if not actions:
+            # every action only declared a constraint, which Snowflake records without enforcing
+            return SUCCESS_NOP.copy(), resolved
         if isinstance(resolved, PermanentTable):
             if (
                 len(actions) == 1
@@ -591,6 +601,41 @@ class SessionCatalog:
         if text_lengths := _extract_text_lengths(expression):
             effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
         return None, resolved
+
+    def _prepare_alter_constraints(
+        self, expression: exp.Alter, target: ResolvedTable, effects: _PendingEffects
+    ) -> None:
+        """Record the constraint changes duckdb would enforce but Snowflake only records.
+
+        Snowflake enforces constraints on hybrid tables and only records them on standard tables, so
+        duckdb holding constraints for the table is what tells the two apart.
+        """
+        enforce = self._store.has_enforced_constraints(target)
+        actions = expression.args.get("actions") or []
+        kept: list[Expr] = []
+
+        for action in actions:
+            if isinstance(action, exp.AddConstraint):
+                constraints, foreign_key = _table_constraints(action.expressions)
+                if not constraints and not foreign_key:
+                    kept.append(action)
+                    continue
+                if constraints:
+                    effects.post_commit.append(partial(self._store.write_constraints, target, constraints))
+                if not enforce:
+                    continue
+            elif isinstance(action, exp.RenameColumn):
+                old = _column_name(action.args.get("this"))
+                new = _column_name(action.args.get("to"))
+                if old and new:
+                    effects.post_commit.append(partial(self._store.rename_constraint_column, target, old, new))
+            elif isinstance(action, exp.Drop) and str(action.args.get("kind") or "").upper() == "COLUMN":
+                columns = [name for name in (_column_name(t) for t in action.args.get("tables") or []) if name]
+                if columns:
+                    effects.post_commit.append(partial(self._store.delete_constraint_columns, target, columns))
+            kept.append(action)
+
+        expression.set("actions", kept)
 
     def _prepare_truncate(
         self,
@@ -790,12 +835,14 @@ class SessionCatalog:
                 self._store.remove_temp_table(dropped, drop_physical=False)
             else:
                 self._store.delete_permanent_column_ext(dropped)
+                self._store.delete_permanent_constraints(dropped)
 
         if effects.rename_temp is not None:
             self._store.rename_temp_table(effects.rename_temp)
 
         if effects.rename_perm is not None:
             self._store.rename_permanent_column_ext(effects.rename_perm.old, effects.rename_perm.new)
+            self._store.rename_permanent_constraints(effects.rename_perm.old, effects.rename_perm.new)
 
         if effects.altered_temp is not None:
             self._store.touch_temp_last_altered(effects.altered_temp.temp_id)
@@ -809,6 +856,9 @@ class SessionCatalog:
 
         if effects.text_lengths is not None:
             self._store.write_text_lengths(effects.text_lengths.target, effects.text_lengths.lengths)
+
+        for op in effects.post_commit:
+            op()
 
         if self._store.initialized and not in_transaction:
             self._store.prune_orphaned_temps()
@@ -950,12 +1000,85 @@ def _rewrite_table_ref(
         _qualify_table(table, resolved.database, resolved.schema, resolved.table)
 
 
-def _strip_foreign_key_constraints(expression: exp.Create) -> None:
-    for constraint in list(expression.find_all(exp.ColumnConstraint)):
-        if isinstance(constraint.args.get("kind"), exp.Reference):
-            constraint.pop()
-    for fk in list(expression.find_all(exp.ForeignKey)):
-        fk.pop()
+def _extract_constraints(expression: exp.Create, *, strip: bool) -> list[DeclaredConstraint]:
+    """Read PRIMARY KEY and UNIQUE constraints declared on a CREATE TABLE, optionally stripping them.
+
+    Snowflake records PRIMARY KEY, UNIQUE and FOREIGN KEY constraints on standard tables but only
+    enforces NOT NULL (which a CREATE TABLE primary key implies), while hybrid tables enforce them
+    in DuckDB as well as recording them.
+    """
+    schema = expression.this
+    if not isinstance(schema, exp.Schema):
+        return []
+
+    constraints: list[DeclaredConstraint] = []
+    pk_cols: set[str] = set()
+
+    for node in list(schema.expressions):
+        table_constraints, foreign_key = _table_constraints([node])
+        if not table_constraints and not foreign_key:
+            continue
+        constraints.extend(table_constraints)
+        if strip:
+            for c in table_constraints:
+                if c.constraint_type == "PRIMARY KEY":
+                    pk_cols.update(c.columns)
+            node.pop()
+
+    for column in schema.find_all(exp.ColumnDef):
+        needs_not_null = strip and column.this.name in pk_cols
+        for constraint in list(column.args.get("constraints") or []):
+            kind = constraint.args.get("kind")
+            if isinstance(kind, exp.PrimaryKeyColumnConstraint):
+                constraints.append(DeclaredConstraint("PRIMARY KEY", (column.this.name,)))
+                if strip:
+                    needs_not_null = True
+                    constraint.pop()
+            elif isinstance(kind, exp.UniqueColumnConstraint):
+                constraints.append(DeclaredConstraint("UNIQUE", (column.this.name,)))
+                if strip:
+                    constraint.pop()
+            elif strip and isinstance(kind, exp.Reference):
+                constraint.pop()
+        if needs_not_null:
+            _make_column_not_null(column)
+
+    return constraints
+
+
+def _table_constraints(nodes: Sequence[Expr]) -> tuple[list[DeclaredConstraint], bool]:
+    """Extract table-level PRIMARY KEY / UNIQUE constraints from schema or ALTER ADD nodes."""
+    constraints: list[DeclaredConstraint] = []
+    foreign_key = False
+    for node in nodes:
+        for constraint in node.expressions if isinstance(node, exp.Constraint) else [node]:
+            if isinstance(constraint, exp.PrimaryKey):
+                cols = tuple(c.name if isinstance(c, exp.Identifier) else c.sql() for c in constraint.expressions)
+                constraints.append(DeclaredConstraint("PRIMARY KEY", cols))
+            elif isinstance(constraint, exp.UniqueColumnConstraint):
+                raw = constraint.this.expressions if isinstance(constraint.this, exp.Schema) else [constraint.this]
+                cols = tuple(c.name if isinstance(c, exp.Identifier) else c.sql() for c in raw)
+                constraints.append(DeclaredConstraint("UNIQUE", cols))
+            elif isinstance(constraint, exp.ForeignKey):
+                foreign_key = True
+    return constraints, foreign_key
+
+
+def _make_column_not_null(column: exp.ColumnDef) -> None:
+    """Keep NOT NULL on a column that a primary key makes non-nullable."""
+    kept = [
+        c
+        for c in column.args.get("constraints") or []
+        if not (isinstance(c.args.get("kind"), exp.NotNullColumnConstraint) and c.args["kind"].args.get("allow_null"))
+    ]
+    if not any(isinstance(c.args.get("kind"), exp.NotNullColumnConstraint) for c in kept):
+        kept.append(exp.ColumnConstraint(kind=exp.NotNullColumnConstraint()))
+    column.set("constraints", kept)
+
+
+def _column_name(node: Expr | None) -> str | None:
+    """The name of a column in an ALTER action, in the form the catalog records."""
+    return _ident_name(node.this if isinstance(node, exp.Column) else node)
 
 
 def _strip_qualified_column_prefixes(
