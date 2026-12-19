@@ -769,6 +769,54 @@ class FakeSnowflakeCursor:
         rowcount = affected_count if affected_count is not None else result.num_rows
         self._store_result(CachedQueryResult(result, rowcount, columns, transformed))
 
+    def _try_batch_insert(self, command: str, seqparams: Sequence[Any], **kwargs: Any) -> bool:
+        """Fast-path simple parameterized INSERT ... VALUES (?, ...) batches via Arrow."""
+        if (
+            not isinstance(seqparams, Sequence)
+            or len(seqparams) <= 1
+            or self._conn.nop_regexes
+            or (not kwargs.get("server") and self._conn._paramstyle != "qmark")
+        ):
+            return False
+
+        try:
+            expression = parse_one(command)
+        except snowflake.connector.errors.ProgrammingError:
+            return False
+
+        if not (
+            isinstance(expression, exp.Insert)
+            and isinstance(expression.expression, exp.Values)
+            and len(expression.expression.expressions) == 1
+            and isinstance(row_tuple := expression.expression.expressions[0], exp.Tuple)
+            and (num_cols := len(row_tuple.expressions))
+            and all(isinstance(e, exp.Placeholder) and e.this is None for e in row_tuple.expressions)
+            and sum(1 for _ in expression.find_all(exp.Placeholder)) == num_cols
+        ):
+            return False
+
+        if any(not isinstance(row, (tuple, list)) or len(row) != num_cols for row in seqparams):
+            return False
+
+        try:
+            columns = [pyarrow.array([row[i] for row in seqparams]) for i in range(num_cols)]
+        except (pyarrow.ArrowException, OverflowError, TypeError, ValueError):
+            return False
+        if any(pyarrow.types.is_nested(c.type) or pyarrow.types.is_decimal256(c.type) for c in columns):
+            return False
+
+        batch_name = f"_FS_BATCH_{uuid.uuid4().hex.upper()}"
+        expression.set("expression", exp.select(exp.Star()).from_(exp.table_(batch_name, db="main", catalog="temp")))
+
+        self._duck_conn.register(
+            batch_name, pyarrow.Table.from_arrays(columns, names=[f"_c{i}" for i in range(num_cols)])
+        )
+        try:
+            self.execute(expression.sql(dialect="snowflake"), **kwargs)
+        finally:
+            self._duck_conn.unregister(batch_name)
+        return True
+
     def executemany(
         self,
         command: str,
@@ -778,6 +826,9 @@ class FakeSnowflakeCursor:
         if isinstance(seqparams, dict):
             # see https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-api
             raise NotImplementedError("executemany dict params")
+
+        if self._try_batch_insert(command, seqparams, **kwargs):
+            return self
 
         # Snowflake combines INSERT bindings into one statement. Other embedded DML runs
         # separately: rowcount is the total, but the query ID belongs to the last execution.
