@@ -289,49 +289,70 @@ def test_server_query_reports_output_format_parameters(server_query: ServerQuery
     assert params["TIME_OUTPUT_FORMAT"] == "HH24:MI:SS"
     assert params["TIMESTAMP_OUTPUT_FORMAT"] == "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM"
     assert params["TIMESTAMP_NTZ_OUTPUT_FORMAT"] == "YYYY-MM-DD HH24:MI:SS.FF3"
-    assert params["TIMESTAMP_TZ_OUTPUT_FORMAT"] == "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM"
-    assert params["TIMESTAMP_LTZ_OUTPUT_FORMAT"] == "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM"
-    assert params["JDBC_TREAT_DECIMAL_AS_INT"] is True
+    assert params["TIMESTAMP_TZ_OUTPUT_FORMAT"] == ""
+    assert params["TIMESTAMP_LTZ_OUTPUT_FORMAT"] == ""
+    assert "JDBC_TREAT_DECIMAL_AS_INT" not in params
 
 
-def test_server_echoes_login_session_parameters(server: dict) -> None:
+@pytest.mark.parametrize(
+    ("login_extra", "overrides", "expected"),
+    [
+        pytest.param(
+            {},
+            {
+                "TIME_OUTPUT_FORMAT": "HH24:MI:SS.FF9",
+                "TIMESTAMP_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM',
+                "TIMESTAMP_NTZ_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF6',
+                "TIMESTAMP_TZ_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF3 TZHTZM',
+                "TIMESTAMP_LTZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF9 TZHTZM",
+            },
+            None,
+            id="output-formats",
+        ),
+        pytest.param(
+            {"CLIENT_APP_ID": "JDBC", "CLIENT_APP_VERSION": "3.20.0"},
+            {},
+            {"JDBC_TREAT_DECIMAL_AS_INT": True},
+            id="jdbc-decimal-default",
+        ),
+        pytest.param(
+            {"CLIENT_APP_ID": "JDBC", "CLIENT_APP_VERSION": "3.20.0"},
+            {"JDBC_TREAT_DECIMAL_AS_INT": "FALSE"},
+            {"JDBC_TREAT_DECIMAL_AS_INT": False},
+            id="jdbc-decimal-false",
+        ),
+    ],
+)
+def test_server_echoes_login_session_parameters(
+    server: dict,
+    login_extra: dict[str, str],
+    overrides: dict[str, str],
+    expected: dict[str, str | bool] | None,
+) -> None:
+    expected_params = overrides if expected is None else expected
     base_url = f"http://{server['host']}:{server['port']}"
-    overrides = {
-        "TIME_OUTPUT_FORMAT": "HH24:MI:SS.FF9",
-        "TIMESTAMP_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM',
-        "TIMESTAMP_NTZ_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM',
-        "TIMESTAMP_TZ_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM',
-        "TIMESTAMP_LTZ_OUTPUT_FORMAT": 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM',
-        "JDBC_TREAT_DECIMAL_AS_INT": "FALSE",
-    }
     login = requests.post(
         f"{base_url}/session/v1/login-request",
-        json={"data": {"SESSION_PARAMETERS": server["session_parameters"] | overrides}},
+        json={"data": login_extra | {"SESSION_PARAMETERS": server["session_parameters"] | overrides}},
         timeout=5,
     )
     login.raise_for_status()
     login_data = login.json()["data"]
-    login_params = {p["name"]: p["value"] for p in login_data["parameters"]}
-
-    assert login_params["TIME_OUTPUT_FORMAT"] == "HH24:MI:SS.FF9"
-    assert login_params["TIMESTAMP_OUTPUT_FORMAT"] == 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM'
-    assert login_params["JDBC_TREAT_DECIMAL_AS_INT"] is False
-
-    query = requests.post(
-        f"{base_url}/queries/v1/query-request",
-        headers={"Authorization": f'Snowflake Token="{login_data["token"]}"'},
-        json={"sqlText": "select 1"},
-        timeout=5,
-    )
-    query.raise_for_status()
-    query_params = {p["name"]: p["value"] for p in query.json()["data"]["parameters"]}
-
-    assert query_params["TIME_OUTPUT_FORMAT"] == "HH24:MI:SS.FF9"
-    assert query_params["TIMESTAMP_OUTPUT_FORMAT"] == 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM'
-    assert query_params["TIMESTAMP_NTZ_OUTPUT_FORMAT"] == 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM'
-    assert query_params["TIMESTAMP_TZ_OUTPUT_FORMAT"] == 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM'
-    assert query_params["TIMESTAMP_LTZ_OUTPUT_FORMAT"] == 'YYYY-MM-DD"T"HH24:MI:SS.FF9TZH:TZM'
-    assert query_params["JDBC_TREAT_DECIMAL_AS_INT"] is False
+    headers = {"Authorization": f'Snowflake Token="{login_data["token"]}"'}
+    try:
+        query = requests.post(
+            f"{base_url}/queries/v1/query-request",
+            headers=headers,
+            json={"sqlText": "select 1"},
+            timeout=5,
+        )
+        query.raise_for_status()
+        for response_data in (login_data, query.json()["data"]):
+            params = {p["name"]: p["value"] for p in response_data["parameters"]}
+            assert {k: params.get(k) for k in expected_params} == expected_params
+            assert all(type(params.get(k)) is type(v) for k, v in expected_params.items())
+    finally:
+        requests.post(f"{base_url}/session?delete=true", headers=headers, timeout=5).raise_for_status()
 
 
 @pytest.mark.parametrize(

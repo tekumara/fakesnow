@@ -67,34 +67,22 @@ def _use_json_results(data: dict[str, Any], session_params: dict[str, Any]) -> b
     return str(session_params.get(param) or default).upper() != "ARROW"
 
 
-_DEFAULT_QUERY_PARAMETERS: dict[str, Any] = {
+_DEFAULT_QUERY_PARAMETERS: dict[str, str] = {
     "TIMEZONE": "Etc/UTC",
     "BINARY_OUTPUT_FORMAT": "HEX",
     "DATE_OUTPUT_FORMAT": "YYYY-MM-DD",
     "TIME_OUTPUT_FORMAT": "HH24:MI:SS",
     "TIMESTAMP_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
     "TIMESTAMP_NTZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3",
-    "TIMESTAMP_TZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
-    "TIMESTAMP_LTZ_OUTPUT_FORMAT": "YYYY-MM-DD HH24:MI:SS.FF3 TZHTZM",
-    "JDBC_TREAT_DECIMAL_AS_INT": True,
+    "TIMESTAMP_TZ_OUTPUT_FORMAT": "",
+    "TIMESTAMP_LTZ_OUTPUT_FORMAT": "",
 }
 
 
-def _parse_bool(value: object, *, default: bool = True) -> bool:
+def _parse_bool(value: object) -> bool:
     if value is None:
-        return default
-    if isinstance(value, str):
-        return value.lower() == "true"
-    return bool(value)
-
-
-def _session_query_parameters(session_params: dict[str, Any]) -> dict[str, Any]:
-    params = dict(_DEFAULT_QUERY_PARAMETERS)
-    for name, default in _DEFAULT_QUERY_PARAMETERS.items():
-        if name in session_params:
-            value = session_params[name]
-            params[name] = _parse_bool(value, default=default) if isinstance(default, bool) else value
-    return params
+        return True
+    return value.lower() == "true" if isinstance(value, str) else bool(value)
 
 
 @dataclass
@@ -136,8 +124,12 @@ async def login_request(request: Request) -> JSONResponse:
     nop_regexes = session_params.get("NOP_REGEXES")
     if isinstance(nop_regexes, str):
         nop_regexes = json.loads(nop_regexes)
-    autocommit = _parse_bool(session_params.get("AUTOCOMMIT"), default=True)
-    query_parameters = _session_query_parameters(session_params)
+    autocommit = _parse_bool(session_params.get("AUTOCOMMIT"))
+    query_parameters: dict[str, Any] = {
+        name: session_params.get(name, default) for name, default in _DEFAULT_QUERY_PARAMETERS.items()
+    }
+    if body_json["data"].get("CLIENT_APP_ID") == "JDBC":
+        query_parameters["JDBC_TREAT_DECIMAL_AS_INT"] = _parse_bool(session_params.get("JDBC_TREAT_DECIMAL_AS_INT"))
 
     if db_path := session_params.get("FAKESNOW_DB_PATH"):
         # isolated creates a new in-memory database, rather than using the shared in-memory database
@@ -172,7 +164,7 @@ async def login_request(request: Request) -> JSONResponse:
                     # clients read this to decide whether to bind an array inline or stage it
                     # first. 0 keeps them inline, ie: no PUT, which we don't support well yet.
                     {"name": "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD", "value": 0},
-                    *[{"name": name, "value": value} for name, value in query_parameters.items()],
+                    *({"name": name, "value": value} for name, value in query_parameters.items()),
                 ],
                 "sessionInfo": {
                     "databaseName": conn.database,
