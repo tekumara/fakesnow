@@ -233,12 +233,8 @@ class FakesnowDuckDB(DuckDB):
         }
 
         def identifier_sql(self, expression: exp.Identifier) -> str:
-            if expression.quoted and not expression.meta.get("raw") and isinstance(expression.this, str):
-                encoded = encode_ident(expression.this)
-                if encoded != expression.this:
-                    expression = expression.copy()
-                    expression.set("this", encoded)
-            return super().identifier_sql(expression)
+            sql = super().identifier_sql(expression)
+            return encode_ident(sql) if expression.quoted and not expression.meta.get("raw") else sql
 
         def dynamicidentifier_sql(self, expression: exp.DynamicIdentifier) -> str:
             this = expression.this
