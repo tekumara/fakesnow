@@ -8,6 +8,7 @@ import duckdb
 
 import fakesnow.fakes as fakes
 from fakesnow import info_schema, macros
+from fakesnow.storage import StageStorage
 from fakesnow.transforms import show
 from fakesnow.types import QueryResult
 
@@ -28,6 +29,7 @@ class FakeSnow:
         self.nop_regexes = nop_regexes
 
         self.results_cache: dict[str, QueryResult] = {}
+        self.storage = StageStorage()
         # Connection setup can create shared databases and schemas. Serialize the
         # existence checks and creation so concurrent connections cannot race.
         self._connect_lock = threading.Lock()
@@ -67,6 +69,7 @@ class FakeSnow:
             return fakes.FakeSnowflakeConnection(
                 self.duck_conn.cursor(),
                 self.results_cache,
+                self.storage,
                 database,
                 schema,
                 create_database=self.create_database_on_connect,
@@ -75,3 +78,7 @@ class FakeSnow:
                 nop_regexes=nop_regexes or self.nop_regexes,
                 **kwargs,
             )
+
+    def close(self) -> None:
+        self.duck_conn.close()
+        self.storage.close()

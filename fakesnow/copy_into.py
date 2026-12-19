@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import datetime
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -19,6 +18,7 @@ from fakesnow import logger
 from fakesnow.expr import decode_ident, encode_ident
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.session_catalog import LoadHistoryRecord
+from fakesnow.storage import StageStorage, is_table_stage
 from fakesnow.transforms.file_format import lookup_file_format
 from fakesnow.transforms.options import parse_options
 from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
@@ -51,6 +51,7 @@ def copy_into(
     table_stages: stage.TableStages,
     catalog: SessionCatalog,
     target: ResolvedTable,
+    storage: StageStorage,
     params: MutableParams | None = None,
 ) -> QueryResult:
     cparams = _params(
@@ -67,11 +68,12 @@ def copy_into(
             current_schema,
             table_stages,
             target,
+            storage,
         )
         if from_source.startswith("@")
         else from_source
     )
-    urls = _source_urls(source, cparams.files) if cparams.files else _source_glob(source, duck_conn)
+    urls = _source_urls(source, cparams.files) if cparams.files else _source_glob(source, duck_conn, storage)
     if not cparams.files and not cparams.force:
         # Without an explicit FILES=(...) list, Snowflake silently omits already-loaded files
         # and reports 0 files processed if none remain.
@@ -87,7 +89,7 @@ def copy_into(
         if not isinstance(from_, exp.Subquery):
             if cparams.match_by_column_name != MatchByColumnName.NONE:
                 target_cols = _get_table_columns(table, duck_conn, current_database, target.schema)
-                parquet_columns = {url: _get_parquet_column_names(url, duck_conn) for url in urls}
+                parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls}
                 parquet_info = ParquetLoadInfo(parquet_columns, target_columns=target_cols)
             else:
                 # Parquet without MATCH_BY_COLUMN_NAME or subquery requires a single VARIANT column
@@ -99,10 +101,10 @@ def copy_into(
                         errno=2019,
                         sqlstate="0A000",
                     )
-                parquet_columns = {url: _get_parquet_column_names(url, duck_conn) for url in urls}
+                parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls}
                 parquet_info = ParquetLoadInfo(parquet_columns, is_single_variant=True)
 
-    inserts = _inserts(expr, cparams, urls, parquet_info)
+    inserts = _inserts(expr, cparams, urls, storage, parquet_info)
 
     histories: list[LoadHistoryRecord] = []
     load_time = datetime.datetime.now(datetime.UTC).isoformat()
@@ -124,10 +126,9 @@ def copy_into(
                 error_limit = 1
                 error_count = 0
                 first_error_message = None
-                path = stage.file_path(url)
-                if cparams.purge and stage.is_internal(path):
-                    # If the file is internal, we can remove it from the stage
-                    os.remove(path)
+                path = storage.file_path(url)
+                if cparams.purge:
+                    storage.remove_file(path)
 
             history = LoadHistoryRecord(
                 schema_name=decode_ident(target.schema),
@@ -151,7 +152,7 @@ def copy_into(
 
         rows = [
             (
-                _result_file_name(h.file_name),
+                _result_file_name(h.file_name, storage),
                 h.status,
                 h.row_parsed,
                 h.row_count,
@@ -176,9 +177,9 @@ def copy_into(
         raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=100038, sqlstate="22018") from None
 
 
-def _result_file_name(url: str) -> str:
-    path = stage.file_path(url)
-    return stage.internal_file_name(path) if stage.is_internal(path) else url
+def _result_file_name(url: str, storage: StageStorage) -> str:
+    path = storage.file_path(url)
+    return storage.internal_file_name(path) if storage.is_internal(path) else url
 
 
 def _extract_table(target: Expr) -> exp.Table:
@@ -338,14 +339,15 @@ def stage_url_from_var(
     current_schema: str | None,
     table_stages: stage.TableStages,
     target: ResolvedTable,
+    storage: StageStorage,
 ) -> str:
     # a stage reference can include a path suffix, eg: @stage1/dir/file.csv.gz
     stage_var, _, path = var.partition("/")
     database_name, schema_name, name = stage.parts_from_var(stage_var, current_database, current_schema)
     fqname = f"{database_name}.{schema_name}.{name}"
 
-    if stage.is_table_stage(name):
-        url = stage.internal_dir(table_stages.resolve_for_copy(database_name, schema_name, name, target.logical_name))
+    if is_table_stage(name):
+        url = storage.internal_dir(table_stages.resolve_for_copy(database_name, schema_name, name, target.logical_name))
     else:
         rows = duck_conn.execute(
             """
@@ -357,7 +359,7 @@ def stage_url_from_var(
         if not rows:
             raise stage.not_found_error(fqname)
         # if no URL is found, it is an internal stage ie: local directory
-        url = rows[0][0] or stage.internal_dir(fqname)
+        url = rows[0][0] or storage.internal_dir(fqname)
 
     return f"{url.rstrip('/')}/{path}" if path else url
 
@@ -374,10 +376,10 @@ def _source_urls(source: str, files: list[str]) -> list[str]:
     return [_urlunparse(scheme, netloc, path, params, query, fragment, file) for file in files] or [source]
 
 
-def _source_glob(source: str, duck_conn: DuckDBPyConnection) -> list[str]:
+def _source_glob(source: str, duck_conn: DuckDBPyConnection, storage: StageStorage) -> list[str]:
     """List files from the source using duckdb glob."""
-    if stage.is_internal(source):
-        sql = stage.internal_files_sql(source)
+    if storage.is_internal(source):
+        sql = storage.internal_files_sql(source)
     else:
         scheme, _netloc, _path, _params, _query, _fragment = urlparse(source)
         glob = f"{source}/*" if scheme == "file" else f"{source}*"
@@ -404,6 +406,7 @@ def _inserts(
     expr: exp.Copy,
     params: CopyParams,
     urls: list[str],
+    storage: StageStorage,
     parquet_info: ParquetLoadInfo | None = None,
 ) -> list[Expr]:
     """Generate INSERT statements for COPY INTO."""
@@ -420,7 +423,7 @@ def _inserts(
             exp.Insert(
                 this=target,
                 expression=exp.Select(expressions=columns).from_(
-                    exp.Table(this=params.file_format.read_expression(url))
+                    exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
                 ),
                 by_name=False,
             )
@@ -445,7 +448,7 @@ def _inserts(
                 exp.Insert(
                     this=target,
                     expression=exp.Select(expressions=[select_expr]).from_(
-                        exp.Table(this=params.file_format.read_expression(url))
+                        exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
                     ),
                     by_name=False,
                 )
@@ -483,7 +486,7 @@ def _inserts(
                 exp.Insert(
                     this=target,
                     expression=exp.Select(expressions=select_exprs).from_(
-                        exp.Table(this=params.file_format.read_expression(url))
+                        exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
                     ),
                     by_name=True,
                 )
@@ -497,16 +500,18 @@ def _inserts(
     return [
         exp.Insert(
             this=target,
-            expression=exp.Select(expressions=columns).from_(exp.Table(this=params.file_format.read_expression(url))),
+            expression=exp.Select(expressions=columns).from_(
+                exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
+            ),
             by_name=False,
         )
         for url in urls
     ]
 
 
-def _get_parquet_column_names(url: str, duck_conn: DuckDBPyConnection) -> list[str]:
+def _get_parquet_column_names(url: str, duck_conn: DuckDBPyConnection, storage: StageStorage) -> list[str]:
     """Get column names from a parquet file."""
-    read = ReadParquet().read_expression(url).sql(dialect="duckdb")
+    read = ReadParquet().read_expression(url, is_internal=storage.is_internal(url)).sql(dialect="duckdb")
     result = duck_conn.execute(f"DESCRIBE SELECT * FROM {read}").fetchall()
     return [r[0] for r in result]
 
@@ -616,11 +621,11 @@ def handle_csv(options: dict[str, Any]) -> ReadCSV:
 
 
 class FileTypeHandler(Protocol):
-    def read_expression(self, url: str) -> Expr: ...
+    def read_expression(self, url: str, *, is_internal: bool = False) -> Expr: ...
 
     @staticmethod
-    def file_literal(url: str) -> exp.Literal:
-        return exp.Literal.string(glob_escape(url) if stage.is_internal(url) else url)
+    def file_literal(url: str, *, is_internal: bool = False) -> exp.Literal:
+        return exp.Literal.string(glob_escape(url) if is_internal else url)
 
     @staticmethod
     def make_eq(name: str, value: list | str | int | bool) -> exp.EQ:
@@ -649,7 +654,7 @@ class ReadCSV(FileTypeHandler):
     )
     compression: str | None = None  # when unspecified, DuckDB auto-detects based on file extension
 
-    def read_expression(self, url: str) -> Expr:
+    def read_expression(self, url: str, *, is_internal: bool = False) -> Expr:
         # don't parse header and use as column names, keep them as column0, column1, etc
         args = [self.make_eq("header", False)]
 
@@ -670,18 +675,18 @@ class ReadCSV(FileTypeHandler):
         if self.compression:
             args.append(self.make_eq("compression", self.compression))
 
-        return exp.func("read_csv", self.file_literal(url), *args)
+        return exp.func("read_csv", self.file_literal(url, is_internal=is_internal), *args)
 
 
 @dataclass
 class ReadParquet(FileTypeHandler):
-    def read_expression(self, url: str) -> Expr:
-        return exp.func("read_parquet", self.file_literal(url))
+    def read_expression(self, url: str, *, is_internal: bool = False) -> Expr:
+        return exp.func("read_parquet", self.file_literal(url, is_internal=is_internal))
 
 
 @dataclass
 class ReadJSON(FileTypeHandler):
-    def read_expression(self, url: str) -> Expr:
+    def read_expression(self, url: str, *, is_internal: bool = False) -> Expr:
         # Snowflake loads each newline delimited JSON value as a row in a single VARIANT column
         return exp.func("read_json_objects", exp.Literal(this=url, is_string=True))
 

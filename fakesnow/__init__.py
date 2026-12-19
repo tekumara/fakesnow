@@ -90,7 +90,7 @@ def patch(
         yield None
     finally:
         stack.close()
-        fs.duck_conn.close()
+        fs.close()
 
 
 @contextmanager
@@ -121,7 +121,8 @@ def server(
             port = sock.getsockname()[1]
 
     assert port
-    server = uvicorn.Server(uvicorn.Config(fakesnow.server.app, host=host, port=port, log_level="info"))
+    app = fakesnow.server.create_app()
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
     thread = threading.Thread(target=server.run, name="fakesnow server", daemon=True)
     thread.start()
 

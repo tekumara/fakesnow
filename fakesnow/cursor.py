@@ -289,7 +289,11 @@ class FakeSnowflakeCursor:
         self._use_result(result)
 
     def _put_file(self, put_stage_data: stage.PutStage) -> None:
-        uploaded = stage.upload_file(put_stage_data)
+        uploaded = self._conn.storage.upload_file(
+            put_stage_data["source"],
+            put_stage_data["directory"],
+            auto_compress=put_stage_data["auto_compress"],
+        )
         row = tuple(uploaded[col.name] for col in _PUT_COLUMNS)
         assert self._sfqid and self._last_transformed is not None
         self._store_result(
@@ -398,7 +402,10 @@ class FakeSnowflakeCursor:
             .transform(transforms.alias_in_join, copy=False)
             .transform(transforms.alter_table_strip_cluster_by, copy=False)
             .transform(transforms.numeric_agg_implicit_cast, copy=False)
-            .transform(lambda e: transforms.create_stage(e, self._conn.database, self._conn.schema), copy=False)
+            .transform(
+                lambda e: transforms.create_stage(e, self._conn.database, self._conn.schema, self._conn.storage),
+                copy=False,
+            )
             .transform(lambda e: transforms.create_file_format(e, self._conn.database, self._conn.schema), copy=False)
             .transform(
                 lambda e: transforms.list_stage(e, self._conn.database, self._conn.schema, self._conn.table_stages),
@@ -546,6 +553,7 @@ class FakeSnowflakeCursor:
                     self._conn.table_stages,
                     self._conn.catalog,
                     bound.target,
+                    self._conn.storage,
                     params,
                 )
             elif transformed.args.get("create_file_format_name"):
@@ -699,7 +707,7 @@ class FakeSnowflakeCursor:
                 )
 
         elif transformed.args.get("list_stage_name") or transformed.args.get("put_stage_data"):
-            result_sql = stage.complete_stage_lookup(transformed, _first_row(result))
+            result_sql = stage.complete_stage_lookup(transformed, _first_row(result), self._conn.storage)
 
         elif cmd == "INSERT":
             affected_count = _affected_count(result)

@@ -147,8 +147,6 @@ class SqlApi:
             await asyncio.wait_for(asyncio.shield(statement.task), timeout=SYNC_WAIT_SECONDS)
         except TimeoutError:
             return JSONResponse(statement.status("333334", "Statement is still running."), status_code=202)
-        # Snowflake reports a timeout on the synchronous submit as 408; polling
-        # the same failed statement instead returns 422.
         if statement.timed_out:
             return JSONResponse(statement.response, status_code=408)
         return self._result(statement, 0)
@@ -230,7 +228,6 @@ class SqlApi:
             )
         if statement.cancelled:
             return {}
-        # Snowflake creates a new session per submission, even when the same bearer token is reused.
         connection = self.fs.connect(body.get("database"), body.get("schema"))
         try:
             if statement.cancelled:
@@ -256,8 +253,6 @@ class SqlApi:
             response = status | {"resultSetMetaData": metadata, "data": partitions[0]}
             for i, part in enumerate(partitions[1:], 1):
                 partition_info[i]["uncompressedSize"] = len(_json_bytes(status | {"data": part}))
-            # The first response includes its own size in the metadata. Iterate until
-            # the number of digits stabilizes so it describes the response on the wire.
             while True:
                 size = len(_json_bytes(response))
                 if partition_info[0]["uncompressedSize"] == size:

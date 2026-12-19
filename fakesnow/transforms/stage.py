@@ -1,16 +1,8 @@
 from __future__ import annotations
 
 import datetime
-import gzip
-import os
-import shutil
-import tempfile
 import uuid
-from contextlib import suppress
-from glob import escape as glob_escape
-from pathlib import PurePath
-from typing import TYPE_CHECKING, Any, TypedDict
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, TypedDict
 from urllib.request import url2pathname
 
 import snowflake.connector.errors
@@ -20,13 +12,11 @@ from sqlglot import Expr, exp
 
 from fakesnow.expr import decode_ident, encode_ident, normalise_ident
 from fakesnow.params import MutableParams
+from fakesnow.storage import StageStorage, is_table_stage
 from fakesnow.transforms.options import parse_options
 
 if TYPE_CHECKING:
     from fakesnow.session_catalog import SessionCatalog
-
-# TODO: clean up temp files on exit
-LOCAL_BUCKET_PATH = tempfile.mkdtemp(prefix="fakesnow_bucket_")
 
 
 class PutStage(TypedDict):
@@ -100,6 +90,7 @@ def create_stage(
     expression: Expr,
     current_database: str | None,
     current_schema: str | None,
+    storage: StageStorage | None = None,
 ) -> Expr:
     """Transform CREATE STAGE to an INSERT statement for the fake stages table."""
     if not (
@@ -175,11 +166,10 @@ def create_stage(
     transformed = sqlglot.parse_one(insert_sql, read="duckdb")
     transformed.args["create_stage_name"] = stage_name
     transformed.args["create_stage_if_not_exists"] = if_not_exists
-    if replace:
+    if replace and storage is not None:
         # A replaced stage starts empty. Its directory may not exist yet, but other cleanup failures
         # must prevent the replacement from succeeding with stale files.
-        with suppress(FileNotFoundError):
-            shutil.rmtree(internal_dir(f"{catalog}.{schema}.{stage_name}"))
+        storage.delete_stage(f"{catalog}.{schema}.{stage_name}")
     return transformed
 
 
@@ -276,11 +266,6 @@ def put_stage(
     return transformed
 
 
-def is_table_stage(stage_name: str) -> bool:
-    """A stage name starting with % is a table stage, which exists implicitly for every table."""
-    return stage_name.startswith("%")
-
-
 def not_found_error(fqname: str) -> snowflake.connector.errors.ProgrammingError:
     """Build a missing-stage error using Snowflake's table-stage identifier quoting."""
     namespace, _, stage_name = fqname.rpartition(".")
@@ -308,7 +293,7 @@ def stage_lookup_sql(catalog: str, schema: str, stage_name: str, table_stages: T
     """
 
 
-def complete_stage_lookup(expression: Expr, result: tuple | None) -> str:
+def complete_stage_lookup(expression: Expr, result: tuple | None, storage: StageStorage) -> str:
     """Complete PUT/LIST using resolved storage without leaking lookup details to the cursor."""
     list_stage_name = expression.args.get("list_stage_name")
     put: PutStage | None = expression.args.get("put_stage_data")
@@ -318,9 +303,9 @@ def complete_stage_lookup(expression: Expr, result: tuple | None) -> str:
         raise not_found_error(stage_name)
     storage_name = result[0]
     if list_stage_name:
-        return list_stage_files_sql(storage_name)
+        return storage.list_stage_files_sql(storage_name)
     assert put
-    put["directory"] = internal_dir(storage_name, put["stage_path"])
+    put["directory"] = storage.internal_dir(storage_name, put["stage_path"])
     return "SELECT 'Statement executed successfully.' AS status"
 
 
@@ -354,90 +339,3 @@ def parts_from_var(var: str, current_database: str | None, current_schema: str |
         raise ValueError(f"Invalid stage name: {var}")
 
     return database_name, schema_name, name
-
-
-def is_internal(s: str) -> bool:
-    return PurePath(s).is_relative_to(LOCAL_BUCKET_PATH)
-
-
-def file_path(url: str) -> str:
-    """Extract a URL's path, keeping internal-stage filesystem paths literal."""
-    return url if is_internal(url) else urlparse(url).path
-
-
-def internal_dir(fqname: str, path: str = "") -> str:
-    """Return a directory within the stage, rejecting paths that escape its root."""
-    catalog, schema, stage_name = fqname.split(".")
-    root = f"{LOCAL_BUCKET_PATH}/{catalog}/{schema}/{stage_name}/"
-    directory = f"{root}{path}"
-    if not PurePath(os.path.realpath(directory)).is_relative_to(os.path.realpath(root)):
-        error_details = f"HTTPError('403 Client Error: Forbidden for url: {directory}')"
-        raise snowflake.connector.errors.OperationalError(
-            msg=(
-                f"While putting file(s) there was an error: '{error_details}', "
-                "this might be caused by your access to the blob storage provider, or by Snowflake."
-            ),
-            errno=253003,
-        )
-    return directory
-
-
-def _file_name_prefix(stage_name: str) -> str:
-    return "" if is_table_stage(stage_name) else f"{stage_name.lower()}/"
-
-
-def internal_files_sql(prefix: str) -> str:
-    """Match an opaque stage prefix without interpreting its suffix as filesystem traversal."""
-    catalog, schema, stage_name, *_ = PurePath(prefix).relative_to(LOCAL_BUCKET_PATH).parts
-    root = internal_dir(f"{catalog}.{schema}.{stage_name}")
-    glob = exp.Literal.string(f"{glob_escape(root)}**/*").sql(dialect="duckdb")
-    literal_prefix = exp.Literal.string(prefix).sql(dialect="duckdb")
-    return f"SELECT file FROM glob({glob}) WHERE starts_with(file, {literal_prefix})"
-
-
-def internal_file_name(path: str) -> str:
-    """Return a Snowflake result filename, preserving the path within its stage."""
-    _, _, stage_name, *file_parts = PurePath(path).relative_to(LOCAL_BUCKET_PATH).parts
-    return f"{_file_name_prefix(stage_name)}{'/'.join(file_parts)}"
-
-
-def list_stage_files_sql(stage_name: str) -> str:
-    """
-    Generate SQL to list files in a stage directory, matching Snowflake's LIST output format.
-    """
-    sdir = internal_dir(stage_name)
-    prefix = exp.Literal.string(_file_name_prefix(stage_name.rsplit(".", 1)[-1])).sql(dialect="duckdb")
-    glob = exp.Literal.string(f"{sdir}**/*").sql(dialect="duckdb")
-    return f"""
-        select
-            {prefix} || substr(filename, {len(sdir) + 1}) AS name,
-            size,
-            md5(content) as md5,
-            strftime(last_modified, '%a, %d %b %Y %H:%M:%S GMT') as last_modified
-        from read_blob({glob})
-    """
-
-
-def upload_file(put: PutStage) -> dict[str, Any]:
-    source = put["source"]
-    basename = os.path.basename(source)
-    target_name = f"{basename}.gz" if put["auto_compress"] and not basename.endswith(".gz") else basename
-    target = os.path.join(put["directory"], target_name)
-    os.makedirs(put["directory"], exist_ok=True)
-
-    if target_name != basename:
-        with open(source, "rb") as fr, gzip.GzipFile(target, "wb", mtime=0) as fw:
-            shutil.copyfileobj(fr, fw)
-    else:
-        shutil.copyfile(source, target)
-
-    return {
-        "source": basename,
-        "target": target_name,
-        "source_size": os.path.getsize(source),
-        "target_size": os.path.getsize(target),
-        "source_compression": "GZIP" if basename.endswith(".gz") else "NONE",
-        "target_compression": "GZIP" if target_name.endswith(".gz") else "NONE",
-        "status": "UPLOADED",
-        "message": "",
-    }

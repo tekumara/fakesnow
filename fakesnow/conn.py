@@ -16,6 +16,7 @@ from fakesnow.cursor import FakeSnowflakeCursor
 from fakesnow.dialect import parse
 from fakesnow.expr import decode_ident, encode_ident, normalise_ident
 from fakesnow.session_catalog import SessionCatalog
+from fakesnow.storage import StageStorage
 from fakesnow.transforms.stage import TableStages
 from fakesnow.types import QueryResult
 from fakesnow.variables import Variables
@@ -26,6 +27,7 @@ class FakeSnowflakeConnection:
         self,
         duck_conn: DuckDBPyConnection,
         results_cache: dict[str, QueryResult],
+        storage: StageStorage,
         database: str | None = None,
         schema: str | None = None,
         create_database: bool = True,
@@ -59,6 +61,7 @@ class FakeSnowflakeConnection:
         self.catalog = SessionCatalog(duck_conn)
         self.table_stages = TableStages(duck_conn, self.catalog)
         self.results_cache = results_cache
+        self.storage = storage
         self._autocommit = kwargs.get("autocommit", True)
         self._in_transaction = False
 
