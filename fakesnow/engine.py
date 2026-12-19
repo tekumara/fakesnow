@@ -7,7 +7,7 @@ import re
 import sys
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -18,8 +18,8 @@ from sqlglot import Expr, exp
 from sqlglot.errors import ParseError
 
 import fakesnow.backend as backend
-from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns, encode_ident
-from fakesnow.catalog import Catalog, global_init_sql, per_db_init_sql
+from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns
+from fakesnow.catalog import Catalog, global_init_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, statement_type_of, syntax_error
 from fakesnow.lowering import expand_create_table_as, lower_ast
@@ -167,15 +167,11 @@ class Session:
         self._in_transaction = False
 
         if create_database and self._database and not duck.has_database(self._database):
-            if self.db_path:
-                if not os.path.isdir(self.db_path):
-                    raise NotADirectoryError(f"No such directory: '{self.db_path}'. Please ensure db_path exists.")
-                db_file = f"{self.db_path / encode_ident(self._database)}.db"
-            else:
-                db_file = ":memory:"
+            if self.db_path and not os.path.isdir(self.db_path):
+                raise NotADirectoryError(f"No such directory: '{self.db_path}'. Please ensure db_path exists.")
 
-            duck.attach_database(db_file, self._database)
-            self._init_database(self._database)
+            duck.attach_database(self._database, db_path=self.db_path)
+            self.catalog.init_database(self._duck, self._database)
 
         if create_schema and self._database and self._schema and not duck.has_schema(self._database, self._schema):
             duck.create_schema(self._database, self._schema)
@@ -231,11 +227,6 @@ class Session:
 
     def has_result(self, sfqid: str) -> bool:
         return sfqid in self.results_cache
-
-    def _init_database(self, logical_db: str) -> None:
-        if not self._duck.has_exact_schema(logical_db, "_fs_information_schema"):
-            self._duck.create_schema(logical_db, "PUBLIC")
-        self._duck.execute_raw(per_db_init_sql(encode_ident(logical_db)))
 
     def _reset_schema(self) -> None:
         assert self._database is not None
@@ -368,11 +359,20 @@ class Session:
         aggregate_all_dml: bool = True,
     ) -> tuple[QueryResult | None, int | None]:
         """Execute a statement across a sequence of parameter sets."""
+        return self.execute_statements(((command, p) for p in rows), aggregate_all_dml=aggregate_all_dml)
+
+    def execute_statements(
+        self,
+        statements: Iterable[tuple[str, Sequence[Any] | dict[Any, Any] | None]],
+        *,
+        aggregate_all_dml: bool = True,
+    ) -> tuple[QueryResult | None, int | None]:
+        """Execute a sequence of (command, params) pairs, aggregating DML counts."""
         batch_counts: list[int] | None = None
         affected_count: int | None = None
         last_result: QueryResult | None = None
 
-        for p in rows:
+        for command, p in statements:
             outcome = self.execute(command, p)
             if isinstance(outcome, UploadSpec):
                 outcome = self.complete_local_put(outcome)
@@ -618,21 +618,20 @@ class Session:
     def _execute_create_database(self, logical_db: str, *, if_not_exists: bool) -> QueryResult:
         self._commit_if_active_for_ddl()
         if if_not_exists and self._duck.has_database(logical_db):
-            self._init_database(logical_db)
+            self.catalog.init_database(self._duck, logical_db)
             return self._cache(
                 QueryResult.status(
                     f"Database {logical_db} successfully created.",
                     statement_type=StatementType.DDL,
                 )
             )
-        db_file = f"{self.db_path / encode_ident(logical_db)}.db" if self.db_path else ":memory:"
         try:
-            self._duck.attach_database(db_file, logical_db)
+            self._duck.attach_database(logical_db, db_path=self.db_path)
         except Exception as e:
             if translated := backend.translate_duckdb_error(e):
                 raise translated from e
             raise
-        self._init_database(logical_db)
+        self.catalog.init_database(self._duck, logical_db)
         return self._cache(
             QueryResult.status(
                 f"Database {logical_db} successfully created.",

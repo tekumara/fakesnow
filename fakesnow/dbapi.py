@@ -7,7 +7,7 @@ import json
 import struct
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 import pyarrow as pa
 import snowflake.connector
@@ -251,50 +251,14 @@ class FakeSnowflakeCursor:
         self._rowcount_override = None
 
         try:
-            if self._paramstyle in ("pyformat", "format"):
-                # Client-side format interpolation produces a distinct SQL string per row.
-                batch_counts: list[int] | None = None
-                affected_count: int | None = None
-                last_result: QueryResult | None = None
-                for p in seqparams:
-                    rewritten, bound = self._rewrite_with_params(command, p)
-                    outcome = self._session.execute(rewritten, bound)
-                    if isinstance(outcome, UploadSpec):
-                        outcome = self._session.complete_local_put(outcome)
-                    last_result = outcome
-                    if outcome.statement_type.is_dml:
-                        affected_count = (affected_count or 0) + outcome.rowcount
-                        if outcome.statement_type.name in {"INSERT", "MULTI_INSERT"}:
-                            counts = [int(cast(pa.Scalar, column[0]).as_py()) for column in outcome.table.columns]
-                            batch_counts = (
-                                counts
-                                if batch_counts is None
-                                else [t + c for t, c in zip(batch_counts, counts, strict=True)]
-                            )
-                if batch_counts is not None and last_result is not None and affected_count is not None:
-                    table = pa.Table.from_arrays(
-                        [
-                            pa.array([count], type=column.type)
-                            for count, column in zip(batch_counts, last_result.table.columns, strict=True)
-                        ],
-                        schema=last_result.table.schema,
-                    )
-                    combined = QueryResult(
-                        sfqid=last_result.sfqid,
-                        statement_type=last_result.statement_type,
-                        columns=last_result.columns,
-                        table=table,
-                        rowcount=affected_count,
-                    )
-                    self._session.results_cache[combined.sfqid] = combined
-                    self._result = combined
-                else:
-                    self._result = last_result
-                    self._rowcount_override = affected_count
-            else:
-                result, affected_count = self._session.execute_batch(command, seqparams, aggregate_all_dml=False)
-                self._result = result
-                self._rowcount_override = affected_count
+            statements = (
+                (self._rewrite_with_params(command, p) for p in seqparams)
+                if self._paramstyle in ("pyformat", "format")
+                else ((command, p) for p in seqparams)
+            )
+            result, affected_count = self._session.execute_statements(statements, aggregate_all_dml=False)
+            self._result = result
+            self._rowcount_override = affected_count
             return self
         except snowflake.connector.errors.ProgrammingError as e:
             self._sqlstate = e.sqlstate

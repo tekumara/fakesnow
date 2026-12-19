@@ -245,7 +245,7 @@ class SqlApi:
             if statement.cancelled:
                 return {}
             statement.session = session
-            result = session.execute(body["statement"], bindings)
+            result = session.execute_parsed(expressions[0], bindings)
             if not isinstance(result, QueryResult):
                 raise snowflake.connector.errors.ProgrammingError(
                     msg="PUT is not supported via the SQL API.",

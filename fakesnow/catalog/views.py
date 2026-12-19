@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from string import Template
 
-from fakesnow.backend import decode_ident, sql_decode
+from fakesnow.backend import encode_ident, sql_decode
 
 SQL_CREATE_GLOBAL_FS_INFORMATION_SCHEMA = """
 create schema if not exists _fs_global._fs_information_schema
@@ -569,11 +569,12 @@ create table if not exists "${catalog}"._fs_information_schema._fs_load_history 
 )
 
 
-def per_db_init_sql(enc_catalog: str) -> str:
+def per_db_init_sql(logical_db: str) -> str:
     """Return DDL creating per-database _fs_information_schema views and tables."""
+    enc_catalog = encode_ident(logical_db)
     ident_catalog = enc_catalog.replace('"', '""')
     catalog_lit = enc_catalog.replace("'", "''")
-    decoded_catalog = decode_ident(enc_catalog).replace("'", "''")
+    decoded_catalog = logical_db.replace("'", "''")
     cols_view = _SQL_CREATE_INFORMATION_SCHEMA_COLUMNS_VIEW.substitute(
         catalog=ident_catalog, decoded_catalog=decoded_catalog
     )

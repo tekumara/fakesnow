@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 from collections.abc import Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
@@ -349,8 +350,9 @@ class DuckDBSession:
             ).fetchone()
         )
 
-    def attach_database(self, db_file: str, logical_db: str) -> None:
+    def attach_database(self, logical_db: str, *, db_path: Path | None = None) -> None:
         enc_db = encode_ident(logical_db)
+        db_file = f"{db_path / enc_db}.db" if db_path else ":memory:"
         self.raw.execute(f"ATTACH DATABASE '{db_file}' AS \"{enc_db}\"")
 
     def create_schema(self, logical_db: str, logical_schema: str) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import snowflake.connector.errors
 import sqlglot
@@ -32,7 +32,11 @@ from fakesnow.catalog.store import (
     parts_from_var,
     stage_not_found_error,
 )
+from fakesnow.catalog.views import per_db_init_sql
 from fakesnow.storage import StageStorage, is_table_stage
+
+if TYPE_CHECKING:
+    from fakesnow.backend import DuckDBSession
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,12 @@ class Catalog:
     def __init__(self, duck_conn: DuckDBPyConnection) -> None:
         self._store = TableMetadataStore(duck_conn)
         self._session_id = uuid.uuid4().hex
+
+    def init_database(self, duck: DuckDBSession, logical_db: str) -> None:
+        """Initialize a newly attached database with PUBLIC and Snowflake INFORMATION_SCHEMA views."""
+        if not duck.has_exact_schema(logical_db, "_fs_information_schema"):
+            duck.create_schema(logical_db, "PUBLIC")
+        duck.execute_raw(per_db_init_sql(logical_db))
 
     # --- Load history ---
 
