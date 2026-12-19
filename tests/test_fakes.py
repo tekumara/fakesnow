@@ -826,6 +826,34 @@ def test_unquoted_table_name_reserved_by_snowflake(cur: snowflake.connector.curs
     assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select count(*) as rows from example",
+        "select * from (values (1)) as rows(x)",
+        "create table rows (x int)",
+    ],
+)
+def test_unquoted_rows_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor, query: str):
+    if "from example" in query:
+        cur.execute("create table example (id int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(query)
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
+
+
+def test_quoted_rows_alias_allowed(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (id int)")
+    cur.execute('select count(*) as "ROWS" from example')
+    assert cur.fetchall() == [(0,)]
+
+
+def test_rows_window_frame_allowed(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (id int)")
+    cur.execute("select sum(id) over (order by id rows between unbounded preceding and current row) from example")
+    assert cur.fetchall() == []
+
+
 def test_identifier_reserved_table_qualifier(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table "GROUP" (x int)')
     cur.execute('insert into "GROUP" values (7)')

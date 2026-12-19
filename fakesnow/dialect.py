@@ -1,10 +1,25 @@
 """Parse Snowflake SQL with Snowflake-compatible syntax errors, and generate DuckDB SQL."""
 
+from typing import ClassVar
+
 import snowflake.connector.errors
 import sqlglot
-from sqlglot import Expr, exp
+from sqlglot import Expr, TokenType, exp
 from sqlglot.dialects.duckdb import DuckDB
+from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
+
+
+class _Snowflake(Snowflake):
+    class Parser(Snowflake.Parser):
+        # DuckDB accepts unquoted ROWS as an identifier/alias, whereas Snowflake reserves it.
+        # RESERVED_TOKENS blocks explicit `AS rows` (which otherwise takes _advance_any());
+        # removing from the alias/id token sets blocks unquoted `rows` without AS.
+        RESERVED_TOKENS: ClassVar[set[TokenType]] = Snowflake.Parser.RESERVED_TOKENS | {TokenType.ROWS}
+        ID_VAR_TOKENS: ClassVar[set[TokenType]] = Snowflake.Parser.ID_VAR_TOKENS - {TokenType.ROWS}
+        TABLE_ALIAS_TOKENS: ClassVar[set[TokenType]] = Snowflake.Parser.TABLE_ALIAS_TOKENS - {TokenType.ROWS}
+        ALIAS_TOKENS: ClassVar[set[TokenType]] = Snowflake.Parser.ALIAS_TOKENS - {TokenType.ROWS}
+
 
 # Snowflake rejects these as unquoted names, and so does DuckDB unless sqlglot quotes them.
 SNOWFLAKE_RESERVED_NAMES = frozenset(
@@ -47,14 +62,14 @@ class FakesnowDuckDB(DuckDB):
 
 def parse(command: str) -> list[Expr | None]:
     try:
-        return sqlglot.parse(command, read="snowflake")
+        return sqlglot.parse(command, read=_Snowflake)
     except ParseError as error:
         raise syntax_error(error) from None
 
 
 def parse_one(command: str) -> Expr:
     try:
-        return sqlglot.parse_one(command, read="snowflake")
+        return sqlglot.parse_one(command, read=_Snowflake)
     except ParseError as error:
         raise syntax_error(error) from None
 
