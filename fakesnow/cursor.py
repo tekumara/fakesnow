@@ -765,7 +765,7 @@ class FakeSnowflakeCursor:
         if transformed.args.get("merge_counts"):
             # a merge returns a count per operation, but snowflake reports their total as the
             # rows affected, not the single row those counts are in
-            affected_count = int(sum(cast(pyarrow.Scalar, c[0]).as_py() for c in result.columns))
+            affected_count = int(sum(c[0].as_py() for c in result.columns))
         rowcount = affected_count if affected_count is not None else result.num_rows
         self._store_result(CachedQueryResult(result, rowcount, columns, transformed))
 
@@ -802,9 +802,7 @@ class FakeSnowflakeCursor:
                 assert self._current_result is not None
                 affected_count = (affected_count or 0) + self._current_result.rowcount
                 if kwargs.get("server") or isinstance(transformed, (exp.Insert, exp.MultitableInserts)):
-                    counts = [
-                        int(cast(pyarrow.Scalar, column[0]).as_py()) for column in self._current_result.table.columns
-                    ]
+                    counts = [int(column[0].as_py()) for column in self._current_result.table.columns]
                     batch_counts = (
                         counts
                         if batch_counts is None
@@ -947,13 +945,13 @@ def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tu
 
 def _affected_count(table: pyarrow.Table | None) -> int:
     assert table is not None
-    return cast(pyarrow.Scalar, table.column(0)[0]).as_py()
+    return table.column(0)[0].as_py()
 
 
 def _first_row(table: pyarrow.Table | None) -> tuple | None:
     if table is None or table.num_rows == 0:
         return None
-    return tuple(cast(pyarrow.Scalar, column[0]).as_py() for column in table.columns)
+    return tuple(column[0].as_py() for column in table.columns)
 
 
 def _iter_arrow_tuples(table: pyarrow.Table | pyarrow.RecordBatch) -> Iterator[tuple]:

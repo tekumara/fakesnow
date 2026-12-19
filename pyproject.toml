@@ -32,7 +32,7 @@ dev = [
     # to fix https://github.com/pandas-dev/pandas/issues/56995
     "pandas-stubs",
     "pre-commit~=4.7",
-    "pyarrow-stubs==20.0.0.20260819",
+    "pyarrow-stubs==20.0.0.20261214",
     "pytest~=9.2",
     "ruff~=0.17.6",
     "snowflake-connector-python[pandas]",
