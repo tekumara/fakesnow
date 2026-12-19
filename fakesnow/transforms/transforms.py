@@ -1117,13 +1117,9 @@ def regex_substr(expression: Expr) -> Expr:
         # number of characters from the beginning of the string where the function starts searching for matches
         position = expression.args["position"] or exp.Literal(this="1", is_string=False)
 
-        # which occurrence of the pattern to match
+        # which occurrence of the pattern to match (1-based in both Snowflake and DuckDB)
         occurrence = expression.args["occurrence"]
-        occurrence = int(occurrence.this) if occurrence else 1
-
-        # the duckdb dialect increments bracket (ie: index) expressions by 1 because duckdb is 1-indexed,
-        # so we need to compensate by subtracting 1
-        occurrence = exp.Literal(this=str(occurrence - 1), is_string=False)
+        occurrence = exp.Literal.number(int(occurrence.this)) if occurrence else exp.Literal.number(1)
 
         has_e_param = False
         if parameters := expression.args["parameters"]:
@@ -1157,6 +1153,8 @@ def regex_substr(expression: Expr) -> Expr:
             ),
             # select index of occurrence
             expressions=[occurrence],
+            # mark as 1-based so DuckDB emits it unchanged and 0-based dialects shift it down by 1
+            offset=1,
         )
 
     return expression

@@ -1,30 +1,21 @@
 """Parse Snowflake SQL with Snowflake-compatible syntax errors."""
 
-from typing import ClassVar
-
 import snowflake.connector.errors
 import sqlglot
 from sqlglot import Expr
-from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
-
-
-# TODO: remove once sqlglot adds "INDEXES" to SCHEMA_KINDS: https://github.com/tobymao/sqlglot/issues/9614
-class _Snowflake(Snowflake):
-    class Parser(Snowflake.Parser):
-        SCHEMA_KINDS: ClassVar[set[str]] = {*Snowflake.Parser.SCHEMA_KINDS, "INDEXES"}
 
 
 def parse(command: str) -> list[Expr | None]:
     try:
-        return sqlglot.parse(command, read=_Snowflake)
+        return sqlglot.parse(command, read="snowflake")
     except ParseError as error:
         raise syntax_error(error) from None
 
 
 def parse_one(command: str) -> Expr:
     try:
-        return sqlglot.parse_one(command, read=_Snowflake)
+        return sqlglot.parse_one(command, read="snowflake")
     except ParseError as error:
         raise syntax_error(error) from None
 
