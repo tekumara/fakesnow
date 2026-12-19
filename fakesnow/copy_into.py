@@ -15,7 +15,7 @@ from sqlglot import Expr, exp
 import fakesnow.backend as backend
 from fakesnow.backend import decode_ident, encode_ident
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, LoadHistoryRecord
-from fakesnow.dialect import parse_options
+from fakesnow.dialect import FakesnowDuckDB, parse_options
 from fakesnow.planner import ParamBinder, Params
 from fakesnow.storage import StageStorage
 from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
@@ -97,7 +97,7 @@ def copy_into(
                 error_count = 1
                 first_error_message = "File was loaded before."
             else:
-                sql = i.sql(dialect="duckdb")
+                sql = i.sql(dialect=FakesnowDuckDB)
                 backend.log_sql(sql, remaining_params)
                 duck_conn.execute(sql, remaining_params)
                 (affected_count,) = duck_conn.fetchall()[0]
@@ -405,8 +405,7 @@ def _strip_json_extract(expr: exp.Select) -> exp.Select:
 
     for p in expr.find_all(exp.Parameter):
         if p == dollar1 and p.parent and (key := p.parent.expression.find(exp.JSONPathKey)):
-            assert p.parent.parent, expr
-            p.parent.parent.args["this"] = exp.to_identifier(key.this)
+            p.parent.replace(exp.to_identifier(key.this))
 
     return expr
 

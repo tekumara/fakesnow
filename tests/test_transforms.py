@@ -1,43 +1,22 @@
 import pytest
+import snowflake.connector.errors
 import sqlglot
-from sqlglot import Expr, exp
+from sqlglot import Expr
 
-from fakesnow.dialect import parse_one
+from fakesnow.dialect import FakesnowDuckDB, parse_one
 from fakesnow.lowering import (
     alias_in_join,
-    array_agg,
-    array_agg_within_group,
-    array_flatten,
-    array_size,
     create_clone,
     date_trunc_date,
-    dateadd_date_cast,
-    dateadd_string_literal_timestamp_cast,
-    datediff_string_literal_timestamp_cast,
-    drop_schema_cascade,
-    get_to_number_args,
     indices_to_json_extract,
     information_schema_fs,
     json_extract_cased_as_varchar,
     json_extract_cast_as_varchar,
-    json_extract_precedence,
-    lower_data_type,
     numeric_agg_implicit_cast,
-    object_agg,
-    object_construct,
-    regex_replace,
-    regex_substr,
-    sample,
-    sha256,
-    split,
     to_date,
-    to_decimal,
     to_timestamp,
-    to_variant,
     trim_cast_varchar,
-    try_parse_json,
     upper_case_unquoted_identifiers,
-    values_columns,
 )
 from fakesnow.planner import SqlPlan, plan_statement
 
@@ -52,6 +31,10 @@ def assert_unique_nodes_with_correct_parents(expression: Expr) -> None:
         seen.add(id(node))
         for child in node.iter_expressions():
             assert child.parent is node, f"{child.sql()} is not attached to its parent"
+
+
+def _gen(sql: str) -> str:
+    return parse_one(sql).sql(dialect=FakesnowDuckDB)
 
 
 def test_alias_in_join() -> None:
@@ -93,105 +76,63 @@ def test_alias_in_join_copies_the_aliased_expression() -> None:
 
 def test_array_size() -> None:
     assert (
-        sqlglot.parse_one("""select array_size(parse_json('["a","b"]'))""").transform(array_size).sql(dialect="duckdb")
+        _gen("""select array_size(parse_json('["a","b"]'))""")
         == """SELECT CASE WHEN JSON_TYPE(JSON('["a","b"]')) = 'ARRAY' THEN JSON_ARRAY_LENGTH(JSON('["a","b"]')) END"""
     )
 
 
 def test_array_size_of_array_agg_within_group() -> None:
-    # ARRAY_SIZE places its argument in both CASE branches; later in-place aggregate transforms must keep them
-    # equivalent.
-    expression = parse_one("SELECT ARRAY_SIZE(ARRAY_AGG(ID) WITHIN GROUP (ORDER BY ID)) FROM TABLE1")
-    for transform in (array_size, array_agg_within_group, array_agg):
-        expression = expression.transform(transform, copy=False)
-
-    assert expression.sql(dialect="duckdb") == (
-        "SELECT CASE WHEN JSON_TYPE(TO_JSON(ARRAY_AGG(ID ORDER BY ID))) = 'ARRAY' THEN "
-        "JSON_ARRAY_LENGTH(TO_JSON(ARRAY_AGG(ID ORDER BY ID))) END FROM TABLE1"
+    assert _gen("SELECT ARRAY_SIZE(ARRAY_AGG(ID) WITHIN GROUP (ORDER BY ID)) FROM TABLE1") == (
+        "SELECT CASE WHEN JSON_TYPE(TO_JSON(ARRAY_AGG(ID ORDER BY ID) FILTER(WHERE ID IS NOT NULL))) = 'ARRAY' "
+        "THEN JSON_ARRAY_LENGTH(TO_JSON(ARRAY_AGG(ID ORDER BY ID) FILTER(WHERE ID IS NOT NULL))) END FROM TABLE1"
     )
-
-
-def test_array_size_copies_its_argument() -> None:
-    # With copy=False, the JSON_TYPE and JSON_ARRAY_LENGTH branches need distinct argument nodes and valid parents.
-    expression = sqlglot.parse_one("SELECT array_size(names)")
-
-    assert_unique_nodes_with_correct_parents(expression.transform(array_size, copy=False))
 
 
 def test_array_agg() -> None:
     assert (
-        sqlglot.parse_one("SELECT ARRAY_AGG(name) AS names FROM table1").transform(array_agg).sql(dialect="duckdb")
-        == "SELECT TO_JSON(ARRAY_AGG(name)) AS names FROM table1"
+        _gen("SELECT ARRAY_AGG(name) AS names FROM table1")
+        == "SELECT TO_JSON(ARRAY_AGG(name) FILTER(WHERE name IS NOT NULL)) AS names FROM table1"
     )
 
     assert (
-        sqlglot.parse_one(
-            "SELECT DISTINCT ID, ANOTHER, ARRAY_AGG(DISTINCT COL) OVER(PARTITION BY ID) AS COLS FROM TEST"
-        )
-        .transform(array_agg)
-        .sql(dialect="duckdb")
-        == "SELECT DISTINCT ID, ANOTHER, TO_JSON(ARRAY_AGG(DISTINCT COL) OVER (PARTITION BY ID)) AS COLS FROM TEST"
+        _gen("SELECT DISTINCT ID, ANOTHER, ARRAY_AGG(DISTINCT COL) OVER(PARTITION BY ID) AS COLS FROM TEST")
+        == "SELECT DISTINCT ID, ANOTHER, TO_JSON(ARRAY_AGG(DISTINCT COL) FILTER(WHERE COL IS NOT NULL) OVER (PARTITION BY ID)) AS COLS FROM TEST"  # noqa: E501
     )
 
 
 def test_array_flatten() -> None:
-    expression = sqlglot.parse_one("SELECT ARRAY_FLATTEN(ARRAY_AGG(x)) FROM t", read="snowflake")
-
-    transformed = expression.transform(array_flatten, copy=False)
-
-    assert transformed.sql(dialect="duckdb") == (
-        "SELECT CAST(FLATTEN(CAST(CAST(ARRAY_AGG(x) FILTER(WHERE x IS NOT NULL) AS JSON) AS JSON[][])) AS JSON) FROM t"
+    assert _gen("SELECT ARRAY_FLATTEN(ARRAY_AGG(x)) FROM t") == (
+        "SELECT CAST(FLATTEN(CAST(CAST(TO_JSON(ARRAY_AGG(x) FILTER(WHERE x IS NOT NULL)) AS JSON) AS JSON[][])) AS JSON) FROM t"  # noqa: E501
     )
-    assert_unique_nodes_with_correct_parents(transformed)
 
 
 def test_array_agg_within_group() -> None:
     assert (
-        sqlglot.parse_one(
-            "SELECT someid, ARRAY_AGG(DISTINCT id) WITHIN GROUP (ORDER BY id) AS ids FROM example GROUP BY someid"
-        )
-        .transform(array_agg_within_group)
-        .sql(dialect="duckdb")
-        == "SELECT someid, ARRAY_AGG(DISTINCT id ORDER BY id NULLS FIRST) AS ids FROM example GROUP BY someid"
+        _gen("SELECT someid, ARRAY_AGG(DISTINCT id) WITHIN GROUP (ORDER BY id) AS ids FROM example GROUP BY someid")
+        == "SELECT someid, TO_JSON(ARRAY_AGG(DISTINCT id ORDER BY id) FILTER(WHERE id IS NOT NULL)) AS ids FROM example GROUP BY someid"  # noqa: E501
     )
 
     assert (
-        sqlglot.parse_one(
+        _gen(
             "SELECT someid, ARRAY_AGG(id) WITHIN GROUP (ORDER BY id DESC) AS ids FROM example WHERE someid IS NOT NULL GROUP BY someid"  # noqa: E501
         )
-        .transform(array_agg_within_group)
-        .sql(dialect="duckdb")
-        == "SELECT someid, ARRAY_AGG(id ORDER BY id DESC) AS ids FROM example WHERE NOT someid IS NULL GROUP BY someid"
+        == "SELECT someid, TO_JSON(ARRAY_AGG(id ORDER BY id DESC NULLS FIRST) FILTER(WHERE id IS NOT NULL)) AS ids FROM example WHERE NOT someid IS NULL GROUP BY someid"  # noqa: E501
     )
 
     assert (
-        sqlglot.parse_one("SELECT ARRAY_AGG(id) FROM example").transform(array_agg_within_group).sql(dialect="duckdb")
-        == "SELECT ARRAY_AGG(id) FROM example"
+        _gen("SELECT ARRAY_AGG(id) FROM example")
+        == "SELECT TO_JSON(ARRAY_AGG(id) FILTER(WHERE id IS NOT NULL)) FROM example"
     )
 
 
 def test_object_agg() -> None:
     expected = "SELECT TO_JSON(MAP(LIST(key_col) FILTER(WHERE NOT key_col IS NULL AND NOT value_col IS NULL), LIST(value_col) FILTER(WHERE NOT key_col IS NULL AND NOT value_col IS NULL))) FROM test_table"  # noqa: E501
-    assert (
-        sqlglot.parse_one("SELECT OBJECT_AGG(key_col, value_col) FROM test_table")
-        .transform(object_agg)
-        .sql(dialect="duckdb")
-        == expected
-    )
+    assert _gen("SELECT OBJECT_AGG(key_col, value_col) FROM test_table") == expected
 
     expected = "SELECT TO_JSON(MAP(LIST(key_col) FILTER(WHERE NOT key_col IS NULL AND NOT value_col IS NULL), LIST(value_col) FILTER(WHERE NOT key_col IS NULL AND NOT value_col IS NULL))) AS obj FROM test_table GROUP BY id"  # noqa: E501
-    assert (
-        sqlglot.parse_one("SELECT OBJECT_AGG(key_col, value_col) AS obj FROM test_table GROUP BY id")
-        .transform(object_agg)
-        .sql(dialect="duckdb")
-        == expected
-    )
+    assert _gen("SELECT OBJECT_AGG(key_col, value_col) AS obj FROM test_table GROUP BY id") == expected
 
-    # no transformation when no OBJECT_AGG
-    assert (
-        sqlglot.parse_one("SELECT id FROM test_table").transform(object_agg).sql(dialect="duckdb")
-        == "SELECT id FROM test_table"
-    )
+    assert _gen("SELECT id FROM test_table") == "SELECT id FROM test_table"
 
 
 def test_create_clone() -> None:
@@ -202,9 +143,7 @@ def test_create_clone() -> None:
 
 
 def test_drop_schema_cascade() -> None:
-    assert (
-        sqlglot.parse_one("drop schema schema1").transform(drop_schema_cascade).sql() == "DROP SCHEMA schema1 CASCADE"
-    )
+    assert _gen("drop schema schema1") == "DROP SCHEMA schema1 CASCADE"
 
 
 def test_date_trunc_date_nested() -> None:
@@ -217,187 +156,53 @@ def test_date_trunc_date_nested() -> None:
     assert_unique_nodes_with_correct_parents(expression)
 
 
-def test_dateadd_date_cast() -> None:
-    # DAY
+@pytest.mark.parametrize("unit", ["DAY", "WEEK", "MONTH", "YEAR"])
+def test_dateadd_date_cast(unit: str) -> None:
     assert (
-        sqlglot.parse_one("SELECT DATEADD(DAY, 3, '2023-03-03'::DATE) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST('2023-03-03' AS DATE) + INTERVAL 3 DAY AS DATE) AS D"
+        _gen(f"SELECT DATEADD({unit}, 3, '2023-03-03'::DATE) as D")
+        == f"SELECT CAST(CAST('2023-03-03' AS DATE) + INTERVAL 3 {unit} AS DATE) AS D"
     )
-
     assert (
-        sqlglot.parse_one(
-            "SELECT DATEADD(day, col-1, CAST('2023-04-02' AS DATE))",
-            read="snowflake",
-        )
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST('2023-04-02' AS DATE) + INTERVAL (col - 1) DAY AS DATE)"
+        _gen(f"SELECT DATEADD({unit.lower()}, col-1, CAST('2023-04-02' AS DATE))")
+        == f"SELECT CAST(CAST('2023-04-02' AS DATE) + INTERVAL (col - 1) {unit} AS DATE)"
     )
-
     assert (
-        sqlglot.parse_one("SELECT DATEADD(DAY, 3, col::DATE) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST(col AS DATE) + INTERVAL 3 DAY AS DATE) AS D"
+        _gen(f"SELECT DATEADD({unit}, 3, col::DATE) as D")
+        == f"SELECT CAST(CAST(col AS DATE) + INTERVAL 3 {unit} AS DATE) AS D"
     )
-
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(DAY, 3, col) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT col + INTERVAL 3 DAY AS D"
-    )
-
-    # WEEK
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(WEEK, 3, '2023-03-03'::DATE) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST('2023-03-03' AS DATE) + INTERVAL 3 WEEK AS DATE) AS D"
-    )
-
-    assert (
-        sqlglot.parse_one(
-            "SELECT DATEADD(week, col-1, CAST('2023-04-02' AS DATE))",
-            read="snowflake",
-        )
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST('2023-04-02' AS DATE) + INTERVAL (col - 1) WEEK AS DATE)"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(week, 3, col::DATE) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST(col AS DATE) + INTERVAL 3 WEEK AS DATE) AS D"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(week, 3, col) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT col + INTERVAL 3 WEEK AS D"
-    )
-
-    # MONTH
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(MONTH, 3, '2023-03-03'::DATE) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST('2023-03-03' AS DATE) + INTERVAL 3 MONTH AS DATE) AS D"
-    )
-
-    assert (
-        sqlglot.parse_one(
-            "SELECT DATEADD(month, col-1, CAST('2023-04-02' AS DATE))",
-            read="snowflake",
-        )
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST('2023-04-02' AS DATE) + INTERVAL (col - 1) MONTH AS DATE)"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(month, 3, col::DATE) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST(col AS DATE) + INTERVAL 3 MONTH AS DATE) AS D"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(month, 3, col) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT col + INTERVAL 3 MONTH AS D"
-    )
-
-    # YEAR
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(YEAR, 3, '2023-03-03'::DATE) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST('2023-03-03' AS DATE) + INTERVAL 3 YEAR AS DATE) AS D"
-    )
-
-    assert (
-        sqlglot.parse_one(
-            "SELECT DATEADD(year, col-1, CAST('2023-04-02' AS DATE))",
-            read="snowflake",
-        )
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST('2023-04-02' AS DATE) + INTERVAL (col - 1) YEAR AS DATE)"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(YEAR, 3, col::DATE) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(CAST(col AS DATE) + INTERVAL 3 YEAR AS DATE) AS D"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT DATEADD(YEAR, 3, col) as D", read="snowflake")
-        .transform(dateadd_date_cast)
-        .sql(dialect="duckdb")
-        == "SELECT col + INTERVAL 3 YEAR AS D"
-    )
+    assert _gen(f"SELECT DATEADD({unit}, 3, col) as D") == f"SELECT col + INTERVAL 3 {unit} AS D"
 
 
 def test_dateadd_string_literal_timestamp_cast() -> None:
     assert (
-        sqlglot.parse_one("SELECT DATEADD(DAY, 3, '2023-03-03') as D", read="snowflake")
-        .transform(dateadd_string_literal_timestamp_cast)
-        .sql(dialect="duckdb")
+        _gen("SELECT DATEADD(DAY, 3, '2023-03-03') as D")
         == "SELECT CAST('2023-03-03' AS TIMESTAMP) + INTERVAL 3 DAY AS D"
     )
-
     assert (
-        sqlglot.parse_one("SELECT DATEADD(MONTH, 3, '2023-03-03') as D", read="snowflake")
-        .transform(dateadd_string_literal_timestamp_cast)
-        .sql(dialect="duckdb")
+        _gen("SELECT DATEADD(MONTH, 3, '2023-03-03') as D")
         == "SELECT CAST('2023-03-03' AS TIMESTAMP) + INTERVAL 3 MONTH AS D"
     )
 
 
 def test_datediff_string_literal_timestamp_cast() -> None:
     assert (
-        sqlglot.parse_one("SELECT DATEDIFF(DAY, somecolumn, '2023-04-02') AS D", read="snowflake")
-        .transform(datediff_string_literal_timestamp_cast)
-        .sql(dialect="duckdb")
+        _gen("SELECT DATEDIFF(DAY, somecolumn, '2023-04-02') AS D")
         == "SELECT DATE_DIFF('DAY', somecolumn, CAST('2023-04-02' AS TIMESTAMP)) AS D"
     )
-
     assert (
-        sqlglot.parse_one("SELECT DATEDIFF(HOUR, '2023-04-02', somecolumn) AS D", read="snowflake")
-        .transform(datediff_string_literal_timestamp_cast)
-        .sql(dialect="duckdb")
+        _gen("SELECT DATEDIFF(HOUR, '2023-04-02', somecolumn) AS D")
         == "SELECT DATE_DIFF('HOUR', CAST('2023-04-02' AS TIMESTAMP), somecolumn) AS D"
     )
-
     assert (
-        sqlglot.parse_one("SELECT DATEDIFF(week, '2023-04-02', '2023-03-02') AS D", read="snowflake")
-        .transform(datediff_string_literal_timestamp_cast)
-        .sql(dialect="duckdb")
+        _gen("SELECT DATEDIFF(week, '2023-04-02', '2023-03-02') AS D")
         == "SELECT DATE_DIFF('WEEK', DATE_TRUNC('WEEK', CAST('2023-04-02' AS TIMESTAMP)), DATE_TRUNC('WEEK', CAST('2023-03-02' AS TIMESTAMP))) AS D"  # noqa: E501
     )
-
-    assert (
-        sqlglot.parse_one("SELECT DATEDIFF(minute, c1, c2) AS D", read="duckdb")
-        .transform(datediff_string_literal_timestamp_cast)
-        .sql(dialect="duckdb")
-        == "SELECT DATE_DIFF('MINUTE', c1, c2) AS D"
-    )
+    assert _gen("SELECT DATEDIFF(minute, c1, c2) AS D") == "SELECT DATE_DIFF('MINUTE', c1, c2) AS D"
 
 
 def test_float_to_double() -> None:
     assert (
-        sqlglot.parse_one("create table example (f float, f4 float4, f8 float8, d double, r real)")
-        .transform(lower_data_type)
-        .sql()
+        _gen("create table example (f float, f4 float4, f8 float8, d double, r real)")
         == "CREATE TABLE example (f DOUBLE, f4 DOUBLE, f8 DOUBLE, d DOUBLE, r DOUBLE)"
     )
 
@@ -458,17 +263,14 @@ def test_indices_to_object() -> None:
 
 def test_integer_precision() -> None:
     assert (
-        sqlglot.parse_one(
+        _gen(
             """
-                create table example (
-                    XNUMBER82 NUMBER(8, 2), XNUMBER NUMBER,  XDECIMAL DECIMAL, XNUMERIC NUMERIC,
-                    XINT INT, XINTEGER INTEGER, XBIGINT BIGINT, XSMALLINT SMALLINT, XTINYINT TINYINT, XBYTEINT BYTEINT
-                )
-            """,
-            read="snowflake",
+            create table example (
+                XNUMBER82 NUMBER(8, 2), XNUMBER NUMBER,  XDECIMAL DECIMAL, XNUMERIC NUMERIC,
+                XINT INT, XINTEGER INTEGER, XBIGINT BIGINT, XSMALLINT SMALLINT, XTINYINT TINYINT, XBYTEINT BYTEINT
+            )
+            """
         )
-        .transform(lower_data_type)
-        .sql(dialect="duckdb")
         == "CREATE TABLE example (XNUMBER82 DECIMAL(8, 2), XNUMBER BIGINT, XDECIMAL BIGINT, XNUMERIC BIGINT, XINT BIGINT, XINTEGER BIGINT, XBIGINT BIGINT, XSMALLINT BIGINT, XTINYINT BIGINT, XBYTEINT BIGINT)"  # noqa: E501
     )
 
@@ -540,144 +342,80 @@ def test_json_extract_cast_as_varchar() -> None:
 
 
 def test_json_extract_precedence() -> None:
-    assert (
-        sqlglot.parse_one(
-            """select {'K1': {'K2': 1}} as col where col:K1:K2 > 0""",
-            read="snowflake",
-        )
-        .transform(json_extract_precedence)
-        .sql(dialect="duckdb")
-        == """SELECT {'K1': {'K2': 1}} AS col WHERE (col -> '$.K1.K2') > 0"""
-    )
+    assert _gen("SELECT col FROM t WHERE col:K1:K2 > 0") == "SELECT col FROM t WHERE (col -> '$.K1.K2') > 0"
+    assert _gen("SELECT col:a BETWEEN 1 AND 2 FROM t") == "SELECT (col -> '$.a') BETWEEN 1 AND 2 FROM t"
+    assert _gen("SELECT -col:a FROM t") == "SELECT -(col -> '$.a') FROM t"
 
 
 def test_object_construct() -> None:
     assert (
-        sqlglot.parse_one(
-            "SELECT OBJECT_CONSTRUCT('a',1,'b','BBBB','c',null,'d',PARSE_JSON('NULL'),null,'foo')",
-            read="snowflake",
-        )
-        .transform(object_construct)
-        .sql(dialect="duckdb")
+        _gen("SELECT OBJECT_CONSTRUCT('a',1,'b','BBBB','c',null,'d',PARSE_JSON('NULL'),null,'foo')")
         == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['a', 'b', 'c', 'd', NULL], [TO_JSON(1), TO_JSON('BBBB'), TO_JSON(NULL), TO_JSON(JSON('NULL')), TO_JSON('foo')], FALSE)"  # noqa: E501
     )
 
     assert (
-        sqlglot.parse_one(
-            "SELECT OBJECT_CONSTRUCT( 'k1', 'v1', 'k2', CASE WHEN ZEROIFNULL(col) + 1 >= 2 THEN 'v2' ELSE NULL END, 'k3', 'v3')",  # noqa: E501
-            read="snowflake",
+        _gen(
+            "SELECT OBJECT_CONSTRUCT( 'k1', 'v1', 'k2', CASE WHEN ZEROIFNULL(col) + 1 >= 2 THEN 'v2' ELSE NULL END, 'k3', 'v3')"  # noqa: E501
         )
-        .transform(object_construct)
-        .sql(dialect="duckdb")
         == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['k1', 'k2', 'k3'], [TO_JSON('v1'), TO_JSON(CASE WHEN CASE WHEN col IS NULL THEN 0 ELSE col END + 1 >= 2 THEN 'v2' ELSE NULL END), TO_JSON('v3')], FALSE)"  # noqa: E501
     )
 
     assert (
-        sqlglot.parse_one(
-            "SELECT OBJECT_CONSTRUCT_KEEP_NULL('a',1,'b','BBBB','c',null,'d',PARSE_JSON('NULL'),null,'foo')",
-            read="snowflake",
-        )
-        .transform(object_construct)
-        .sql(dialect="duckdb")
+        _gen("SELECT OBJECT_CONSTRUCT_KEEP_NULL('a',1,'b','BBBB','c',null,'d',PARSE_JSON('NULL'),null,'foo')")
         == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['a', 'b', 'c', 'd', NULL], [TO_JSON(1), TO_JSON('BBBB'), TO_JSON(NULL), TO_JSON(JSON('NULL')), TO_JSON('foo')], TRUE)"  # noqa: E501
     )
 
     assert (
-        sqlglot.parse_one(
-            "select {'K1': {'K2': 1}}",
-            read="snowflake",
-        )
-        .transform(object_construct)
-        .sql(dialect="duckdb")
-        == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['K1'], [TO_JSON({'K2': 1})], FALSE)"
+        _gen("select {'K1': {'K2': 1}}")
+        == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['K1'], [TO_JSON(_FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['K2'], [TO_JSON(1)], FALSE))], FALSE)"  # noqa: E501
     )
 
 
 def test_object_construct_star() -> None:
     assert (
-        sqlglot.parse_one("SELECT OBJECT_CONSTRUCT(*) FROM tbl", read="snowflake")
-        .transform(object_construct)
-        .sql(dialect="duckdb")
+        _gen("SELECT OBJECT_CONSTRUCT(*) FROM tbl")
         == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT_STAR(STRUCT_PACK(*COLUMNS(*))) FROM tbl"
     )
 
-    assert (
-        sqlglot.parse_one("SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM tbl", read="snowflake")
-        .transform(object_construct)
-        .sql(dialect="duckdb")
-        == "SELECT TO_JSON(STRUCT_PACK(*COLUMNS(*))) FROM tbl"
-    )
+    assert _gen("SELECT OBJECT_CONSTRUCT_KEEP_NULL(*) FROM tbl") == "SELECT TO_JSON(STRUCT_PACK(*COLUMNS(*))) FROM tbl"
 
     assert (
-        sqlglot.parse_one("SELECT OBJECT_CONSTRUCT(t.*) FROM tbl AS t", read="snowflake")
-        .transform(object_construct)
-        .sql(dialect="duckdb")
+        _gen("SELECT OBJECT_CONSTRUCT(t.*) FROM tbl AS t")
         == "SELECT _FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT_STAR(t) FROM tbl AS t"
     )
 
     # a filtered star selects a subset of the columns, which isn't supported yet, so it's
     # left alone rather than transformed into every column
-    assert (
-        sqlglot.parse_one("SELECT OBJECT_CONSTRUCT(* ILIKE 'a%') FROM tbl", read="snowflake")
-        .transform(object_construct)
-        .sql(dialect="snowflake")
-        == "SELECT OBJECT_CONSTRUCT(* ILIKE 'a%') FROM tbl"
-    )
+    assert _gen("SELECT OBJECT_CONSTRUCT(* ILIKE 'a%') FROM tbl") == "SELECT STAR_MAP(* ILIKE 'a%') FROM tbl"
 
 
 def test_regex_replace() -> None:
-    assert (
-        sqlglot.parse_one("SELECT regexp_replace('abc123', '\\\\D', '')").transform(regex_replace).sql()
-        == "SELECT REGEXP_REPLACE('abc123', '\\D', '', 'g')"
-    )
-
-
-def test_regex_replace_attaches_its_arguments() -> None:
-    expression = sqlglot.parse_one("SELECT regexp_replace('abc123', '\\\\D')")
-
-    assert_unique_nodes_with_correct_parents(expression.transform(regex_replace, copy=False))
+    assert _gen("SELECT regexp_replace('abc123', '\\\\D', '')") == "SELECT REGEXP_REPLACE('abc123', '\\D', '', 'g')"
 
 
 def test_regex_substr() -> None:
     assert (
-        sqlglot.parse_one("SELECT regexp_substr(string1, 'the\\\\W+\\\\w+')", read="snowflake")
-        .transform(regex_substr)
-        .sql(dialect="duckdb")
-        == "SELECT REGEXP_EXTRACT_ALL(string1[1:], 'the\\W+\\w+', 0, '')[1]"
+        _gen("SELECT regexp_substr(string1, 'the\\\\W+\\\\w+')")
+        == "SELECT ARRAY_EXTRACT(REGEXP_EXTRACT_ALL(string1, 'the\\W+\\w+'), 1)"
     )
 
     assert (
-        sqlglot.parse_one("SELECT regexp_substr('abc123', '([a-z]+)', 1, 1, 'e')", read="snowflake")
-        .transform(regex_substr)
-        .sql(dialect="duckdb")
-        == "SELECT REGEXP_EXTRACT_ALL('abc123'[1:], '([a-z]+)', 1, '')[1]"
+        _gen("SELECT regexp_substr('abc123', '([a-z]+)', 1, 1, 'e')")
+        == "SELECT ARRAY_EXTRACT(LIST_TRANSFORM(REGEXP_EXTRACT_ALL('abc123', '([a-z]+)', 1), LAMBDA x : COALESCE(x, '')), 1)"  # noqa: E501
     )
 
 
 def test_sample() -> None:
     assert (
-        sqlglot.parse_one("SELECT * FROM example USING SAMPLE (50) SEED (420)", read="snowflake")
-        .transform(sample)
-        .sql(dialect="duckdb")
+        _gen("SELECT * FROM example USING SAMPLE (50) SEED (420)")
         == "SELECT * FROM example USING SAMPLE BERNOULLI (50 PERCENT) REPEATABLE (420)"
     )
 
 
 def test_semi_structured_types() -> None:
-    assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name object)").transform(lower_data_type).sql()
-        == "CREATE TABLE table1 (name JSON)"
-    )
-
-    assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name array)").transform(lower_data_type).sql(dialect="duckdb")
-        == "CREATE TABLE table1 (name JSON)"
-    )
-
-    assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name variant)").transform(lower_data_type).sql()
-        == "CREATE TABLE table1 (name JSON)"
-    )
+    assert _gen("CREATE TABLE table1 (name object)") == "CREATE TABLE table1 (name JSON)"
+    assert _gen("CREATE TABLE table1 (name array)") == "CREATE TABLE table1 (name JSON)"
+    assert _gen("CREATE TABLE table1 (name variant)") == "CREATE TABLE table1 (name JSON)"
 
 
 def test_semi_structured_types_structured() -> None:
@@ -687,53 +425,26 @@ def test_semi_structured_types_structured() -> None:
         "CREATE TABLE table1 (name OBJECT(a INT))",
         "CREATE TABLE table1 (name OBJECT(a INT, b VARCHAR))",
     ]:
-        assert (
-            sqlglot.parse_one(sql, read="snowflake").transform(lower_data_type).sql(dialect="duckdb")
-            == "CREATE TABLE table1 (name JSON)"
-        )
+        assert _gen(sql) == "CREATE TABLE table1 (name JSON)"
 
     # structured types nested inside a type that isn't itself converted
+    assert _gen("CREATE TABLE table1 (name MAP(VARCHAR, ARRAY(INT)))") == "CREATE TABLE table1 (name MAP(TEXT, JSON))"
     assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name MAP(VARCHAR, ARRAY(INT)))", read="snowflake")
-        .transform(lower_data_type)
-        .sql(dialect="duckdb")
-        == "CREATE TABLE table1 (name MAP(TEXT, JSON))"
+        _gen("CREATE TABLE table1 (name OBJECT(a INT NOT NULL) NOT NULL)") == "CREATE TABLE table1 (name JSON NOT NULL)"
     )
-
-    assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name OBJECT(a INT NOT NULL) NOT NULL)", read="snowflake")
-        .transform(lower_data_type)
-        .sql(dialect="duckdb")
-        == "CREATE TABLE table1 (name JSON NOT NULL)"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT col::ARRAY(VARCHAR)", read="snowflake")
-        .transform(lower_data_type)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(col AS JSON)"
-    )
-    assert (
-        sqlglot.parse_one("SELECT col::OBJECT(a INT)", read="snowflake")
-        .transform(lower_data_type)
-        .sql(dialect="duckdb")
-        == "SELECT CAST(col AS JSON)"
-    )
+    assert _gen("SELECT col::ARRAY(VARCHAR)") == "SELECT CAST(col AS JSON)"
+    assert _gen("SELECT col::OBJECT(a INT)") == "SELECT CAST(col AS JSON)"
 
 
 def test_split() -> None:
     assert (
-        sqlglot.parse_one("SELECT split('a,b,c', ',')").transform(split).sql() == "SELECT TO_JSON(SPLIT('a,b,c', ','))"
+        _gen("SELECT split('a,b,c', ',')")
+        == "SELECT TO_JSON(CASE WHEN ',' IS NULL THEN NULL WHEN ',' = '' THEN ['a,b,c'] ELSE STR_SPLIT('a,b,c', ',') END)"  # noqa: E501
     )
 
 
 def test_timestamp_ntz_ns() -> None:
-    assert (
-        sqlglot.parse_one("CREATE TABLE table1(ts TIMESTAMP_NTZ(9))", read="snowflake")
-        .transform(lower_data_type)
-        .sql(dialect="duckdb")
-        == "CREATE TABLE table1 (ts TIMESTAMP)"
-    )
+    assert _gen("CREATE TABLE table1(ts TIMESTAMP_NTZ(9))") == "CREATE TABLE table1 (ts TIMESTAMP)"
 
 
 def test_to_date() -> None:
@@ -744,17 +455,11 @@ def test_to_date() -> None:
 
 
 def test_to_decimal() -> None:
-    assert (
-        sqlglot.parse_one("SELECT to_decimal('1.245',10,2)", read="snowflake").transform(to_decimal).sql()
-        == "SELECT CAST('1.245' AS DECIMAL(10, 2))"
-    )
+    assert _gen("SELECT to_decimal('1.245',10,2)") == "SELECT CAST('1.245' AS DECIMAL(10, 2))"
 
 
 def test_try_to_decimal() -> None:
-    assert (
-        sqlglot.parse_one("SELECT try_to_decimal('1.245',10,2)", read="snowflake").transform(to_decimal).sql()
-        == "SELECT TRY_CAST('1.245' AS DECIMAL(10, 2))"
-    )
+    assert _gen("SELECT try_to_decimal('1.245',10,2)") == "SELECT TRY_CAST('1.245' AS DECIMAL(10, 2))"
 
 
 def test_to_timestamp() -> None:
@@ -772,168 +477,28 @@ def test_to_timestamp() -> None:
 
 
 def test_to_variant() -> None:
+    assert _gen("SELECT TO_VARIANT('hello')") == "SELECT TO_JSON('hello')"
     assert (
-        sqlglot.parse_one("SELECT TO_VARIANT('hello')", read="snowflake").transform(to_variant).sql(dialect="duckdb")
-        == "SELECT TO_JSON('hello')"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT TO_VARIANT(OBJECT_CONSTRUCT('a', 1, 'b', 2))", read="snowflake")
-        .transform(to_variant)
-        .sql(dialect="duckdb")
-        == "SELECT TO_JSON({'a': 1, 'b': 2})"
+        _gen("SELECT TO_VARIANT(OBJECT_CONSTRUCT('a', 1, 'b', 2))")
+        == "SELECT TO_JSON(_FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT(['a', 'b'], [TO_JSON(1), TO_JSON(2)], FALSE))"
     )
 
 
-def test__get_to_number_args() -> None:
-    default_precision = exp.Literal(this="38", is_string=False)
-    default_scale = exp.Literal(this="0", is_string=False)
+@pytest.mark.parametrize("fn", ["to_number", "to_decimal", "to_numeric"])
+def test_to_number_variants(fn: str) -> None:
+    assert _gen(f"SELECT {fn}('100')") == "SELECT CAST('100' AS DECIMAL(38, 0))"
+    assert _gen(f"SELECT {fn}('100', 10)") == "SELECT CAST('100' AS DECIMAL(10, 0))"
+    assert _gen(f"SELECT {fn}('100', 10, 2)") == "SELECT CAST('100' AS DECIMAL(10, 2))"
 
-    # SQLGlot normalizes omitted TO_NUMBER precision/scale arguments to Snowflake's
-    # defaults, so get_to_number_args sees 38/0 even when they are not explicit.
-    e = sqlglot.parse_one("to_number('100')", read="snowflake")
-    assert isinstance(e, exp.ToNumber)
-    assert get_to_number_args(e) == (None, default_precision, default_scale)
-
-    e = sqlglot.parse_one("to_number('100', 10)", read="snowflake")
-    assert isinstance(e, exp.ToNumber)
-    assert get_to_number_args(e) == (None, exp.Literal(this="10", is_string=False), default_scale)
-
-    e = sqlglot.parse_one("to_number('100', 10,2)", read="snowflake")
-    assert isinstance(e, exp.ToNumber)
-    assert get_to_number_args(e) == (
-        None,
-        exp.Literal(this="10", is_string=False),
-        exp.Literal(this="2", is_string=False),
-    )
-
-    e = sqlglot.parse_one("to_number('100', 'TM9')", read="snowflake")
-    assert isinstance(e, exp.ToNumber)
-    assert get_to_number_args(e) == (exp.Literal(this="TM9", is_string=True), default_precision, default_scale)
-
-    e = sqlglot.parse_one("to_number('100', 'TM9', 10)", read="snowflake")
-    assert isinstance(e, exp.ToNumber)
-    assert get_to_number_args(e) == (
-        exp.Literal(this="TM9", is_string=True),
-        exp.Literal(this="10", is_string=False),
-        default_scale,
-    )
-
-    e = sqlglot.parse_one("to_number('100', 'TM9', 10, 2)", read="snowflake")
-    assert isinstance(e, exp.ToNumber)
-    assert get_to_number_args(e) == (
-        exp.Literal(this="TM9", is_string=True),
-        exp.Literal(this="10", is_string=False),
-        exp.Literal(this="2", is_string=False),
-    )
-
-
-def test_to_number() -> None:
-    assert (
-        sqlglot.parse_one("SELECT to_number('100')", read="snowflake").transform(to_decimal).sql(dialect="duckdb")
-        == "SELECT CAST('100' AS DECIMAL(38, 0))"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT to_number('100', 10)", read="snowflake").transform(to_decimal).sql(dialect="duckdb")
-        == "SELECT CAST('100' AS DECIMAL(10, 0))"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT to_number('100', 10,2)", read="snowflake").transform(to_decimal).sql(dialect="duckdb")
-        == "SELECT CAST('100' AS DECIMAL(10, 2))"
-    )
-
-    with pytest.raises(NotImplementedError):
-        sqlglot.parse_one("SELECT to_number('100', 'TM9')", read="snowflake").transform(to_decimal).sql(
-            dialect="duckdb"
-        )
-
-    with pytest.raises(NotImplementedError):
-        sqlglot.parse_one("SELECT to_number('100', 'TM9', 10)", read="snowflake").transform(to_decimal).sql(
-            dialect="duckdb"
-        )
-
-    with pytest.raises(NotImplementedError):
-        sqlglot.parse_one("SELECT to_number('100', 'TM9', 10, 2)", read="snowflake").transform(to_decimal).sql(
-            dialect="duckdb"
-        )
-
-
-def test_to_number_decimal() -> None:
-    assert (
-        sqlglot.parse_one("SELECT to_decimal('100')", read="snowflake").transform(to_decimal).sql(dialect="duckdb")
-        == "SELECT CAST('100' AS DECIMAL(38, 0))"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT to_decimal('100', 10)", read="snowflake").transform(to_decimal).sql(dialect="duckdb")
-        == "SELECT CAST('100' AS DECIMAL(10, 0))"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT to_decimal('100', 10,2)", read="snowflake")
-        .transform(to_decimal)
-        .sql(dialect="duckdb")
-        == "SELECT CAST('100' AS DECIMAL(10, 2))"
-    )
-
-    with pytest.raises(NotImplementedError):
-        sqlglot.parse_one("SELECT to_decimal('100', 'TM9')", read="snowflake").transform(to_decimal).sql(
-            dialect="duckdb"
-        )
-
-    with pytest.raises(NotImplementedError):
-        sqlglot.parse_one("SELECT to_decimal('100', 'TM9', 10)", read="snowflake").transform(to_decimal).sql(
-            dialect="duckdb"
-        )
-
-    with pytest.raises(NotImplementedError):
-        sqlglot.parse_one("SELECT to_decimal('100', 'TM9', 10, 2)", read="snowflake").transform(to_decimal).sql(
-            dialect="duckdb"
-        )
-
-
-def test_to_number_numeric() -> None:
-    assert (
-        sqlglot.parse_one("SELECT to_numeric('100')", read="snowflake").transform(to_decimal).sql(dialect="duckdb")
-        == "SELECT CAST('100' AS DECIMAL(38, 0))"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT to_numeric('100', 10)", read="snowflake").transform(to_decimal).sql(dialect="duckdb")
-        == "SELECT CAST('100' AS DECIMAL(10, 0))"
-    )
-
-    assert (
-        sqlglot.parse_one("SELECT to_numeric('100', 10,2)", read="snowflake")
-        .transform(to_decimal)
-        .sql(dialect="duckdb")
-        == "SELECT CAST('100' AS DECIMAL(10, 2))"
-    )
-
-    with pytest.raises(NotImplementedError):
-        sqlglot.parse_one("SELECT to_numeric('100', 'TM9')", read="snowflake").transform(to_decimal).sql(
-            dialect="duckdb"
-        )
-
-    with pytest.raises(NotImplementedError):
-        sqlglot.parse_one("SELECT to_numeric('100', 'TM9', 10)", read="snowflake").transform(to_decimal).sql(
-            dialect="duckdb"
-        )
-
-    with pytest.raises(NotImplementedError):
-        sqlglot.parse_one("SELECT to_numeric('100', 'TM9', 10, 2)", read="snowflake").transform(to_decimal).sql(
-            dialect="duckdb"
-        )
+    for bad in (f"SELECT {fn}('100', 'TM9')", f"SELECT {fn}('100', 'TM9', 10)", f"SELECT {fn}('100', 'TM9', 10, 2)"):
+        with pytest.raises(NotImplementedError):
+            _gen(bad)
 
 
 def test_try_parse_json() -> None:
     assert (
-        sqlglot.parse_one("""INSERT INTO table1 (name) SELECT TRY_PARSE_JSON('{"first":"foo", "last":"bar"}')""")
-        .transform(try_parse_json)
-        .sql(dialect="duckdb")
-        == """INSERT INTO table1 (name) SELECT TRY_CAST('{"first":"foo", "last":"bar"}' AS JSON)"""
+        _gen("""INSERT INTO table1 (name) SELECT TRY_PARSE_JSON('{"first":"foo", "last":"bar"}')""")
+        == """INSERT INTO table1 (name) SELECT CASE WHEN JSON_VALID('{"first":"foo", "last":"bar"}') THEN CAST('{"first":"foo", "last":"bar"}' AS JSON) ELSE NULL END"""  # noqa: E501
     )
 
 
@@ -963,89 +528,62 @@ def test_upper_case_unquoted_identifiers() -> None:
 
 def test_values_columns() -> None:
     assert (
-        sqlglot.parse_one("SELECT * FROM VALUES ('Amsterdam', 1)").transform(values_columns).sql()
+        _gen("SELECT * FROM VALUES ('Amsterdam', 1)")
         == """SELECT * FROM (VALUES ('Amsterdam', 1)) AS _("COLUMN1", "COLUMN2")"""
     )
 
     # values without select aren't transformed
-    assert (
-        sqlglot.parse_one("INSERT INTO cities VALUES ('Amsterdam', 1)").transform(values_columns).sql()
-        == "INSERT INTO cities VALUES ('Amsterdam', 1)"
-    )
+    assert _gen("INSERT INTO cities VALUES ('Amsterdam', 1)") == "INSERT INTO cities VALUES ('Amsterdam', 1)"
 
 
 def test_sha256() -> None:
     # snowflake default sha2 length is 256
+    assert _gen("insert into table1 (name) select sha2('foo')") == "INSERT INTO table1 (name) SELECT SHA256('foo')"
+    assert _gen("insert into table1 (name) select sha2_hex('foo')") == "INSERT INTO table1 (name) SELECT SHA256('foo')"
+    assert _gen("insert into table1 (name) select sha2('foo', 256)") == "INSERT INTO table1 (name) SELECT SHA256('foo')"
     assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2('foo')").transform(sha256).sql(dialect="duckdb")
-        == "INSERT INTO table1 (name) SELECT SHA256('foo')"
-    )
-    assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_hex('foo')").transform(sha256).sql(dialect="duckdb")
-        == "INSERT INTO table1 (name) SELECT SHA256('foo')"
-    )
-
-    assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2('foo', 256)").transform(sha256).sql(dialect="duckdb")
-        == "INSERT INTO table1 (name) SELECT SHA256('foo')"
-    )
-    assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_hex('foo', 256)")
-        .transform(sha256)
-        .sql(dialect="duckdb")
+        _gen("insert into table1 (name) select sha2_hex('foo', 256)")
         == "INSERT INTO table1 (name) SELECT SHA256('foo')"
     )
 
-    # values with hash length other than 256 are not transformed
+    # values with hash length other than 256 are not transformed to SHA256
     assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2('foo', 224)").transform(sha256).sql()
+        _gen("insert into table1 (name) select sha2('foo', 224)") == "INSERT INTO table1 (name) SELECT SHA2('foo', 224)"
+    )
+    assert (
+        _gen("insert into table1 (name) select sha2_hex('foo', 224)")
         == "INSERT INTO table1 (name) SELECT SHA2('foo', 224)"
     )
-    assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_hex('foo', 224)").transform(sha256).sql()
-        == "INSERT INTO table1 (name) SELECT SHA2_HEX('foo', 224)"
-    )
 
-    # values with unrecognised args signature are not transformed
-    assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_hex()").transform(sha256).sql()
-        == "INSERT INTO table1 (name) SELECT SHA2_HEX()"
-    )
-    assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_hex('foo', 256, 'wtf')").transform(sha256).sql()
-        == "INSERT INTO table1 (name) SELECT SHA2_HEX('foo', 256, 'wtf')"
-    )
+    # values with unrecognised args signature fail parsing
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        parse_one("insert into table1 (name) select sha2_hex()")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        parse_one("insert into table1 (name) select sha2_hex('foo', 256, 'wtf')")
 
 
 def test_sha256_binary() -> None:
     # snowflake default sha2 length is 256
     assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_binary('foo')").transform(sha256).sql(dialect="duckdb")
+        _gen("insert into table1 (name) select sha2_binary('foo')")
+        == "INSERT INTO table1 (name) SELECT UNHEX(SHA256('foo'))"
+    )
+    assert (
+        _gen("insert into table1 (name) select sha2_binary('foo', 256)")
         == "INSERT INTO table1 (name) SELECT UNHEX(SHA256('foo'))"
     )
 
+    # values with hash length other than 256 are not transformed to SHA256
     assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_binary('foo', 256)")
-        .transform(sha256)
-        .sql(dialect="duckdb")
-        == "INSERT INTO table1 (name) SELECT UNHEX(SHA256('foo'))"
-    )
-
-    # values with hash length other than 256 are not transformed
-    assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_binary('foo', 224)").transform(sha256).sql()
+        _gen("insert into table1 (name) select sha2_binary('foo', 224)")
         == "INSERT INTO table1 (name) SELECT SHA2_BINARY('foo', 224)"
     )
 
-    # values with unrecognised args signature are not transformed
-    assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_binary()").transform(sha256).sql()
-        == "INSERT INTO table1 (name) SELECT SHA2_BINARY()"
-    )
-    assert (
-        sqlglot.parse_one("insert into table1 (name) select sha2_binary('foo', 256, 'wtf')").transform(sha256).sql()
-        == "INSERT INTO table1 (name) SELECT SHA2_BINARY('foo', 256, 'wtf')"
-    )
+    # values with unrecognised args signature fail parsing
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        parse_one("insert into table1 (name) select sha2_binary()")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        parse_one("insert into table1 (name) select sha2_binary('foo', 256, 'wtf')")
 
 
 def test_numeric_agg_implicit_cast() -> None:

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import re
+from collections.abc import Callable, Iterable
 from typing import Any, ClassVar
 
 import snowflake.connector.errors
@@ -12,7 +13,8 @@ from sqlglot.dialects.duckdb import DuckDB
 from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
 
-from fakesnow.types import StatementType
+from fakesnow.backend import sql_decode
+from fakesnow.types import SERVER_VERSION, StatementType
 
 _STATEMENT_TYPES: dict[type[Expr], StatementType] = {
     exp.Select: StatementType.SELECT,
@@ -71,11 +73,164 @@ SNOWFLAKE_RESERVED_NAMES = frozenset(
 )
 
 
+_NUMBER_38_0 = [
+    exp.DataTypeParam(this=exp.Literal(this="38", is_string=False)),
+    exp.DataTypeParam(this=exp.Literal(this="0", is_string=False)),
+]
+_SEMI_STRUCTURED_TYPES = frozenset({exp.DataType.Type.ARRAY, exp.DataType.Type.OBJECT, exp.DataType.Type.VARIANT})
+_INTEGER_TYPES = frozenset({exp.DataType.Type.INT, exp.DataType.Type.SMALLINT, exp.DataType.Type.TINYINT})
+_TIMESTAMP_WITH_OFFSET_TYPES = (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ)
+_DATEADD_DATE_UNITS = frozenset({"DAY", "WEEK", "MONTH", "YEAR"})
+_STAR_FILTERS = ("ilike", "except_", "replace", "rename")
+
+# A UTC offset in a strftime format, as sqlglot maps Snowflake's TZH:TZM (%:z) and TZHTZM (%z).
+_STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
+# A numeric UTC offset at the end of a timestamp literal, e.g. " +09:00", " -0700", " Z".
+_TIMESTAMP_OFFSET = re.compile(r"(\d)\s+([+-]\d{2}:?(?:\d{2})?|Z)$")
+
+_DUCKDB_DATEADD = DuckDB.Generator.TRANSFORMS[exp.DateAdd]
+_DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
+_DUCKDB_LATERAL = DuckDB.Generator.TRANSFORMS[exp.Lateral]
+_DUCKDB_JSON_EXTRACT = DuckDB.Generator.TRANSFORMS[exp.JSONExtract]
+
+
+def _star_arg(expression: Expr) -> Expr | None:
+    if not expression.is_star:
+        return None
+    star = expression.this if isinstance(expression, exp.Column) else expression
+    if any(star.args.get(name) for name in _STAR_FILTERS):
+        return None
+    return expression
+
+
+def _star_object_sql(gen: DuckDB.Generator, star: Expr, *, keep_nulls: bool) -> str:
+    table = star.args.get("table") if isinstance(star, exp.Column) else None
+    source = gen.sql(table) if table is not None else "STRUCT_PACK(*COLUMNS(*))"
+    return f"TO_JSON({source})" if keep_nulls else f"_FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT_STAR({source})"
+
+
+def _object_construct_items(gen: DuckDB.Generator, items: list[tuple[Expr, Expr]], *, keep_nulls: bool) -> str:
+    keys = ", ".join(gen.sql(exp.Literal.string(k.name) if isinstance(k, exp.Identifier) else k) for k, _ in items)
+    vals = ", ".join(f"TO_JSON({gen.sql(v)})" for _, v in items)
+    return f"_FS_GLOBAL.MAIN._FS_OBJECT_CONSTRUCT([{keys}], [{vals}], {'TRUE' if keep_nulls else 'FALSE'})"
+
+
+def _struct_sql(gen: DuckDB.Generator, expression: exp.Struct) -> str:
+    items: list[tuple[Expr, Expr]] = []
+    for prop in expression.expressions:
+        assert isinstance(prop, exp.PropertyEQ)
+        items.append((prop.left, prop.right))
+    return _object_construct_items(gen, items, keep_nulls=False)
+
+
+def _json_object_sql(gen: DuckDB.Generator, expression: exp.JSONObject) -> str:
+    if len(expression.expressions) == 1 and (star := _star_arg(expression.expressions[0])):
+        return _star_object_sql(gen, star, keep_nulls=True)
+    items: list[tuple[Expr, Expr]] = []
+    for kv in expression.expressions:
+        assert isinstance(kv, exp.JSONKeyValue)
+        items.append((kv.this, kv.expression))
+    return _object_construct_items(gen, items, keep_nulls=True)
+
+
+def _sha2_sql(gen: DuckDB.Generator, expression: exp.SHA2 | exp.SHA2Digest) -> str:
+    binary = isinstance(expression, exp.SHA2Digest)
+    length = expression.args.get("length")
+    if length is not None and not (isinstance(length, exp.Literal) and str(length.this) == "256"):
+        return gen.func("SHA2_BINARY" if binary else "SHA2", expression.this, length)
+    hashed = gen.func("SHA256", expression.this)
+    return f"UNHEX({hashed})" if binary else hashed
+
+
+def _time_to_str_sql(gen: DuckDB.Generator, expression: exp.TimeToStr) -> str:
+    if (
+        isinstance(convert := expression.this, exp.ConvertTimezone)
+        and not convert.args.get("source_tz")
+        and isinstance(fmt := expression.args.get("format"), exp.Literal)
+        and fmt.is_string
+        and len(chunks := _STRFTIME_OFFSET.split(fmt.this)) > 1
+    ):
+        target_tz = convert.args["target_tz"]
+        ts = exp.cast(convert.args["timestamp"].copy(), exp.DataType.Type.TIMESTAMPTZ)
+        ts_sql = gen.sql(ts)
+        tz_sql = gen.sql(target_tz)
+        local = exp.ConvertTimezone(target_tz=target_tz.copy(), timestamp=ts.copy())
+        parts = [
+            f"_FS_GLOBAL.MAIN._FS_TZ_OFFSET({ts_sql}, {tz_sql}, '{':' if chunk == '%:z' else ''}')"
+            if chunk in ("%:z", "%z")
+            else gen.func("STRFTIME", local, gen.format_time(exp.TimeToStr(format=exp.Literal.string(chunk))))
+            for chunk in chunks
+            if chunk
+        ]
+        return " || ".join(parts)
+    return gen.func("STRFTIME", expression.this, gen.format_time(expression))
+
+
+def _dateadd_sql(gen: DuckDB.Generator, expression: exp.DateAdd) -> str:
+    if isinstance(expression.this, exp.Literal) and expression.this.is_string:
+        expression = expression.copy()
+        expression.set("this", exp.cast(expression.this, exp.DataType.Type.TIMESTAMP))
+        return _DUCKDB_DATEADD(gen, expression)
+    sql = _DUCKDB_DATEADD(gen, expression)
+    if (
+        expression.unit is not None
+        and isinstance(expression.unit.this, str)
+        and expression.unit.this.upper() in _DATEADD_DATE_UNITS
+        and isinstance(expression.this, exp.Cast)
+        and expression.this.to.this == exp.DataType.Type.DATE
+    ):
+        return f"CAST({sql} AS DATE)"
+    return sql
+
+
+def _datediff_sql(gen: DuckDB.Generator, expression: exp.DateDiff) -> str:
+    this, expr = expression.this, expression.expression
+    if (isinstance(this, exp.Literal) and this.is_string) or (isinstance(expr, exp.Literal) and expr.is_string):
+        expression = expression.copy()
+        if isinstance(this, exp.Literal) and this.is_string:
+            expression.set("this", exp.cast(this.copy(), exp.DataType.Type.TIMESTAMP))
+        if isinstance(expr, exp.Literal) and expr.is_string:
+            expression.set("expression", exp.cast(expr.copy(), exp.DataType.Type.TIMESTAMP))
+    return _DUCKDB_DATEDIFF(gen, expression)
+
+
+def _flatten_sql(gen: DuckDB.Generator, expression: exp.Lateral | exp.TableFromRows) -> str | None:
+    if not isinstance(expression.this, exp.Explode):
+        return None
+    arg = expression.this.this
+    input_ = arg.expression if isinstance(arg, exp.Kwarg) else arg
+    alias = gen.sql(expression, "alias")
+    alias_sql = f" AS {alias}" if alias else ""
+    return f"{gen.func('_FS_GLOBAL.MAIN._FS_FLATTEN', input_)}{alias_sql}"
+
+
+def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str:
+    sql = _DUCKDB_JSON_EXTRACT(gen, expression)
+    if not expression.same_parent and isinstance(expression.parent, (exp.Between, exp.Unary)):
+        return f"({sql})"
+    return sql
+
+
 class FakesnowDuckDB(DuckDB):
-    """DuckDB, leaving unquoted the names Snowflake reserves so DuckDB rejects them too."""
+    """DuckDB dialect with Snowflake-compatible codegen and unquoted Snowflake-reserved names."""
 
     class Generator(DuckDB.Generator):
         RESERVED_KEYWORDS = DuckDB.Generator.RESERVED_KEYWORDS - SNOWFLAKE_RESERVED_NAMES
+
+        TRANSFORMS: ClassVar[dict[type[Expr], Callable[..., str]]] = {
+            **DuckDB.Generator.TRANSFORMS,
+            exp.CurrentVersion: lambda self, _: self.sql(exp.Literal.string(SERVER_VERSION)),
+            exp.ToVariant: lambda self, e: self.func("TO_JSON", e.this),
+            exp.SHA2: _sha2_sql,
+            exp.SHA2Digest: _sha2_sql,
+            exp.TimeToStr: _time_to_str_sql,
+            exp.DateAdd: _dateadd_sql,
+            exp.DateDiff: _datediff_sql,
+            exp.Struct: _struct_sql,
+            exp.JSONObject: _json_object_sql,
+            exp.Lateral: lambda self, e: _flatten_sql(self, e) or _DUCKDB_LATERAL(self, e),
+            exp.JSONExtract: _json_extract_sql,
+        }
 
         def dynamicidentifier_sql(self, expression: exp.DynamicIdentifier) -> str:
             this = expression.this
@@ -83,6 +238,153 @@ class FakesnowDuckDB(DuckDB):
                 # IDENTIFIER() holds a name, not SQL, so quote reserved words inside it like DuckDB does.
                 return sqlglot.maybe_parse(this.name).sql(DuckDB)
             return super().dynamicidentifier_sql(expression)
+
+        def _current_db_schema_sql(self, expression: exp.CurrentDatabase | exp.CurrentSchema) -> str:
+            fn, default = (
+                ("current_database()", "memory")
+                if isinstance(expression, exp.CurrentDatabase)
+                else ("current_schema()", "main")
+            )
+            decoded = f"CASE WHEN {fn} = '{default}' THEN NULL ELSE {sql_decode(fn)} END"
+            return f'{decoded} AS "{fn}"' if isinstance(expression.parent, exp.Select) else decoded
+
+        currentdatabase_sql = _current_db_schema_sql
+        currentschema_sql = _current_db_schema_sql
+
+        def drop_sql(self, expression: exp.Drop) -> str:
+            if (
+                isinstance(kind := expression.args.get("kind"), str)
+                and kind.upper() == "SCHEMA"
+                and not expression.args.get("cascade")
+            ):
+                expression = expression.copy()
+                expression.set("cascade", True)
+            return super().drop_sql(expression)
+
+        def datatype_sql(self, expression: exp.DataType) -> str:
+            kind = expression.this
+            if kind in _SEMI_STRUCTURED_TYPES:
+                return "JSON"
+            if kind == exp.DataType.Type.TIMESTAMPNTZ:
+                return "TIMESTAMP"
+            if kind == exp.DataType.Type.FLOAT:
+                return "DOUBLE"
+            if kind in _INTEGER_TYPES or (
+                kind == exp.DataType.Type.DECIMAL
+                and (not expression.expressions or expression.expressions == _NUMBER_38_0)
+            ):
+                return "BIGINT"
+            return super().datatype_sql(expression)
+
+        def split_sql(self, expression: exp.Split) -> str:
+            return f"TO_JSON({super().split_sql(expression)})"
+
+        def arraysize_sql(self, expression: exp.ArraySize) -> str:
+            arg = self.sql(expression, "this")
+            return f"CASE WHEN JSON_TYPE({arg}) = 'ARRAY' THEN JSON_ARRAY_LENGTH({arg}) END"
+
+        def objectagg_sql(self, expression: exp.ObjectAgg) -> str:
+            key = self.sql(expression, "this")
+            val = self.sql(expression, "expression")
+            cond = f"NOT {key} IS NULL AND NOT {val} IS NULL"
+            return f"TO_JSON(MAP(LIST({key}) FILTER(WHERE {cond}), LIST({val}) FILTER(WHERE {cond})))"
+
+        def flatten_sql(self, expression: exp.Flatten) -> str:
+            return f"CAST(FLATTEN(CAST(CAST({self.sql(expression, 'this')} AS JSON) AS JSON[][])) AS JSON)"
+
+        def arrayagg_sql(self, expression: exp.ArrayAgg) -> str:
+            sql = super().arrayagg_sql(expression)
+            return sql if isinstance(expression.parent, (exp.Window, exp.WithinGroup)) else f"TO_JSON({sql})"
+
+        def withingroup_sql(self, expression: exp.WithinGroup) -> str:
+            if isinstance(expression.this, exp.ArrayAgg):
+                # DuckDB.Generator.withingroup_sql mutates expression.this in place, so copy first.
+                sql = super().withingroup_sql(expression.copy())
+                return sql if isinstance(expression.parent, exp.Window) else f"TO_JSON({sql})"
+            return super().withingroup_sql(expression)
+
+        def window_sql(self, expression: exp.Window) -> str:
+            sql = super().window_sql(expression)
+            this = expression.this
+            if isinstance(this, exp.ArrayAgg) or (
+                isinstance(this, exp.WithinGroup) and isinstance(this.this, exp.ArrayAgg)
+            ):
+                return f"TO_JSON({sql})"
+            return sql
+
+        def starmap_sql(self, expression: exp.StarMap) -> str:
+            if star := _star_arg(expression.this):
+                return _star_object_sql(self, star, keep_nulls=False)
+            return self.function_fallback_sql(expression)
+
+        def column_sql(self, expression: exp.Column) -> str:
+            if (
+                isinstance(expression.this, exp.Identifier)
+                and expression.this.this.upper() == "NEXTVAL"
+                and expression.table
+            ):
+                sql = self.func("NEXTVAL", exp.Literal.string(expression.table))
+                return f"{sql} AS NEXTVAL" if isinstance(expression.parent, exp.Select) else sql
+            return super().column_sql(expression)
+
+        def tonumber_sql(self, expression: exp.ToNumber) -> str:
+            fmt, precision, scale = (
+                expression.args.get("format"),
+                expression.args.get("precision"),
+                expression.args.get("scale"),
+            )
+            if fmt and not fmt.is_string:
+                fmt, precision, scale = None, fmt, precision
+            elif not precision:
+                scale = None
+            if fmt:
+                raise NotImplementedError(f"{expression.this} with format argument")
+            precision = precision or exp.Literal.number(38)
+            scale = scale or exp.Literal.number(0)
+            cast_kw = "TRY_CAST" if expression.args.get("safe") else "CAST"
+            return f"{cast_kw}({self.sql(expression, 'this')} AS DECIMAL({self.sql(precision)}, {self.sql(scale)}))"
+
+        def rand_sql(self, expression: exp.Rand) -> str:
+            return "CAST(((RANDOM() - 0.5) * 9223372036854775807) AS BIGINT)"
+
+        def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
+            if (
+                expression.to.this in _TIMESTAMP_WITH_OFFSET_TYPES
+                and isinstance(expression.this, exp.Literal)
+                and expression.this.is_string
+                and (collapsed := _TIMESTAMP_OFFSET.sub(r"\1\2", expression.this.this)) != expression.this.this
+            ):
+                expression = expression.copy()
+                expression.set("this", exp.Literal.string(collapsed))
+            return super().cast_sql(expression, safe_prefix=safe_prefix)
+
+        def values_sql(self, expression: exp.Values, values_as_table: bool = True) -> str:
+            if not expression.alias and expression.find_ancestor(exp.Select) and (row := expression.find(exp.Tuple)):
+                expression = expression.copy()
+                cols = [exp.Identifier(this=f"COLUMN{i + 1}", quoted=True) for i in range(len(row.expressions))]
+                expression.set("alias", exp.TableAlias(this=exp.Identifier(this="_", quoted=False), columns=cols))
+            return super().values_sql(expression, values_as_table=values_as_table)
+
+        def anonymous_sql(self, expression: exp.Anonymous) -> str:
+            if expression.name.upper() == "HAVERSINE":
+                return self.func("_fs_global.main._fs_haversine", *expression.expressions)
+            return super().anonymous_sql(expression)
+
+        def tablefromrows_sql(self, expression: exp.TableFromRows) -> str:
+            return _flatten_sql(self, expression) or super().tablefromrows_sql(expression)
+
+        def jsonextractscalar_sql(self, expression: exp.JSONExtractScalar) -> str:
+            sql = super().jsonextractscalar_sql(expression)
+            if not expression.same_parent and isinstance(expression.parent, (exp.Between, exp.Unary)):
+                return f"({sql})"
+            return sql
+
+        def regexpreplace_sql(self, expression: exp.RegexpReplace) -> str:
+            if len(expression.args) > 3:
+                raise NotImplementedError(
+                    "REGEXP_REPLACE with additional parameters (eg: <position>, <occurrence>, <parameters>)"
+                )
+            return super().regexpreplace_sql(expression)
 
 
 def parse(command: str) -> list[Expr | None]:

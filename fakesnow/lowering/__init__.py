@@ -18,52 +18,21 @@ from fakesnow.lowering.functions import (
     alias_in_join,
     create_clone,
     date_trunc_date,
-    dateadd_date_cast,
-    dateadd_string_literal_timestamp_cast,
-    datediff_string_literal_timestamp_cast,
-    drop_schema_cascade,
-    get_to_number_args,
-    haversine,
-    hex_string,
     numeric_agg_implicit_cast,
-    random,
-    regex_replace,
-    regex_substr,
-    sample,
-    sequence_nextval,
-    sha256,
-    timestamp_offsets,
-    to_char_tz_offset,
     to_date,
-    to_decimal,
     to_timestamp,
-    values_columns,
 )
 from fakesnow.lowering.semi_structured import (
     LIST_RETURNING_ARGS,
-    array_agg,
-    array_agg_within_group,
     array_construct_etc,
-    array_flatten,
-    array_size,
-    flatten,
     flatten_value_cast_as_varchar,
     indices_to_json_extract,
     json_extract_cased_as_varchar,
     json_extract_cast_as_varchar,
-    json_extract_precedence,
-    object_agg,
-    object_construct,
-    split,
-    to_variant,
     trim_cast_varchar,
-    try_parse_json,
 )
 from fakesnow.lowering.types import (
-    current_database_schema,
-    current_version,
     information_schema_fs,
-    lower_data_type,
     upper_case_unquoted_identifiers,
 )
 
@@ -83,19 +52,6 @@ def _walk_bottom_up(node: Expr, dispatch: DispatchTable) -> Expr:
     return node
 
 
-_PASS1_ANONYMOUS: dict[str, Handler] = {
-    "TRY_PARSE_JSON": try_parse_json,
-    "TO_DATE": to_date,
-    "HAVERSINE": haversine,
-    "SHA2_HEX": sha256,
-    "SHA2_BINARY": sha256,
-}
-
-
-def _pass1_anonymous(node: Expr) -> Expr:
-    return handler(node) if (handler := _PASS1_ANONYMOUS.get(node.name.upper())) else node
-
-
 def _pass2_cast(node: Expr) -> Expr:
     node = flatten_value_cast_as_varchar(node)
     if isinstance(node, exp.Cast):
@@ -105,49 +61,20 @@ def _pass2_cast(node: Expr) -> Expr:
     return node
 
 
-def _pass3_dateadd(node: Expr) -> Expr:
-    node = dateadd_date_cast(node)
-    if isinstance(node, exp.DateAdd):
-        node = dateadd_string_literal_timestamp_cast(node)
-    return node
-
-
 # Pass 0: Identifier normalization (must finish across the whole tree before any name inspection).
 _PASS0_IDENTIFIERS: DispatchTable = {
     exp.Identifier: upper_case_unquoted_identifiers,
 }
 
-# Pass 1: Pre-lowering (runs before json_extract_*, flatten, regex_substr, array_agg, array_construct_etc, data types).
+# Pass 1: Pre-lowering (runs before Pass 2 JSON/cast/date_trunc lowering and catalog binding).
 _PASS1_BASE: DispatchTable = {
-    exp.CurrentVersion: current_version,
-    exp.CurrentDatabase: current_database_schema,
-    exp.CurrentSchema: current_database_schema,
-    exp.Drop: drop_schema_cascade,
     exp.Create: create_clone,
     exp.Trim: trim_cast_varchar,
-    exp.Cast: timestamp_offsets,
-    exp.WithinGroup: array_agg_within_group,
-    exp.StarMap: object_construct,
-    exp.Struct: object_construct,
-    exp.JSONObject: object_construct,
-    exp.ToNumber: to_decimal,
-    exp.TimeToStr: to_char_tz_offset,
-    exp.Column: sequence_nextval,
-    exp.Values: values_columns,
-    exp.TableSample: sample,
-    exp.HexString: hex_string,
-    exp.SHA2: sha256,
-    exp.SHA2Digest: sha256,
-    exp.ToVariant: to_variant,
-    exp.Split: split,
-    exp.ArraySize: array_size,
-    exp.ObjectAgg: object_agg,
-    exp.RegexpReplace: regex_replace,
-    exp.Anonymous: _pass1_anonymous,
+    exp.Anonymous: to_date,
     exp.Select: alias_date_trunc_projections,
 }
 
-# Pass 2: Core lowering (bracket indexing, flatten value & json casts, to_timestamp, arrays, data types, date_trunc).
+# Pass 2: Core lowering (bracket indexing, flatten value & json casts, to_timestamp, arrays, date_trunc, joins, aggs).
 _PASS2_CORE: DispatchTable = {
     exp.Bracket: indices_to_json_extract,
     exp.Cast: _pass2_cast,
@@ -155,88 +82,43 @@ _PASS2_CORE: DispatchTable = {
     exp.Lower: json_extract_cased_as_varchar,
     exp.UnixToTime: to_timestamp,
     exp.Anonymous: to_timestamp,
-    exp.ArrayAgg: array_agg,
-    exp.Window: array_agg,
     exp.Array: array_construct_etc,
     exp.GenerateSeries: array_construct_etc,
     **dict.fromkeys(LIST_RETURNING_ARGS, array_construct_etc),
-    exp.Flatten: array_flatten,
-    exp.DataType: lower_data_type,
-    exp.Select: random,
     exp.DateTrunc: date_trunc_date,
     exp.TimestampTrunc: date_trunc_date,
-}
-
-# Pass 3: Post-lowering (JSON precedence, flatten, regex_substr, temporal casts, join aliases, numeric agg casts).
-_PASS3_POST: DispatchTable = {
-    exp.JSONExtract: json_extract_precedence,
-    exp.JSONExtractScalar: json_extract_precedence,
-    exp.Lateral: flatten,
-    exp.TableFromRows: flatten,
-    exp.RegexpExtract: regex_substr,
-    exp.DateAdd: _pass3_dateadd,
-    exp.DateDiff: datediff_string_literal_timestamp_cast,
     exp.Select: alias_in_join,
     **dict.fromkeys(NUMERIC_ONLY_AGGS, numeric_agg_implicit_cast),
 }
 
 
 def lower_ast(expression: Expr, *, current_schema: str | None = None) -> Expr:
-    """Lower a parsed Snowflake AST into a DuckDB-executable AST across 4 type-dispatched passes."""
+    """Lower a parsed Snowflake AST into a DuckDB-executable AST across 3 type-dispatched passes."""
     pass1: DispatchTable = {
         **_PASS1_BASE,
         exp.Table: lambda node: information_schema_fs(node, current_schema=current_schema),
     }
     expr = _walk_bottom_up(expression, _PASS0_IDENTIFIERS)
     expr = _walk_bottom_up(expr, pass1)
-    expr = _walk_bottom_up(expr, _PASS2_CORE)
-    return _walk_bottom_up(expr, _PASS3_POST)
+    return _walk_bottom_up(expr, _PASS2_CORE)
 
 
 __all__ = [
     "alias_in_join",
     "alter_table_add_multiple_columns",
-    "array_agg",
-    "array_agg_within_group",
-    "array_flatten",
-    "array_size",
     "create_clone",
     "create_table_autoincrement",
-    "current_database_schema",
-    "current_version",
     "date_trunc_date",
-    "dateadd_date_cast",
-    "dateadd_string_literal_timestamp_cast",
-    "datediff_string_literal_timestamp_cast",
-    "drop_schema_cascade",
     "expand_create_table_as",
     "expand_statements",
-    "flatten",
-    "get_to_number_args",
-    "hex_string",
     "indices_to_json_extract",
     "information_schema_fs",
     "json_extract_cased_as_varchar",
     "json_extract_cast_as_varchar",
-    "json_extract_precedence",
     "lower_ast",
-    "lower_data_type",
     "numeric_agg_implicit_cast",
-    "object_agg",
-    "object_construct",
-    "random",
-    "regex_replace",
-    "regex_substr",
-    "sample",
-    "sequence_nextval",
-    "sha256",
-    "split",
     "to_date",
-    "to_decimal",
     "to_timestamp",
-    "to_variant",
     "trim_cast_varchar",
-    "try_parse_json",
     "upper_case_unquoted_identifiers",
-    "values_columns",
 ]

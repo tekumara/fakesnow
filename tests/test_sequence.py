@@ -3,7 +3,8 @@ import re
 import snowflake.connector.cursor
 import sqlglot
 
-from fakesnow.lowering import create_table_autoincrement, sequence_nextval
+from fakesnow.dialect import FakesnowDuckDB, parse_one
+from fakesnow.lowering import create_table_autoincrement
 
 
 def test_autoincrement(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -47,14 +48,8 @@ def test_sequence(dcur: snowflake.connector.cursor.SnowflakeCursor):
 
 
 def test_sequence_nextval_transform() -> None:
-    assert (
-        sqlglot.parse_one("SELECT seq_01.nextval").transform(sequence_nextval).sql()
-        == "SELECT NEXTVAL('seq_01') AS NEXTVAL"
-    )
-    assert (
-        sqlglot.parse_one("select seq_01.nextval again").transform(sequence_nextval).sql()
-        == "SELECT NEXTVAL('seq_01') AS again"
-    )
+    assert parse_one("SELECT seq_01.nextval").sql(dialect=FakesnowDuckDB) == "SELECT NEXTVAL('seq_01') AS NEXTVAL"
+    assert parse_one("select seq_01.nextval again").sql(dialect=FakesnowDuckDB) == "SELECT NEXTVAL('seq_01') AS again"
 
 
 def test_sequence_with_increment(dcur: snowflake.connector.cursor.SnowflakeCursor):
