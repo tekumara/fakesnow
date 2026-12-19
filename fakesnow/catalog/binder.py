@@ -1,10 +1,11 @@
-"""Per-connection AST binder and table metadata coordinator for permanent and temporary tables."""
+"""Unified session catalog: AST name binding, metadata persistence, stages, file formats, users, SHOW, DESCRIBE."""
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import snowflake.connector.errors
 import sqlglot
@@ -12,7 +13,9 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
-from fakesnow.catalog_store import (
+from fakesnow.backend import decode_ident, encode_ident
+from fakesnow.catalog.show import ShowQuery, build_show_query, describe_info_schema_sql, describe_table_sql
+from fakesnow.catalog.store import (
     TEMP_CATALOG,
     TEMP_INFO_COLUMNS_VIEW,
     TEMP_INFO_LOAD_HISTORY_VIEW,
@@ -26,19 +29,10 @@ from fakesnow.catalog_store import (
     ResolvedTable,
     TableMetadataStore,
     TempTable,
+    parts_from_var,
+    stage_not_found_error,
 )
-from fakesnow.expr import decode_ident
-from fakesnow.transforms.transforms import describe_table, describe_table_sql
-
-__all__ = [
-    "BoundStatement",
-    "LoadHistoryRecord",
-    "LogicalName",
-    "PermanentTable",
-    "ResolvedTable",
-    "SessionCatalog",
-    "TempTable",
-]
+from fakesnow.storage import StageStorage, is_table_stage
 
 
 @dataclass(frozen=True)
@@ -91,30 +85,18 @@ class _PendingEffects:
     text_lengths: _PendingTextLengths | None = None
 
 
-class SessionCatalog:
-    """Unified per-connection binder and table metadata owner for permanent and temporary tables.
+class Catalog:
+    """Unified per-session catalog owning all Snowflake namespaces, metadata, stages, formats, users, SHOW & DESCRIBE.
 
-    Snowflake scopes temporary tables to (session, database, schema, table) and resolves
-    unqualified query/DML/DESCRIBE names along SEARCH_PATH ($current, $public), checking
-    temporary before permanent within each schema, while unqualified DDL (CREATE, ALTER,
-    DROP, TRUNCATE, COMMENT ON TABLE) targets only $current.
-
-    DuckDB stores session temporary tables in a single flat temp.main namespace and does
-    not persist Snowflake-only metadata (VARCHAR(N) lengths or load history). SessionCatalog
-    owns statement binding and delegates post-execution metadata writes to TableMetadataStore:
-      - Table comments: DuckDB native COMMENT ON TABLE for both permanent and temporary tables.
-      - Temporary tables: temp.main overlay tables/views keyed by temp_id, cleaned up
-        automatically when the connection closes.
-      - Permanent tables: _fs_global._fs_information_schema._fs_columns_ext and per-database
-        _fs_information_schema._fs_load_history.
+    Public methods take logical (decoded) Snowflake database/schema/object names; DuckDB PUA
+    identifier encoding is handled strictly inside the catalog and backend layers.
     """
 
     def __init__(self, duck_conn: DuckDBPyConnection) -> None:
         self._store = TableMetadataStore(duck_conn)
+        self._session_id = uuid.uuid4().hex
 
-    def resolve_qualified(self, database: str, schema: str, table: str) -> TempTable | None:
-        """Resolve an explicit (database, schema, table) against live session temp tables."""
-        return self._store.resolve_qualified_temp(database, schema, table)
+    # --- Load history ---
 
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         """Return whether file_name was previously loaded into this table instance."""
@@ -123,6 +105,160 @@ class SessionCatalog:
     def record_load_history(self, target: ResolvedTable, records: Sequence[LoadHistoryRecord]) -> None:
         """Persist COPY INTO load-history rows for either a temporary or permanent table."""
         self._store.record_load_history(target, records)
+
+    # --- Stages, file formats, users ---
+
+    def create_stage(
+        self,
+        *,
+        database: str,
+        schema: str,
+        name: str,
+        url: str,
+        is_temp: bool,
+        replace: bool,
+        if_not_exists: bool,
+        storage: StageStorage,
+    ) -> str:
+        return self._store.create_stage(
+            database=database,
+            schema=schema,
+            name=name,
+            url=url,
+            is_temp=is_temp,
+            replace=replace,
+            if_not_exists=if_not_exists,
+            storage=storage,
+        )
+
+    def create_file_format(
+        self,
+        *,
+        database: str,
+        schema: str,
+        name: str,
+        format_type: str,
+        options: dict[str, Any],
+        comment: str,
+        replace: bool,
+        if_not_exists: bool,
+    ) -> str:
+        return self._store.create_file_format(
+            database=database,
+            schema=schema,
+            name=name,
+            format_type=format_type,
+            options=options,
+            comment=comment,
+            replace=replace,
+            if_not_exists=if_not_exists,
+        )
+
+    def lookup_file_format(
+        self,
+        name: str,
+        current_database: str | None,
+        current_schema: str | None,
+    ) -> dict[str, Any]:
+        return self._store.lookup_file_format(name, current_database, current_schema)
+
+    def create_user(self, name: str) -> str:
+        return self._store.create_user(name)
+
+    def resolve_stage_storage(self, database: str, schema: str, stage_name: str) -> str:
+        """Resolve a named or table stage to its storage key (for PUT / LIST)."""
+        fqname = f"{database}.{schema}.{stage_name}"
+        if is_table_stage(stage_name):
+            table_name = stage_name[1:]
+            if temp := self._store.resolve_qualified_temp(
+                encode_ident(database), encode_ident(schema), encode_ident(table_name)
+            ):
+                return f"{self._session_id}.{temp.temp_id}.%"
+            if self._store.permanent_table_exists_exact(database, schema, table_name):
+                return fqname
+            raise stage_not_found_error(fqname)
+
+        if self._store.lookup_named_stage_url(database, schema, stage_name) is None:
+            raise stage_not_found_error(fqname)
+        return fqname
+
+    def resolve_stage_url_for_copy(
+        self,
+        var: str,
+        current_database: str | None,
+        current_schema: str | None,
+        target: ResolvedTable,
+        storage: StageStorage,
+    ) -> str:
+        """Resolve a stage reference (without leading '@') to a concrete URL/directory for COPY INTO."""
+        stage_var, _, path = var.partition("/")
+        database, schema, stage_name = parts_from_var(stage_var, current_database, current_schema)
+        fqname = f"{database}.{schema}.{stage_name}"
+
+        if is_table_stage(stage_name):
+            storage_key = self.resolve_stage_storage(database, schema, stage_name)
+            owner = (database, schema, stage_name[1:])
+            decoded_target = (
+                decode_ident(target.database),
+                decode_ident(target.schema),
+                decode_ident(target.table),
+            )
+            if owner != decoded_target:
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=(
+                        f"SQL compilation error:\nAccess to the stage area of a table ({owner[2]}) "
+                        f"with the schema of another table ({decoded_target[2]}) is not allowed."
+                    ),
+                    errno=1023,
+                    sqlstate="42601",
+                )
+            url = storage.internal_dir(storage_key)
+        else:
+            named_url = self._store.lookup_named_stage_url(database, schema, stage_name)
+            if named_url is None:
+                raise stage_not_found_error(fqname)
+            url = named_url or storage.internal_dir(fqname)
+
+        return f"{url.rstrip('/')}/{path}" if path else url
+
+    # --- SHOW and DESCRIBE ---
+
+    def build_show_query(
+        self,
+        expression: Expr,
+        current_database: str | None,
+        current_schema: str | None,
+    ) -> ShowQuery:
+        return build_show_query(expression, current_database, current_schema, self._store)
+
+    def describe_sql(
+        self,
+        bound: BoundStatement,
+        current_database: str | None,
+        current_schema: str | None,
+    ) -> str:
+        """Build the Snowflake-compatible DESCRIBE TABLE/VIEW SQL for a bound statement."""
+        if isinstance(bound.target, TempTable):
+            t = bound.target
+            return describe_table_sql(
+                t.database,
+                t.schema,
+                t.table,
+                source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}",
+                constraint_target=(TEMP_CATALOG, TEMP_SCHEMA, t.physical_name),
+            )
+
+        table = bound.expression.find(exp.Table)
+        assert table is not None
+        enc_db = encode_ident(current_database) if current_database else None
+        enc_schema = encode_ident(current_schema) if current_schema else None
+        catalog = table.catalog or enc_db
+        schema = table.db or enc_schema
+        if schema == "_FS_INFORMATION_SCHEMA":
+            return describe_info_schema_sql(schema, table.name)
+        return describe_table_sql(catalog, schema, table.name)
+
+    # --- AST binding & metadata lifecycle ---
 
     def _search_path(self, current_schema: str | None) -> list[str]:
         schemas: list[str] = []
@@ -182,10 +318,13 @@ class SessionCatalog:
     def prepare(
         self,
         expression: Expr,
-        current_database: str | None,
-        current_schema: str | None,
+        logical_database: str | None,
+        logical_schema: str | None,
     ) -> BoundStatement:
-        """Bind a normalized Snowflake AST and capture pending metadata effects."""
+        """Bind a normalized (PUA-encoded) Snowflake AST and capture pending metadata effects."""
+        current_database = encode_ident(logical_database) if logical_database else None
+        current_schema = encode_ident(logical_schema) if logical_schema else None
+
         effects = _PendingEffects()
         resolved_target: ResolvedTable | None = None
         bound_expr = expression
@@ -261,26 +400,6 @@ class SessionCatalog:
         if self._store.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
             self._rewrite_references(bound_expr, current_database, current_schema, live, skip_ids)
         return make_bound(bound_expr, resolved_target)
-
-    def describe_sql(
-        self,
-        bound: BoundStatement,
-        current_database: str | None,
-        current_schema: str | None,
-    ) -> str:
-        """Build the Snowflake-compatible DESCRIBE TABLE/VIEW SQL for a bound statement."""
-        if isinstance(bound.target, TempTable):
-            t = bound.target
-            return describe_table_sql(
-                t.database,
-                t.schema,
-                t.table,
-                source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}",
-                constraint_target=(TEMP_CATALOG, TEMP_SCHEMA, t.physical_name),
-            )
-        return bound.expression.transform(lambda e: describe_table(e, current_database, current_schema)).sql(
-            dialect="duckdb"
-        )
 
     def _prepare_create_table(
         self,
@@ -492,7 +611,7 @@ class SessionCatalog:
                     )
                 _rewrite_to_temp(table, resolved.physical_name, alias=None)
             elif drop_kind == "VIEW":
-                # a permanent view is dropped by DuckDB as it is, and a table of that name is not touched
+                # A permanent view is dropped by DuckDB as-is, and a table of that name is not touched.
                 continue
             effects.drops.append(resolved)
             if first_target is None:

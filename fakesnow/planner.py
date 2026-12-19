@@ -13,12 +13,10 @@ import sqlglot
 from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import traverse_scope
 
-from fakesnow.backend import decode_ident, encode_ident
+from fakesnow.catalog import CSV_DEFAULT_OPTIONS, is_show_statement, parts_from_var
 from fakesnow.dialect import statement_type_of
 from fakesnow.transforms.ddl import alter_table_add_multiple_columns, create_table_autoincrement
-from fakesnow.transforms.file_format import CSV_DEFAULT_OPTIONS
 from fakesnow.transforms.options import parse_options
-from fakesnow.transforms.stage import parts_from_var
 from fakesnow.transforms.transforms import insert_overwrite
 from fakesnow.types import StatementType
 
@@ -126,6 +124,11 @@ class TxPlan:
     action: Literal["begin", "commit", "rollback"]
 
 
+@dataclass(frozen=True)
+class ShowPlan:
+    expression: Expr
+
+
 ResultKind = Literal["rows", "status", "insert", "update", "delete", "merge", "describe_table"]
 
 
@@ -166,6 +169,7 @@ Plan = (
     | PutStagePlan
     | CopyIntoPlan
     | TxPlan
+    | ShowPlan
     | SqlPlan
 )
 
@@ -588,11 +592,7 @@ def _plan_list_stage(
         raise snowflake.connector.errors.ProgrammingError(
             msg="SQL compilation error:\nsyntax error in LIST stage reference.", errno=1003, sqlstate="42000"
         )
-    catalog, schema, stage_name = parts_from_var(
-        argument[1:],
-        current_database=encode_ident(current_database) if current_database else None,
-        current_schema=encode_ident(current_schema) if current_schema else None,
-    )
+    catalog, schema, stage_name = parts_from_var(argument[1:], current_database, current_schema)
     return ListStagePlan(database=catalog, schema=schema, stage_name=stage_name)
 
 
@@ -623,11 +623,7 @@ def _plan_put_stage(
             sqlstate="42000",
         )
     var, _, path = this[1:].partition("/")
-    catalog, schema, stage_name = parts_from_var(
-        var,
-        current_database=encode_ident(current_database) if current_database else None,
-        current_schema=encode_ident(current_schema) if current_schema else None,
-    )
+    catalog, schema, stage_name = parts_from_var(var, current_database, current_schema)
 
     options = parse_options(expression.args.get("properties") or [])
     auto_compress = options.get("AUTO_COMPRESS", True)
@@ -743,7 +739,7 @@ def _build_sql_step(
         )
 
     if eid := statement.find(exp.Identifier, bfs=False):
-        ident = _ident_logical(eid) or decode_ident(eid.name)
+        ident = _ident_logical(eid) or eid.name
         if cmd == "CREATE SCHEMA":
             table = statement.find(exp.Table)
             assert table and table.db
@@ -929,6 +925,9 @@ def plan_statement(
 
     if isinstance(expression, exp.Copy):
         return CopyIntoPlan(expression=expression, params=binder.remaining())
+
+    if is_show_statement(expression):
+        return ShowPlan(expression=expression)
 
     if _is_tag_nop(expression) or _is_cluster_nop(expression):
         return NopPlan(statement_type=StatementType.DDL, commits_tx=True)

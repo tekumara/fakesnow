@@ -14,17 +14,15 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
 import fakesnow.backend as backend
-import fakesnow.transforms.stage as stage
 from fakesnow.backend import decode_ident, encode_ident
+from fakesnow.catalog import CSV_DEFAULT_OPTIONS, LoadHistoryRecord
 from fakesnow.params import MutableParams, pop_qmark_param
-from fakesnow.session_catalog import LoadHistoryRecord
-from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.transforms.file_format import lookup_file_format
+from fakesnow.storage import StageStorage
 from fakesnow.transforms.options import parse_options
 from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
 
 if TYPE_CHECKING:
-    from fakesnow.session_catalog import ResolvedTable, SessionCatalog
+    from fakesnow.catalog import Catalog, ResolvedTable
 
 Params = Sequence[Any] | dict[Any, Any]
 
@@ -48,28 +46,16 @@ def copy_into(
     current_database: str | None,
     current_schema: str | None,
     expr: exp.Copy,
-    table_stages: stage.TableStages,
-    catalog: SessionCatalog,
+    catalog: Catalog,
     target: ResolvedTable,
     storage: StageStorage,
     params: MutableParams | None = None,
 ) -> QueryResult:
-    cparams = _params(
-        expr, params, duck_conn=duck_conn, current_database=current_database, current_schema=current_schema
-    )
+    cparams = _params(expr, params, catalog=catalog, current_database=current_database, current_schema=current_schema)
 
-    table = _extract_table(expr.this)
     from_source = _from_source(expr)
     source = (
-        stage_url_from_var(
-            from_source[1:],
-            duck_conn,
-            current_database,
-            current_schema,
-            table_stages,
-            target,
-            storage,
-        )
+        catalog.resolve_stage_url_for_copy(from_source[1:], current_database, current_schema, target, storage)
         if from_source.startswith("@")
         else from_source
     )
@@ -86,12 +72,12 @@ def copy_into(
         from_ = expr.args["files"][0]
         if not isinstance(from_, exp.Subquery):
             if cparams.match_by_column_name != MatchByColumnName.NONE:
-                target_cols = _get_table_columns(table, duck_conn, current_database, target.schema)
+                target_cols = [col[0] for col in _describe_table(target, duck_conn)]
                 parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls}
                 parquet_info = ParquetLoadInfo(parquet_columns, target_columns=target_cols)
             else:
                 # Parquet without MATCH_BY_COLUMN_NAME or subquery requires a single VARIANT column
-                columns = _describe_table(table, duck_conn, current_database, target.schema)
+                columns = _describe_table(target, duck_conn)
                 is_single_variant = len(columns) == 1 and columns[0][1] == "JSON"
                 if not is_single_variant:
                     raise snowflake.connector.errors.ProgrammingError(
@@ -179,49 +165,16 @@ def _result_file_name(url: str, storage: StageStorage) -> str:
     return storage.internal_file_name(path) if storage.is_internal(path) else url
 
 
-def _extract_table(target: Expr) -> exp.Table:
-    """Extract the Table node from a COPY INTO target (which may be Table or Schema)."""
-    if isinstance(target, exp.Table):
-        return target
-    if isinstance(target, exp.Schema) and isinstance(target.this, exp.Table):
-        return target.this
-    raise AssertionError(f"copy into {target.__class__} is not Table or Schema")
-
-
-def _describe_table(
-    table: exp.Table,
-    duck_conn: DuckDBPyConnection,
-    current_database: str | None,
-    current_schema: str | None,
-) -> list[tuple[str, str]]:
-    """Get (column_name, data_type) pairs for a table via DESCRIBE."""
-    catalog = table.catalog or current_database
-    schema = table.db or current_schema
-    qualified_name = exp.Table(
-        catalog=exp.Identifier(this=catalog, quoted=True) if catalog else None,
-        db=exp.Identifier(this=schema, quoted=True) if schema else None,
-        this=exp.Identifier(this=table.name, quoted=True),
-    ).sql(dialect="duckdb")
-
-    result = duck_conn.execute(f"DESCRIBE {qualified_name}").fetchall()
+def _describe_table(target: ResolvedTable, duck_conn: DuckDBPyConnection) -> list[tuple[str, str]]:
+    """Get (column_name, data_type) pairs for a resolved table via DESCRIBE."""
+    result = duck_conn.execute(f"DESCRIBE {target.duckdb_table_sql()}").fetchall()
     return [(decode_ident(row[0]), row[1]) for row in result]
-
-
-def _get_table_columns(
-    table: exp.Table,
-    duck_conn: DuckDBPyConnection,
-    current_database: str | None,
-    current_schema: str | None,
-) -> list[str]:
-    """Get column names for a table."""
-    columns = _describe_table(table, duck_conn, current_database, current_schema)
-    return [col[0] for col in columns]
 
 
 def _params(
     expr: exp.Copy,
     params: MutableParams | None = None,
-    duck_conn: DuckDBPyConnection | None = None,
+    catalog: Catalog | None = None,
     current_database: str | None = None,
     current_schema: str | None = None,
 ) -> CopyParams:
@@ -243,9 +196,9 @@ def _params(
             options = parse_options(param.expressions)
             if format_name := options.pop("FORMAT_NAME", None):
                 # other options in the same FILE_FORMAT clause override the named format's settings
-                assert duck_conn, "duck_conn is required to resolve FORMAT_NAME"
+                assert catalog is not None, "catalog is required to resolve FORMAT_NAME"
                 options = {
-                    **lookup_file_format(duck_conn, str(format_name), current_database, current_schema),
+                    **catalog.lookup_file_format(str(format_name), current_database, current_schema),
                     **options,
                 }
 
@@ -327,38 +280,6 @@ def _from_source(expr: exp.Copy) -> str:
     assert isinstance(from_, exp.Literal), f"{from_} is not a exp.Literal"
     # return url
     return from_.name
-
-
-def stage_url_from_var(
-    var: str,
-    duck_conn: DuckDBPyConnection,
-    current_database: str | None,
-    current_schema: str | None,
-    table_stages: stage.TableStages,
-    target: ResolvedTable,
-    storage: StageStorage,
-) -> str:
-    # a stage reference can include a path suffix, eg: @stage1/dir/file.csv.gz
-    stage_var, _, path = var.partition("/")
-    database_name, schema_name, name = stage.parts_from_var(stage_var, current_database, current_schema)
-    fqname = f"{database_name}.{schema_name}.{name}"
-
-    if is_table_stage(name):
-        url = storage.internal_dir(table_stages.resolve_for_copy(database_name, schema_name, name, target.logical_name))
-    else:
-        rows = duck_conn.execute(
-            """
-            SELECT url FROM _fs_global._fs_information_schema._fs_stages
-            WHERE database_name = ? and schema_name  = ? and name = ?
-            """,
-            (database_name, schema_name, name),
-        ).fetchall()
-        if not rows:
-            raise stage.not_found_error(fqname)
-        # if no URL is found, it is an internal stage ie: local directory
-        url = rows[0][0] or storage.internal_dir(fqname)
-
-    return f"{url.rstrip('/')}/{path}" if path else url
 
 
 def _source_urls(source: str, files: list[str]) -> list[str]:
@@ -564,14 +485,15 @@ def _strip_json_extract(expr: exp.Select) -> exp.Select:
 
 def handle_csv(options: dict[str, Any]) -> ReadCSV:
     """Translate Snowflake FILE_FORMAT options into DuckDB read_csv settings."""
-    skip_header = ReadCSV.skip_header
-    quote = ReadCSV.quote
-    sep = ReadCSV.sep
-    null_if = ["\\N"]  # Snowflake's default NULL_IF; explicit NULL_IF replaces it.
-    compression = ReadCSV.compression
+    merged = {**CSV_DEFAULT_OPTIONS, **options}
+    skip_header = 0
+    quote: str | None = ""
+    sep = ","
+    null_if: list[str] = []
+    compression: str | None = None
     empty_field_as_null = True
 
-    for name, value in options.items():
+    for name, value in merged.items():
         if name == "TYPE":
             continue
 

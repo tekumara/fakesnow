@@ -4,21 +4,6 @@ from fakesnow.transforms.ddl import (
     alter_table_add_multiple_columns as alter_table_add_multiple_columns,
     create_table_autoincrement as create_table_autoincrement,
 )
-from fakesnow.transforms.show import (
-    show_columns as show_columns,
-    show_databases as show_databases,
-    show_functions as show_functions,
-    show_indexes as show_indexes,
-    show_keys as show_keys,
-    show_parameters as show_parameters,
-    show_procedures as show_procedures,
-    show_schemas as show_schemas,
-    show_sequences as show_sequences,
-    show_stages as show_stages,
-    show_tables_etc as show_tables_etc,
-    show_users as show_users,
-    show_warehouses as show_warehouses,
-)
 from fakesnow.transforms.transforms import (
     SERVER_VERSION as SERVER_VERSION,
     alias_in_join as alias_in_join,
@@ -35,8 +20,6 @@ from fakesnow.transforms.transforms import (
     dateadd_date_cast as dateadd_date_cast,
     dateadd_string_literal_timestamp_cast as dateadd_string_literal_timestamp_cast,
     datediff_string_literal_timestamp_cast as datediff_string_literal_timestamp_cast,
-    describe_table as describe_table,
-    describe_table_sql as describe_table_sql,
     drop_schema_cascade as drop_schema_cascade,
     flatten as flatten,
     flatten_value_cast_as_varchar as flatten_value_cast_as_varchar,
@@ -44,7 +27,6 @@ from fakesnow.transforms.transforms import (
     haversine as haversine,
     hex_string as hex_string,
     indices_to_json_extract as indices_to_json_extract,
-    information_schema_databases as information_schema_databases,
     information_schema_fs as information_schema_fs,
     insert_overwrite as insert_overwrite,
     integer_precision as integer_precision,

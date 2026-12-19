@@ -1,7 +1,10 @@
+import duckdb
 import pytest
 import sqlglot
 from sqlglot import Expr, exp
 
+from fakesnow.catalog.show import build_show_query, describe_table_sql
+from fakesnow.catalog.store import TableMetadataStore
 from fakesnow.dialect import parse_one
 from fakesnow.planner import (
     CreateDatabasePlan,
@@ -24,7 +27,6 @@ from fakesnow.transforms import (
     dateadd_date_cast,
     dateadd_string_literal_timestamp_cast,
     datediff_string_literal_timestamp_cast,
-    describe_table,
     drop_schema_cascade,
     float_to_double,
     indices_to_json_extract,
@@ -41,8 +43,6 @@ from fakesnow.transforms import (
     sample,
     semi_structured_types,
     sha256,
-    show_schemas,
-    show_tables_etc,
     split,
     timestamp_ntz,
     to_date,
@@ -241,7 +241,8 @@ def test_create_database() -> None:
 
 
 def test_describe_table() -> None:
-    assert "SELECT" in sqlglot.parse_one("describe table db1.schema1.table1").transform(describe_table).sql()
+    sql = describe_table_sql("DB1", "SCHEMA1", "TABLE1")
+    assert "SELECT" in sql and "WHERE table_catalog = 'DB1'" in sql
 
 
 def test_drop_schema_cascade() -> None:
@@ -795,33 +796,33 @@ def test_semi_structured_types_structured() -> None:
 
 
 def test_show_tables_etc() -> None:
-    def _show_tables_etc(e: Expr) -> Expr:
-        return show_tables_etc(e, None, None)
+    store = TableMetadataStore(duckdb.connect())
 
-    assert (
-        sqlglot.parse_one("show objects in database", read="snowflake").transform(_show_tables_etc).sql()
-        == """SELECT * FROM _fs_global._fs_information_schema._fs_show_objects WHERE 1 = 1"""
+    q1 = build_show_query(sqlglot.parse_one("show objects in database", read="snowflake"), None, None, store)
+    assert q1.sql == "SELECT * FROM _fs_global._fs_information_schema._fs_show_objects"
+    assert q1.params == ()
+
+    q2 = build_show_query(sqlglot.parse_one("show objects in db1.schema1", read="snowflake"), None, None, store)
+    assert q2.sql == (
+        "SELECT * FROM _fs_global._fs_information_schema._fs_show_objects WHERE database_name = ? AND schema_name = ?"
+    )
+    assert q2.params == ("DB1", "SCHEMA1")
+
+    q3 = build_show_query(
+        sqlglot.parse_one("show terse objects in database db1 limit 10", read="snowflake"), None, None, store
     )
     assert (
-        sqlglot.parse_one("show objects in db1.schema1", read="snowflake").transform(_show_tables_etc).sql()
-        == """SELECT * FROM _fs_global._fs_information_schema._fs_show_objects WHERE 1 = 1 AND database_name = 'db1' AND schema_name = 'schema1'"""  # noqa: E501
+        q3.sql == "SELECT created_on, name, kind, database_name, schema_name "
+        "FROM _fs_global._fs_information_schema._fs_show_objects WHERE database_name = ? LIMIT 10"
     )
-    assert (
-        sqlglot.parse_one("show terse objects in database db1 limit 10", read="snowflake")
-        .transform(_show_tables_etc)
-        .sql()
-        == """SELECT created_on, name, kind, database_name, schema_name FROM _fs_global._fs_information_schema._fs_show_objects WHERE 1 = 1 AND database_name = 'db1' LIMIT 10"""  # noqa: E501
-    )
+    assert q3.params == ("DB1",)
 
 
 def test_show_schemas() -> None:
-    def _show_schemas(e: Expr) -> Expr:
-        return show_schemas(e, None)
-
-    assert (
-        sqlglot.parse_one("show terse schemas in database db1", read="snowflake").transform(_show_schemas).sql()
-        == "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas WHERE database_name = 'db1'"
-    )
+    store = TableMetadataStore(duckdb.connect())
+    q = build_show_query(sqlglot.parse_one("show terse schemas in database db1", read="snowflake"), None, None, store)
+    assert q.sql == "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas WHERE database_name = ?"
+    assert q.params == ("DB1",)
 
 
 def test_split() -> None:

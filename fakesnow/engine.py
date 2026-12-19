@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import datetime
-import json
 import os
 import re
 import sys
@@ -20,9 +18,9 @@ from sqlglot import Expr, exp
 from sqlglot.errors import ParseError
 
 import fakesnow.backend as backend
-import fakesnow.info_schema as info_schema
 import fakesnow.transforms as transforms
 from fakesnow.backend import DuckDBInstance, DuckDBSession, encode_ident
+from fakesnow.catalog import Catalog, global_init_sql, per_db_init_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, statement_type_of, syntax_error
 from fakesnow.planner import (
@@ -38,6 +36,7 @@ from fakesnow.planner import (
     ResultScanPlan,
     SetAutocommitPlan,
     SetVariablePlan,
+    ShowPlan,
     SqlPlan,
     SqlStep,
     TxPlan,
@@ -47,9 +46,7 @@ from fakesnow.planner import (
     merge_operations,
     plan_statement,
 )
-from fakesnow.session_catalog import SessionCatalog
-from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.transforms import show, stage
+from fakesnow.storage import StageStorage
 from fakesnow.types import Column, DescribeResult, Ident, QueryResult, SnowflakeType, StatementType, UploadSpec
 from fakesnow.wire.codec import describe_rows_to_columns
 
@@ -104,12 +101,7 @@ class FakeSnow:
 
         self.results_cache: dict[str, QueryResult] = {}
         self.storage = StageStorage()
-        self._backend = DuckDBInstance(
-            init_sql=(
-                info_schema.fs_global_creation_sql(),
-                show.fs_global_creation_sql(),
-            )
-        )
+        self._backend = DuckDBInstance(init_sql=(global_init_sql(),))
 
     def open_session(
         self,
@@ -167,8 +159,7 @@ class Session:
         self.db_path = Path(db_path) if db_path else None
         self.nop_regexes = nop_regexes
         self.variables: dict[str, Expr] = {}
-        self.catalog = SessionCatalog(duck.raw)
-        self.table_stages = stage.TableStages(duck.raw, self.catalog)
+        self.catalog = Catalog(duck.raw)
         self.results_cache = results_cache
         self.storage = storage
         self._autocommit = autocommit
@@ -243,7 +234,7 @@ class Session:
     def _init_database(self, logical_db: str) -> None:
         if not self._duck.has_exact_schema(logical_db, "_fs_information_schema"):
             self._duck.create_schema(logical_db, "PUBLIC")
-        self._duck.execute_raw(info_schema.per_db_creation_sql(encode_ident(logical_db)))
+        self._duck.execute_raw(per_db_init_sql(encode_ident(logical_db)))
 
     def _reset_schema(self) -> None:
         assert self._database is not None
@@ -519,23 +510,39 @@ class Session:
                 return self._execute_create_database(db, if_not_exists=if_not_exists)
 
             case CreateStagePlan():
-                return self._execute_create_stage(plan)
+                self._commit_if_active_for_ddl()
+                msg = self.catalog.create_stage(
+                    database=plan.database,
+                    schema=plan.schema,
+                    name=plan.name,
+                    url=plan.url,
+                    is_temp=plan.is_temp,
+                    replace=plan.replace,
+                    if_not_exists=plan.if_not_exists,
+                    storage=self.storage,
+                )
+                return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 
             case CreateFileFormatPlan():
-                return self._execute_create_file_format(plan)
+                msg = self.catalog.create_file_format(
+                    database=plan.database,
+                    schema=plan.schema,
+                    name=plan.name,
+                    format_type=plan.format_type,
+                    options=plan.options,
+                    comment=plan.comment,
+                    replace=plan.replace,
+                    if_not_exists=plan.if_not_exists,
+                )
+                return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 
             case CreateUserPlan(name=name):
                 self._commit_if_active_for_ddl()
-                self._duck.execute_raw(
-                    "INSERT INTO _fs_global._fs_information_schema._fs_users (name) VALUES (?)",
-                    [name],
-                )
-                return self._cache(
-                    QueryResult.status(f"User {name} successfully created.", statement_type=StatementType.DDL)
-                )
+                msg = self.catalog.create_user(name)
+                return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 
             case ListStagePlan():
-                storage_name = self._resolve_stage_storage(plan.database, plan.schema, plan.stage_name)
+                storage_name = self.catalog.resolve_stage_storage(plan.database, plan.schema, plan.stage_name)
                 mat = self._duck.execute_relation(self.storage.list_stage_files_sql(storage_name))
                 assert mat is not None
                 table, columns = mat
@@ -550,7 +557,7 @@ class Session:
                 )
 
             case PutStagePlan():
-                storage_name = self._resolve_stage_storage(plan.database, plan.schema, plan.stage_name)
+                storage_name = self.catalog.resolve_stage_storage(plan.database, plan.schema, plan.stage_name)
                 directory = self.storage.internal_dir(storage_name, plan.stage_path)
                 sfqid = str(uuid.uuid4())
                 # Cache placeholder marked is_put so RESULT_SCAN/monitoring/get_result reject PUT cleanly.
@@ -574,6 +581,9 @@ class Session:
 
             case CopyIntoPlan(expression=copy_expr, params=copy_params):
                 return self._execute_copy_into(copy_expr, copy_params)
+
+            case ShowPlan(expression=show_expr):
+                return self._execute_show(show_expr)
 
             case SqlPlan(statement_type=stmt_type, steps=steps, params=sql_params):
                 last: QueryResult | None = None
@@ -627,124 +637,39 @@ class Session:
             )
         )
 
-    def _execute_create_stage(self, plan: CreateStagePlan) -> QueryResult:
-        self._commit_if_active_for_ddl()
-        now = datetime.datetime.now(datetime.UTC).isoformat()
-        cloud = "AWS" if plan.url.startswith("s3://") else None
-        stage_type = ("EXTERNAL" if plan.url else "INTERNAL") + (" TEMPORARY" if plan.is_temp else "")
-        fqname = f"{plan.database}.{plan.schema}.{plan.name}"
-
-        exists = bool(
-            self._duck.execute_raw(
-                """
-                SELECT 1 FROM _fs_global._fs_information_schema._fs_stages
-                WHERE name = ? AND database_name = ? AND schema_name = ?
-                LIMIT 1
-                """,
-                [plan.name, plan.database, plan.schema],
-            )
-        )
-        if exists and not plan.replace:
-            if plan.if_not_exists:
-                return self._cache(
-                    QueryResult.status(
-                        f"{plan.name} already exists, statement succeeded.", statement_type=StatementType.DDL
-                    )
-                )
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=f"SQL compilation error:\nObject '{plan.name}' already exists.",
-                errno=2002,
-                sqlstate="42710",
-            )
-
-        if plan.replace:
-            self.storage.delete_stage(fqname)
-
-        self._duck.execute_raw(
-            f"""
-            INSERT {"OR REPLACE" if plan.replace else ""} INTO _fs_global._fs_information_schema._fs_stages
-            (created_on, name, database_name, schema_name, url, has_credentials, has_encryption_key, owner,
-             comment, region, type, cloud, notification_channel, storage_integration, endpoint, owner_role_type,
-             directory_enabled)
-            VALUES (?, ?, ?, ?, ?, 'N', 'N', 'SYSADMIN', '', NULL, ?, ?, NULL, NULL, NULL, 'ROLE', 'N')
-            """,
-            [now, plan.name, plan.database, plan.schema, plan.url, stage_type, cloud],
-        )
-        return self._cache(
-            QueryResult.status(f"Stage area {plan.name} successfully created.", statement_type=StatementType.DDL)
-        )
-
-    def _execute_create_file_format(self, plan: CreateFileFormatPlan) -> QueryResult:
-        # File formats persist on a separate cursor without committing the caller's DML transaction.
-        now = datetime.datetime.now(datetime.UTC).isoformat()
-        exists = bool(
-            self._duck.execute_meta(
-                """
-                SELECT 1 FROM _fs_global._fs_information_schema._fs_file_formats
-                WHERE name = ? AND database_name = ? AND schema_name = ?
-                LIMIT 1
-                """,
-                [plan.name, plan.database, plan.schema],
-            )
-        )
-        if exists and not plan.replace:
-            if plan.if_not_exists:
-                return self._cache(
-                    QueryResult.status(
-                        f"{plan.name} already exists, statement succeeded.", statement_type=StatementType.DDL
-                    )
-                )
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=f"SQL compilation error:\nObject '{plan.name}' already exists.",
-                errno=2002,
-                sqlstate="42710",
-            )
-
-        self._duck.execute_meta(
-            f"""
-            INSERT {"OR REPLACE" if plan.replace else ""} INTO _fs_global._fs_information_schema._fs_file_formats
-            (created_on, name, database_name, schema_name, type, options, comment)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            [now, plan.name, plan.database, plan.schema, plan.format_type, json.dumps(plan.options), plan.comment],
-        )
-        return self._cache(
-            QueryResult.status(f"File format {plan.name} successfully created.", statement_type=StatementType.DDL)
-        )
-
-    def _resolve_stage_storage(self, catalog: str, schema: str, stage_name: str) -> str:
-        fqname = f"{catalog}.{schema}.{stage_name}"
-        if is_table_stage(stage_name):
-            rows = self._duck.execute_raw(self.table_stages.lookup_sql(catalog, schema, stage_name))
+    def _execute_show(self, show_expr: Expr) -> QueryResult:
+        query = self.catalog.build_show_query(show_expr, self._database, self._schema)
+        if query.bind_expr is not None:
+            bound = self.catalog.prepare(query.bind_expr, self._database, self._schema)
+            sql = bound.expression.sql(dialect="duckdb")
+            mat = self._duck.execute_relation(sql, transformed=bound.expression)
         else:
-            rows = self._duck.execute_raw(
-                """
-                SELECT ? AS storage_name
-                FROM _fs_global._fs_information_schema._fs_stages
-                WHERE database_name = ? AND schema_name = ? AND name = ?
-                """,
-                [fqname, catalog, schema, stage_name],
+            mat = self._duck.execute_relation(query.sql, list(query.params) if query.params else None)
+        assert mat is not None
+        table, columns = mat
+        return self._cache(
+            QueryResult(
+                sfqid=str(uuid.uuid4()),
+                statement_type=StatementType.SHOW,
+                columns=columns,
+                table=table,
+                rowcount=table.num_rows,
             )
-        if not rows:
-            raise stage.not_found_error(fqname)
-        return str(rows[0][0])
+        )
 
     def _execute_copy_into(self, expression: exp.Copy, params: list[Any] | dict[Any, Any] | None) -> QueryResult:
         transformed = self._lower_ast(expression)
         assert isinstance(transformed, exp.Copy)
-        enc_db = encode_ident(self._database) if self._database else None
-        enc_schema = encode_ident(self._schema) if self._schema else None
-        bound = self.catalog.prepare(transformed, enc_db, enc_schema)
+        bound = self.catalog.prepare(transformed, self._database, self._schema)
         assert isinstance(bound.expression, exp.Copy) and bound.target is not None
 
         self._begin_implicit_tx_if_needed()
         try:
             result = copy_into(
                 self._duck.raw,
-                enc_db,
-                enc_schema,
+                self._database,
+                self._schema,
                 bound.expression,
-                self.table_stages,
                 self.catalog,
                 bound.target,
                 self.storage,
@@ -768,9 +693,7 @@ class Session:
             self._commit_if_active_for_ddl()
 
         transformed = self._lower_ast(step.expression)
-        enc_db = encode_ident(self._database) if self._database else None
-        enc_schema = encode_ident(self._schema) if self._schema else None
-        bound = self.catalog.prepare(transformed, enc_db, enc_schema)
+        bound = self.catalog.prepare(transformed, self._database, self._schema)
 
         if bound.no_op:
             bound.commit(in_transaction=self._in_transaction)
@@ -844,7 +767,7 @@ class Session:
             return self._cache(QueryResult.dml_counts(counts, statement_type=statement_type))
 
         if step.result_kind == "describe_table":
-            desc_sql = self.catalog.describe_sql(bound, enc_db, enc_schema)
+            desc_sql = self.catalog.describe_sql(bound, self._database, self._schema)
             desc_mat = self._duck.execute_relation(desc_sql)
             assert desc_mat is not None
             table, columns = desc_mat
@@ -871,13 +794,11 @@ class Session:
         )
 
     def _lower_ast(self, expression: Expr) -> Expr:
-        enc_db = encode_ident(self._database) if self._database else None
         return (
             expression.transform(transforms.upper_case_unquoted_identifiers, copy=False)
             .transform(transforms.current_version, copy=False)
             .transform(transforms.current_database_schema, copy=False)
-            .transform(transforms.information_schema_fs, copy=False)
-            .transform(transforms.information_schema_databases, current_schema=self.schema, copy=False)
+            .transform(transforms.information_schema_fs, current_schema=self._schema, copy=False)
             .transform(transforms.drop_schema_cascade, copy=False)
             .transform(transforms.semi_structured_types, copy=False)
             .transform(transforms.try_parse_json, copy=False)
@@ -917,21 +838,6 @@ class Session:
             .transform(transforms.date_trunc_date, copy=False)
             .transform(transforms.dateadd_string_literal_timestamp_cast, copy=False)
             .transform(transforms.datediff_string_literal_timestamp_cast, copy=False)
-            .transform(transforms.show_databases, copy=False)
-            .transform(transforms.show_functions, copy=False)
-            .transform(transforms.show_procedures, copy=False)
-            .transform(transforms.show_parameters, copy=False)
-            .transform(transforms.show_warehouses, copy=False)
-            .transform(lambda e: transforms.show_schemas(e, self.database), copy=False)
-            .transform(lambda e: transforms.show_tables_etc(e, self.database, self.schema), copy=False)
-            .transform(lambda e: transforms.show_columns(e, self.database, self.schema), copy=False)
-            .transform(lambda e: transforms.show_stages(e, self.database, self.schema), copy=False)
-            .transform(lambda e: transforms.show_sequences(e, self.database, self.schema), copy=False)
-            .transform(lambda e: transforms.show_indexes(e, self.database, self._duck.raw), copy=False)
-            .transform(lambda e: transforms.show_keys(e, enc_db, kind="PRIMARY"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, enc_db, kind="UNIQUE"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, enc_db, kind="FOREIGN"), copy=False)
-            .transform(transforms.show_users, copy=False)
             .transform(transforms.haversine, copy=False)
             .transform(transforms.hex_string, copy=False)
             .transform(transforms.sha256, copy=False)

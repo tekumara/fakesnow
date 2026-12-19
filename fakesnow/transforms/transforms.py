@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-from string import Template
 from typing import cast
 
 import snowflake.connector.errors
@@ -9,7 +8,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
-from fakesnow.backend import decode_ident, encode_ident, sql_decode
+from fakesnow.backend import encode_ident, sql_decode
 
 # the version fakesnow reports as the snowflake server version, both from CURRENT_VERSION() and in
 # the login response. clients gate on the major version, eg: flyway won't run below snowflake 3.
@@ -273,115 +272,6 @@ def current_database_schema(expression: Expr) -> Expr:
         if isinstance(expression.parent, exp.Select):
             return exp.Alias(this=decoded, alias=exp.Identifier(this=fn, quoted=True))
         return decoded
-
-    return expression
-
-
-SQL_DESCRIBE_TABLE = Template(
-    f"""
-SELECT
-    column_name AS "name",
-    CASE WHEN data_type = 'NUMBER' THEN 'NUMBER(' || numeric_precision || ',' || numeric_scale || ')'
-         WHEN data_type = 'TEXT' THEN 'VARCHAR(' || coalesce(character_maximum_length,16777216)  || ')'
-         WHEN data_type = 'TIMESTAMP_NTZ' THEN 'TIMESTAMP_NTZ(9)'
-         WHEN data_type = 'TIMESTAMP_TZ' THEN 'TIMESTAMP_TZ(9)'
-         WHEN data_type = 'TIME' THEN 'TIME(9)'
-         WHEN data_type = 'BINARY' THEN 'BINARY(8388608)'
-        ELSE data_type END AS "type",
-    'COLUMN' AS "kind",
-    CASE WHEN is_nullable = 'YES' THEN 'Y' ELSE 'N' END AS "null?",
-    column_default AS "default",
-    CASE WHEN c.pk THEN 'Y' ELSE 'N' END AS "primary key",
-    CASE WHEN c.uq THEN 'Y' ELSE 'N' END AS "unique key",
-    NULL::VARCHAR AS "check",
-    NULL::VARCHAR AS "expression",
-    NULL::VARCHAR AS "comment",
-    NULL::VARCHAR AS "policy name",
-    NULL::JSON AS "privacy domain",
-FROM ${{source}}
-LEFT JOIN (
-    SELECT
-        {sql_decode("col")} AS col,
-        bool_or(constraint_type = 'PRIMARY KEY') AS pk,
-        bool_or(constraint_type = 'UNIQUE') AS uq
-    FROM duckdb_constraints(), UNNEST(constraint_column_names) AS u(col)
-    WHERE database_name = ${{constraint_catalog}}
-      AND schema_name = ${{constraint_schema}}
-      AND table_name = ${{constraint_table}}
-      AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
-    GROUP BY col
-) c ON c.col = column_name
-WHERE table_catalog = ${{catalog}} AND table_schema = ${{schema}} AND table_name = ${{table}}
-ORDER BY ordinal_position
-"""
-)
-
-
-def describe_table_sql(
-    catalog: str | None,
-    schema: str | None,
-    table: str,
-    *,
-    source: str = "_fs_information_schema._fs_columns",
-    constraint_target: tuple[str, str, str] | None = None,
-) -> str:
-    c_catalog, c_schema, c_table = constraint_target or (catalog or "", schema or "", table)
-    return SQL_DESCRIBE_TABLE.substitute(
-        source=source,
-        catalog=exp.Literal.string(decode_ident(catalog or "")).sql(dialect="duckdb"),
-        schema=exp.Literal.string(decode_ident(schema or "")).sql(dialect="duckdb"),
-        table=exp.Literal.string(decode_ident(table)).sql(dialect="duckdb"),
-        constraint_catalog=exp.Literal.string(c_catalog).sql(dialect="duckdb"),
-        constraint_schema=exp.Literal.string(c_schema).sql(dialect="duckdb"),
-        constraint_table=exp.Literal.string(c_table).sql(dialect="duckdb"),
-    )
-
-
-SQL_DESCRIBE_INFO_SCHEMA = Template(
-    """
-SELECT
-    column_name AS "name",
-    column_type as "type",
-    'COLUMN' AS "kind",
-    CASE WHEN "null" = 'YES' THEN 'Y' ELSE 'N' END AS "null?",
-    NULL::VARCHAR AS "default",
-    'N' AS "primary key",
-    'N' AS "unique key",
-    NULL::VARCHAR AS "check",
-    NULL::VARCHAR AS "expression",
-    NULL::VARCHAR AS "comment",
-    NULL::VARCHAR AS "policy name",
-    NULL::JSON AS "privacy domain",
-FROM (DESCRIBE ${view})
-"""
-)
-
-
-def describe_table(expression: Expr, current_database: str | None = None, current_schema: str | None = None) -> Expr:
-    """Redirect to the information_schema._fs_columns to match snowflake.
-
-    See https://docs.snowflake.com/en/sql-reference/sql/desc-table
-    """
-
-    if (
-        isinstance(expression, exp.Describe)
-        and (kind := expression.args.get("kind"))
-        and isinstance(kind, str)
-        and kind.upper() in ("TABLE", "VIEW")
-        and (table := expression.find(exp.Table))
-    ):
-        catalog = table.catalog or current_database
-        schema = table.db or current_schema
-
-        if schema == "_FS_INFORMATION_SCHEMA":
-            # describing an information_schema view
-            # (schema already transformed from information_schema -> _fs_information_schema)
-            return sqlglot.parse_one(SQL_DESCRIBE_INFO_SCHEMA.substitute(view=f"{schema}.{table.name}"), read="duckdb")
-
-        return sqlglot.parse_one(
-            describe_table_sql(catalog, schema, table.name),
-            read="duckdb",
-        )
 
     return expression
 
@@ -692,39 +582,16 @@ def indices_to_json_extract(expression: Expr) -> Expr:
     return expression
 
 
-def information_schema_fs(expression: Expr) -> Expr:
-    """Redirects for
-    * _FS_COLUMNS view which has character_maximum_length or character_octet_length.
-    * _FS_TABLES to access additional metadata columns (eg: comment).
-    * _FS_VIEWS to return Snowflake's version instead of duckdb's
-    * _FS_SCHEMATA to return Snowflake's columns (eg: LAST_ALTERED) instead of duckdb's
-    * _FS_LOAD_HISTORY table which duckdb doesn't have.
-    """
-
+def information_schema_fs(expression: Expr, current_schema: str | None = None) -> Expr:
+    """Redirect Snowflake INFORMATION_SCHEMA views to _FS_INFORMATION_SCHEMA._FS_* views."""
     if (
         isinstance(expression, exp.Table)
-        and expression.db == "INFORMATION_SCHEMA"
-        and expression.name in {"COLUMNS", "TABLES", "VIEWS", "SCHEMATA", "LOAD_HISTORY"}
+        and (expression.db == "INFORMATION_SCHEMA" or (not expression.db and current_schema == "INFORMATION_SCHEMA"))
+        and expression.name in {"COLUMNS", "TABLES", "VIEWS", "SCHEMATA", "LOAD_HISTORY", "DATABASES"}
     ):
         expression.set("this", exp.Identifier(this=f"_FS_{expression.name}", quoted=False))
         expression.set("db", exp.Identifier(this="_FS_INFORMATION_SCHEMA", quoted=False))
 
-    return expression
-
-
-def information_schema_databases(
-    expression: Expr,
-    current_schema: str | None = None,
-) -> Expr:
-    if (
-        isinstance(expression, exp.Table)
-        and (expression.db == "INFORMATION_SCHEMA" or (current_schema and current_schema == "INFORMATION_SCHEMA"))
-        and expression.name == "DATABASES"
-    ):
-        return exp.Table(
-            this=exp.Identifier(this="DATABASES", quoted=False),
-            db=exp.Identifier(this="_FS_INFORMATION_SCHEMA", quoted=False),
-        )
     return expression
 
 
