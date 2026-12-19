@@ -258,6 +258,13 @@ def test_object_construct_star_duplicate_key(cur: snowflake.connector.cursor.Sno
     assert (exc.value.errno, exc.value.sqlstate) == (100103, "22000")
 
 
+def test_object_construct_duplicate_key(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute("select object_construct('a', 1, 'a', 2)")
+
+    assert (exc.value.errno, exc.value.sqlstate) == (100103, "22000")
+
+
 def test_to_variant(conn: snowflake.connector.SnowflakeConnection):
     with conn.cursor() as cur:
         cur.execute("SELECT TO_VARIANT('hello')")

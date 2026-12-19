@@ -251,6 +251,8 @@ def translate_duckdb_error(
         message = decode_ident(str(error))
         if "Values were not provided for the following parameters:" in message:
             return snowflake.connector.errors.ProgrammingError(msg=message, errno=2049, sqlstate="42601")
+        if "Map keys must be unique." in message:
+            return snowflake.connector.errors.ProgrammingError(msg=message, errno=100103, sqlstate="22000")
 
     return None
 
