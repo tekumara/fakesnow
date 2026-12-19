@@ -1,6 +1,6 @@
 import sqlglot
 
-from fakesnow.transforms.options import parse_options
+from fakesnow.dialect import parse_options
 
 
 def test_parse_options_converts_parenthesized_value() -> None:

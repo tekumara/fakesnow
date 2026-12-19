@@ -6,17 +6,7 @@ from sqlglot import Expr, exp
 from fakesnow.catalog.show import build_show_query, describe_table_sql
 from fakesnow.catalog.store import TableMetadataStore
 from fakesnow.dialect import parse_one
-from fakesnow.planner import (
-    CreateDatabasePlan,
-    CreateFileFormatPlan,
-    NopPlan,
-    ResultScanPlan,
-    SqlPlan,
-    UseDatabasePlan,
-    UseSchemaPlan,
-    plan_statement,
-)
-from fakesnow.transforms import (
+from fakesnow.lowering import (
     alias_in_join,
     array_agg,
     array_agg_within_group,
@@ -28,23 +18,22 @@ from fakesnow.transforms import (
     dateadd_string_literal_timestamp_cast,
     datediff_string_literal_timestamp_cast,
     drop_schema_cascade,
-    float_to_double,
+    get_to_number_args,
     indices_to_json_extract,
     information_schema_fs,
-    integer_precision,
     json_extract_cased_as_varchar,
     json_extract_cast_as_varchar,
     json_extract_precedence,
+    lower_data_type,
+    numeric_agg_implicit_cast,
     object_agg,
     object_construct,
     random,
     regex_replace,
     regex_substr,
     sample,
-    semi_structured_types,
     sha256,
     split,
-    timestamp_ntz,
     to_date,
     to_decimal,
     to_timestamp,
@@ -54,7 +43,16 @@ from fakesnow.transforms import (
     upper_case_unquoted_identifiers,
     values_columns,
 )
-from fakesnow.transforms.transforms import _get_to_number_args
+from fakesnow.planner import (
+    CreateDatabasePlan,
+    CreateFileFormatPlan,
+    NopPlan,
+    ResultScanPlan,
+    SqlPlan,
+    UseDatabasePlan,
+    UseSchemaPlan,
+    plan_statement,
+)
 
 
 def assert_unique_nodes_with_correct_parents(expression: Expr) -> None:
@@ -454,7 +452,7 @@ def test_extract_comment_on_columns() -> None:
 def test_float_to_double() -> None:
     assert (
         sqlglot.parse_one("create table example (f float, f4 float4, f8 float8, d double, r real)")
-        .transform(float_to_double)
+        .transform(lower_data_type)
         .sql()
         == "CREATE TABLE example (f DOUBLE, f4 DOUBLE, f8 DOUBLE, d DOUBLE, r DOUBLE)"
     )
@@ -525,7 +523,7 @@ def test_integer_precision() -> None:
             """,
             read="snowflake",
         )
-        .transform(integer_precision)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "CREATE TABLE example (XNUMBER82 DECIMAL(8, 2), XNUMBER BIGINT, XDECIMAL BIGINT, XNUMERIC BIGINT, XINT BIGINT, XINTEGER BIGINT, XBIGINT BIGINT, XSMALLINT BIGINT, XTINYINT BIGINT, XBYTEINT BIGINT)"  # noqa: E501
     )
@@ -739,17 +737,17 @@ def test_sample() -> None:
 
 def test_semi_structured_types() -> None:
     assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name object)").transform(semi_structured_types).sql()
+        sqlglot.parse_one("CREATE TABLE table1 (name object)").transform(lower_data_type).sql()
         == "CREATE TABLE table1 (name JSON)"
     )
 
     assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name array)").transform(semi_structured_types).sql(dialect="duckdb")
+        sqlglot.parse_one("CREATE TABLE table1 (name array)").transform(lower_data_type).sql(dialect="duckdb")
         == "CREATE TABLE table1 (name JSON)"
     )
 
     assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name variant)").transform(semi_structured_types).sql()
+        sqlglot.parse_one("CREATE TABLE table1 (name variant)").transform(lower_data_type).sql()
         == "CREATE TABLE table1 (name JSON)"
     )
 
@@ -762,34 +760,34 @@ def test_semi_structured_types_structured() -> None:
         "CREATE TABLE table1 (name OBJECT(a INT, b VARCHAR))",
     ]:
         assert (
-            sqlglot.parse_one(sql, read="snowflake").transform(semi_structured_types).sql(dialect="duckdb")
+            sqlglot.parse_one(sql, read="snowflake").transform(lower_data_type).sql(dialect="duckdb")
             == "CREATE TABLE table1 (name JSON)"
         )
 
     # structured types nested inside a type that isn't itself converted
     assert (
         sqlglot.parse_one("CREATE TABLE table1 (name MAP(VARCHAR, ARRAY(INT)))", read="snowflake")
-        .transform(semi_structured_types)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "CREATE TABLE table1 (name MAP(TEXT, JSON))"
     )
 
     assert (
         sqlglot.parse_one("CREATE TABLE table1 (name OBJECT(a INT NOT NULL) NOT NULL)", read="snowflake")
-        .transform(semi_structured_types)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "CREATE TABLE table1 (name JSON NOT NULL)"
     )
 
     assert (
         sqlglot.parse_one("SELECT col::ARRAY(VARCHAR)", read="snowflake")
-        .transform(semi_structured_types)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "SELECT CAST(col AS JSON)"
     )
     assert (
         sqlglot.parse_one("SELECT col::OBJECT(a INT)", read="snowflake")
-        .transform(semi_structured_types)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "SELECT CAST(col AS JSON)"
     )
@@ -855,7 +853,7 @@ def test_tag() -> None:
 def test_timestamp_ntz_ns() -> None:
     assert (
         sqlglot.parse_one("CREATE TABLE table1(ts TIMESTAMP_NTZ(9))", read="snowflake")
-        .transform(timestamp_ntz)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "CREATE TABLE table1 (ts TIMESTAMP)"
     )
@@ -934,18 +932,18 @@ def test__get_to_number_args() -> None:
     default_scale = exp.Literal(this="0", is_string=False)
 
     # SQLGlot normalizes omitted TO_NUMBER precision/scale arguments to Snowflake's
-    # defaults, so _get_to_number_args sees 38/0 even when they are not explicit.
+    # defaults, so get_to_number_args sees 38/0 even when they are not explicit.
     e = sqlglot.parse_one("to_number('100')", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (None, default_precision, default_scale)
+    assert get_to_number_args(e) == (None, default_precision, default_scale)
 
     e = sqlglot.parse_one("to_number('100', 10)", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (None, exp.Literal(this="10", is_string=False), default_scale)
+    assert get_to_number_args(e) == (None, exp.Literal(this="10", is_string=False), default_scale)
 
     e = sqlglot.parse_one("to_number('100', 10,2)", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (
+    assert get_to_number_args(e) == (
         None,
         exp.Literal(this="10", is_string=False),
         exp.Literal(this="2", is_string=False),
@@ -953,11 +951,11 @@ def test__get_to_number_args() -> None:
 
     e = sqlglot.parse_one("to_number('100', 'TM9')", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (exp.Literal(this="TM9", is_string=True), default_precision, default_scale)
+    assert get_to_number_args(e) == (exp.Literal(this="TM9", is_string=True), default_precision, default_scale)
 
     e = sqlglot.parse_one("to_number('100', 'TM9', 10)", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (
+    assert get_to_number_args(e) == (
         exp.Literal(this="TM9", is_string=True),
         exp.Literal(this="10", is_string=False),
         default_scale,
@@ -965,7 +963,7 @@ def test__get_to_number_args() -> None:
 
     e = sqlglot.parse_one("to_number('100', 'TM9', 10, 2)", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (
+    assert get_to_number_args(e) == (
         exp.Literal(this="TM9", is_string=True),
         exp.Literal(this="10", is_string=False),
         exp.Literal(this="2", is_string=False),
@@ -1206,8 +1204,6 @@ def test_result_scan() -> None:
 
 
 def test_numeric_agg_implicit_cast() -> None:
-    from fakesnow.transforms.transforms import numeric_agg_implicit_cast
-
     # Cast SUM(amount) with column name preserved
     assert (
         sqlglot.parse_one("SELECT SUM(amount) FROM t").transform(numeric_agg_implicit_cast).sql()

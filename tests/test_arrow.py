@@ -7,9 +7,9 @@ import pandas as pd
 import pyarrow as pa
 import pytz
 
+from fakesnow.backend import describe_rows_to_columns
 from fakesnow.types import Column
 from fakesnow.wire.codec import (
-    describe_rows_to_columns,
     timestamp_to_sf_struct,
     to_arrow_ipc,
     to_sf_arrow,

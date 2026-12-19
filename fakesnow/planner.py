@@ -14,10 +14,8 @@ from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import traverse_scope
 
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, is_show_statement, parts_from_var
-from fakesnow.dialect import statement_type_of
-from fakesnow.transforms.ddl import alter_table_add_multiple_columns, create_table_autoincrement
-from fakesnow.transforms.options import parse_options
-from fakesnow.transforms.transforms import insert_overwrite
+from fakesnow.dialect import parse_options, statement_type_of
+from fakesnow.lowering import expand_statements
 from fakesnow.types import StatementType
 
 Params = Sequence[Any] | dict[Any, Any] | None
@@ -805,19 +803,6 @@ def _build_sql_step(
     return SqlStep(expression=statement, is_ddl=is_ddl, is_dml=is_dml, result_kind="rows", seed=seed)
 
 
-def _explode_statements(expression: Expr) -> list[Expr]:
-    auto_seq = create_table_autoincrement(expression)
-    if len(auto_seq) > 1:
-        return auto_seq
-    alter_cols = alter_table_add_multiple_columns(expression)
-    if len(alter_cols) > 1:
-        return alter_cols
-    overwrite = insert_overwrite(expression)
-    if len(overwrite) > 1:
-        return overwrite
-    return [expression]
-
-
 def plan_statement(
     expression: Expr,
     *,
@@ -944,6 +929,6 @@ def plan_statement(
             current_schema=current_schema,
             has_stripped_col_comments=had_col_comments,
         )
-        for stmt in _explode_statements(stripped_expr)
+        for stmt in expand_statements(stripped_expr)
     )
     return SqlPlan(statement_type=stmt_type, steps=steps, params=binder.remaining())

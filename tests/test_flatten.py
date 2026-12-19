@@ -6,7 +6,7 @@ import snowflake.connector
 import snowflake.connector.cursor
 import sqlglot
 
-from fakesnow.transforms import flatten
+from fakesnow.lowering import flatten
 from tests.matchers import IsResultMetadata
 from tests.utils import strip
 

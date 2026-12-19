@@ -1,9 +1,9 @@
 import sqlglot
 
-from fakesnow.params import index_of_placeholder
+from fakesnow.planner import ParamBinder
 
 
-def test_index_of_placeholder_found():
+def test_param_binder_consumes_by_position():
     expression = sqlglot.parse_one(
         """COPY INTO identifier(?)
             FROM (SELECT id FROM ?)
@@ -14,6 +14,9 @@ def test_index_of_placeholder_found():
     from_ph = expression.args["files"][0].this.args.get("from_").this.this
     on_error_ph = expression.args["params"][0].expression
 
-    assert index_of_placeholder(expression, identifier_ph) == 0
-    assert index_of_placeholder(expression, from_ph) == 1
-    assert index_of_placeholder(expression, on_error_ph) == 2
+    binder = ParamBinder(expression, ["tbl", "@stage", "ABORT_STATEMENT"])
+    assert binder.consume(identifier_ph) == "tbl"
+    assert binder.consume(on_error_ph) == "ABORT_STATEMENT"
+    assert binder.remaining() == ["@stage"]
+    assert binder.consume(from_ph) == "@stage"
+    assert binder.remaining() == []

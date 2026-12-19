@@ -16,8 +16,7 @@ import pyarrow.compute as pc
 from snowflake.connector.constants import FIELD_ID_TO_NAME
 from snowflake.connector.cursor import ResultMetadata
 
-from fakesnow.backend import decode_ident
-from fakesnow.types import Column, SnowflakeType, TypeKind
+from fakesnow.types import Column, TypeKind
 
 _TYPE_CODE_BY_NAME = {name.lower(): code for code, name in FIELD_ID_TO_NAME.items()}
 _UNITS_PER_SECOND = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
@@ -92,14 +91,6 @@ def columns_to_result_metadata(columns: Iterable[Column]) -> list[ResultMetadata
         )
         for col in columns
     ]
-
-
-def describe_rows_to_columns(describe_results: Sequence[Any]) -> tuple[Column, ...]:
-    """Convert DuckDB DESCRIBE output rows into canonical Columns."""
-    return tuple(
-        Column(decode_ident(name), SnowflakeType.from_duckdb(type_))
-        for name, type_, _null, _key, _default, _extra in describe_results
-    )
 
 
 def to_sf_schema(schema: pa.Schema, columns: Sequence[Column]) -> pa.Schema:

@@ -11,6 +11,10 @@ from typing import Any, Literal
 
 import pyarrow as pa
 
+# Snowflake server version reported by CURRENT_VERSION() and in login responses.
+# Clients gate on the major version (e.g. flyway refuses versions below Snowflake 3).
+SERVER_VERSION = "10.0.0"
+
 # Snowflake default column lengths and precisions.
 DEFAULT_VARCHAR_LENGTH = 16777216
 DEFAULT_BINARY_LENGTH = 8388608

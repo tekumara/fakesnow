@@ -23,8 +23,7 @@ from starlette.routing import Route
 
 from fakesnow.engine import FakeSnow, Session
 from fakesnow.storage import StageStorage
-from fakesnow.transforms import SERVER_VERSION
-from fakesnow.types import DescribeResult, QueryResult, StatementType, UploadSpec
+from fakesnow.types import SERVER_VERSION, DescribeResult, QueryResult, StatementType, UploadSpec
 from fakesnow.wire.codec import (
     columns_to_connector_rowtype,
     from_binding,

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import datetime
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from glob import escape as glob_escape
@@ -16,15 +15,13 @@ from sqlglot import Expr, exp
 import fakesnow.backend as backend
 from fakesnow.backend import decode_ident, encode_ident
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, LoadHistoryRecord
-from fakesnow.params import MutableParams, pop_qmark_param
+from fakesnow.dialect import parse_options
+from fakesnow.planner import ParamBinder, Params
 from fakesnow.storage import StageStorage
-from fakesnow.transforms.options import parse_options
 from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
 
 if TYPE_CHECKING:
     from fakesnow.catalog import Catalog, ResolvedTable
-
-Params = Sequence[Any] | dict[Any, Any]
 
 
 _COPY_RESULT_COLUMNS = (
@@ -49,9 +46,11 @@ def copy_into(
     catalog: Catalog,
     target: ResolvedTable,
     storage: StageStorage,
-    params: MutableParams | None = None,
+    params: Params = None,
 ) -> QueryResult:
-    cparams = _params(expr, params, catalog=catalog, current_database=current_database, current_schema=current_schema)
+    binder = ParamBinder(expr, params)
+    cparams = _params(expr, binder, catalog=catalog, current_database=current_database, current_schema=current_schema)
+    remaining_params = binder.remaining()
 
     from_source = _from_source(expr)
     source = (
@@ -103,8 +102,8 @@ def copy_into(
                 first_error_message = "File was loaded before."
             else:
                 sql = i.sql(dialect="duckdb")
-                backend.log_sql(sql, params)
-                duck_conn.execute(sql, params)
+                backend.log_sql(sql, remaining_params)
+                duck_conn.execute(sql, remaining_params)
                 (affected_count,) = duck_conn.fetchall()[0]
                 status = "LOADED"
                 error_limit = 1
@@ -173,7 +172,7 @@ def _describe_table(target: ResolvedTable, duck_conn: DuckDBPyConnection) -> lis
 
 def _params(
     expr: exp.Copy,
-    params: MutableParams | None = None,
+    binder: ParamBinder | None = None,
     catalog: Catalog | None = None,
     current_database: str | None = None,
     current_schema: str | None = None,
@@ -222,7 +221,8 @@ def _params(
             if isinstance(param.expression, (exp.Var, exp.Literal)):
                 on_error = param.expression.name.upper()
             elif isinstance(param.expression, exp.Placeholder):
-                on_error = pop_qmark_param(params, expr, param.expression)
+                assert binder is not None
+                on_error = binder.consume(param.expression)
             else:
                 raise NotImplementedError(f"{param.expression.__class__=}")
 

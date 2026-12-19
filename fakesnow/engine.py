@@ -18,11 +18,11 @@ from sqlglot import Expr, exp
 from sqlglot.errors import ParseError
 
 import fakesnow.backend as backend
-import fakesnow.transforms as transforms
-from fakesnow.backend import DuckDBInstance, DuckDBSession, encode_ident
+from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns, encode_ident
 from fakesnow.catalog import Catalog, global_init_sql, per_db_init_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, statement_type_of, syntax_error
+from fakesnow.lowering import expand_create_table_as, lower_ast
 from fakesnow.planner import (
     CopyIntoPlan,
     CreateDatabasePlan,
@@ -48,7 +48,6 @@ from fakesnow.planner import (
 )
 from fakesnow.storage import StageStorage
 from fakesnow.types import Column, DescribeResult, Ident, QueryResult, SnowflakeType, StatementType, UploadSpec
-from fakesnow.wire.codec import describe_rows_to_columns
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -658,7 +657,7 @@ class Session:
         )
 
     def _execute_copy_into(self, expression: exp.Copy, params: list[Any] | dict[Any, Any] | None) -> QueryResult:
-        transformed = self._lower_ast(expression)
+        transformed = lower_ast(expression, current_schema=self._schema)
         assert isinstance(transformed, exp.Copy)
         bound = self.catalog.prepare(transformed, self._database, self._schema)
         assert isinstance(bound.expression, exp.Copy) and bound.target is not None
@@ -692,14 +691,17 @@ class Session:
         if step.is_ddl:
             self._commit_if_active_for_ddl()
 
-        transformed = self._lower_ast(step.expression)
+        transformed = lower_ast(step.expression, current_schema=self._schema)
         bound = self.catalog.prepare(transformed, self._database, self._schema)
 
         if bound.no_op:
             bound.commit(in_transaction=self._in_transaction)
             return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
 
-        transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck.raw), copy=False)
+        transformed = expand_create_table_as(
+            bound.expression,
+            lambda select: [str(row[0]) for row in self._duck.execute_raw(f"DESCRIBE {select}")],
+        )
         sql = transformed.sql(dialect="duckdb")
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))
@@ -791,59 +793,6 @@ class Session:
                 table=table,
                 rowcount=table.num_rows,
             )
-        )
-
-    def _lower_ast(self, expression: Expr) -> Expr:
-        return (
-            expression.transform(transforms.upper_case_unquoted_identifiers, copy=False)
-            .transform(transforms.current_version, copy=False)
-            .transform(transforms.current_database_schema, copy=False)
-            .transform(transforms.information_schema_fs, current_schema=self._schema, copy=False)
-            .transform(transforms.drop_schema_cascade, copy=False)
-            .transform(transforms.semi_structured_types, copy=False)
-            .transform(transforms.try_parse_json, copy=False)
-            .transform(transforms.split, copy=False)
-            # NOTE: trim_cast_varchar must be before json_extract_cast_as_varchar
-            .transform(transforms.trim_cast_varchar, copy=False)
-            # indices_to_json_extract must be before regex_substr
-            .transform(transforms.indices_to_json_extract, copy=False)
-            .transform(transforms.json_extract_cast_as_varchar, copy=False)
-            .transform(transforms.json_extract_cased_as_varchar, copy=False)
-            .transform(transforms.json_extract_precedence, copy=False)
-            .transform(transforms.flatten_value_cast_as_varchar, copy=False)
-            .transform(transforms.flatten, copy=False)
-            .transform(transforms.regex_replace, copy=False)
-            .transform(transforms.regex_substr, copy=False)
-            .transform(transforms.sequence_nextval, copy=False)
-            .transform(transforms.values_columns, copy=False)
-            .transform(transforms.to_date, copy=False)
-            .transform(transforms.to_char_tz_offset, copy=False)
-            .transform(transforms.timestamp_offsets, copy=False)
-            .transform(transforms.to_decimal, copy=False)
-            .transform(transforms.to_timestamp, copy=False)
-            .transform(transforms.to_variant, copy=False)
-            .transform(transforms.object_construct, copy=False)
-            .transform(transforms.timestamp_ntz, copy=False)
-            .transform(transforms.float_to_double, copy=False)
-            .transform(transforms.integer_precision, copy=False)
-            .transform(transforms.sample, copy=False)
-            .transform(transforms.array_size, copy=False)
-            .transform(transforms.random, copy=False)
-            .transform(transforms.array_agg_within_group, copy=False)
-            .transform(transforms.array_agg, copy=False)
-            .transform(transforms.object_agg, copy=False)
-            .transform(transforms.array_construct_etc, copy=False)
-            .transform(transforms.array_flatten, copy=False)
-            .transform(transforms.dateadd_date_cast, copy=False)
-            .transform(transforms.date_trunc_date, copy=False)
-            .transform(transforms.dateadd_string_literal_timestamp_cast, copy=False)
-            .transform(transforms.datediff_string_literal_timestamp_cast, copy=False)
-            .transform(transforms.haversine, copy=False)
-            .transform(transforms.hex_string, copy=False)
-            .transform(transforms.sha256, copy=False)
-            .transform(transforms.create_clone, copy=False)
-            .transform(transforms.alias_in_join, copy=False)
-            .transform(transforms.numeric_agg_implicit_cast, copy=False)
         )
 
 

@@ -1,7 +1,7 @@
 import sqlglot
 
+from fakesnow.lowering import alter_table_add_multiple_columns
 from fakesnow.planner import NopPlan, SqlPlan, plan_statement
-from fakesnow.transforms.ddl import alter_table_add_multiple_columns
 
 
 def _plan(sql: str) -> object:

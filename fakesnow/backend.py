@@ -175,6 +175,14 @@ def materialize_relation(relation: DuckDBPyRelation) -> tuple[pa.Table, tuple[Co
     return table, columns
 
 
+def describe_rows_to_columns(describe_results: Sequence[Any]) -> tuple[Column, ...]:
+    """Convert DuckDB DESCRIBE output rows into canonical Columns."""
+    return tuple(
+        Column(decode_ident(name), SnowflakeType.from_duckdb(type_))
+        for name, type_, _null, _key, _default, _extra in describe_results
+    )
+
+
 def translate_duckdb_error(
     error: Exception,
     *,
