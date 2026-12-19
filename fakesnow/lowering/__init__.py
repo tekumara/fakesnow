@@ -1,4 +1,13 @@
-"""Pure Snowflake -> DuckDB AST lowering pipeline using explicit type-dispatched passes."""
+"""Pure Snowflake -> DuckDB AST lowering pipeline using explicit type-dispatched passes.
+
+Boundary with ``fakesnow.dialect.FakesnowDuckDB.Generator``:
+- Transforms belong here when they must run *before* SQL generation: cross-pass
+  AST rewrites whose output a later pass inspects, rewrites observed by the
+  planner or ``Catalog.prepare()``, transforms requiring session context (e.g.
+  ``current_schema``), or structural/multi-statement expansions.
+- Stateless, local 1-to-1 Snowflake -> DuckDB syntax, type, and leaf-function
+  translations belong in ``FakesnowDuckDB.Generator`` instead.
+"""
 
 from __future__ import annotations
 

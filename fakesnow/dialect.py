@@ -1,4 +1,15 @@
-"""Parse Snowflake SQL with Snowflake-compatible syntax errors, and generate DuckDB SQL."""
+"""Snowflake SQL parser and Fakesnow's DuckDB code-generation backend.
+
+Boundary with ``fakesnow.lowering``:
+- Default here (``FakesnowDuckDB.Generator``) for stateless, local 1-to-1
+  Snowflake -> DuckDB translations (types, leaf functions, syntax/precedence
+  tweaks, identifier PUA encoding) whose output is not inspected by later AST
+  passes or catalog binding.
+- Put transforms in ``fakesnow.lowering`` only when a later AST pass, the
+  planner, or ``Catalog.prepare()`` needs to see the rewritten AST, when the
+  transform needs session context (e.g. ``current_schema``), or when it
+  restructures/expands statements.
+"""
 
 from __future__ import annotations
 
@@ -212,7 +223,7 @@ def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str
 
 
 class FakesnowDuckDB(DuckDB):
-    """DuckDB dialect with Snowflake-compatible codegen and unquoted Snowflake-reserved names."""
+    """Fakesnow's DuckDB codegen dialect (leaf SQL lowering, runtime macros, PUA identifier encoding)."""
 
     class Generator(DuckDB.Generator):
         RESERVED_KEYWORDS = DuckDB.Generator.RESERVED_KEYWORDS - SNOWFLAKE_RESERVED_NAMES
