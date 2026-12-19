@@ -258,6 +258,7 @@ class QueryResult:
     # Populated during the incremental migration until Phase 5 removes AST-side-channel flags.
     transformed: Any = None
     is_batch: bool = False
+    is_put: bool = False
 
     @classmethod
     def from_rows(
@@ -270,6 +271,7 @@ class QueryResult:
         rowcount: int | None = None,
         transformed: Any = None,  # noqa: ANN401
         is_batch: bool = False,
+        is_put: bool = False,
     ) -> QueryResult:
         """Build a QueryResult directly from Python rows without a DuckDB round-trip."""
         col_tuple = tuple(columns)
@@ -284,6 +286,7 @@ class QueryResult:
             rowcount=table.num_rows if rowcount is None else rowcount,
             transformed=transformed,
             is_batch=is_batch,
+            is_put=is_put,
         )
 
     @classmethod
@@ -337,7 +340,7 @@ class UploadSpec:
 
     sfqid: str
     stage_name: str
-    storage_key: str
+    directory: str
     stage_path: str
     source: str
     auto_compress: bool
@@ -349,7 +352,7 @@ class DescribeResult:
 
     sfqid: str | None
     statement_type: StatementType
-    columns: tuple[Column, ...]
+    columns: tuple[Column, ...] | None
     num_binds: int
     array_bind_supported: bool
 

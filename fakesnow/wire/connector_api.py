@@ -16,19 +16,15 @@ from typing import Any
 from urllib.parse import quote
 
 import snowflake.connector.errors
-from sqlglot import Expr, exp
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from fakesnow.cursor import FakeSnowflakeCursor
-from fakesnow.dialect import parse_one, statement_type_of
-from fakesnow.fakes import FakeSnowflakeConnection
-from fakesnow.instance import FakeSnow
+from fakesnow.engine import FakeSnow, Session
 from fakesnow.storage import StageStorage
-from fakesnow.transforms import SERVER_VERSION, stage
-from fakesnow.types import Column, QueryResult, StatementType
+from fakesnow.transforms import SERVER_VERSION
+from fakesnow.types import DescribeResult, QueryResult, StatementType, UploadSpec
 from fakesnow.wire.codec import (
     columns_to_connector_rowtype,
     from_binding,
@@ -70,7 +66,7 @@ def _use_json_results(data: dict[str, Any], session_params: dict[str, Any]) -> b
 
 @dataclass
 class ServerSession:
-    conn: FakeSnowflakeConnection
+    session: Session
     storage: StageStorage
     # JDBC can request upload URLs concurrently on one connection. DuckDB cannot
     # execute multiple statements concurrently on that connection.
@@ -129,7 +125,7 @@ class ConnectorApi:
 
     def close(self) -> None:
         for sess in list(self.sessions.values()):
-            sess.conn.close()
+            sess.session.close()
             if sess.owned_fs is not None:
                 sess.owned_fs.close()
         self.sessions.clear()
@@ -175,11 +171,11 @@ class ConnectorApi:
             fs = self.shared_fs
 
         token = secrets.token_urlsafe(32)
-        conn = fs.connect(database, schema, nop_regexes=nop_regexes, autocommit=autocommit)
-        logger.info(f"Session login database={conn.database!r} schema={conn.schema!r} {nop_regexes=}")
+        eng_session = fs.open_session(database, schema, nop_regexes=nop_regexes, autocommit=autocommit)
+        logger.info(f"Session login database={eng_session.database!r} schema={eng_session.schema!r} {nop_regexes=}")
         self._session_counter += 1
         self.sessions[token] = ServerSession(
-            conn=conn,
+            session=eng_session,
             storage=fs.storage,
             json_results=_use_json_results(body_json["data"], session_params),
             owned_fs=owned_fs,
@@ -204,8 +200,8 @@ class ConnectorApi:
                         {"name": "CLIENT_STAGE_ARRAY_BINDING_THRESHOLD", "value": 0},
                     ],
                     "sessionInfo": {
-                        "databaseName": conn.database,
-                        "schemaName": conn.schema,
+                        "databaseName": eng_session.database,
+                        "schemaName": eng_session.schema,
                     },
                 },
                 "success": True,
@@ -221,7 +217,7 @@ class ConnectorApi:
             return e.response()
 
     async def _query_request(self, request: Request, sess: ServerSession) -> JSONResponse:
-        conn = sess.conn
+        eng_session = sess.session
         body_json = await _read_json_body(request)
         sql_text = body_json["sqlText"]
 
@@ -242,30 +238,22 @@ class ConnectorApi:
             logger.debug(f"Bindings: {batch if batch is not None else params}")
 
         try:
-            expr = parse_one(sql_text)
-            stmt_type = statement_type_of(expr)
-            cur = conn.cursor()
-
-            if (
-                body_json.get("describeOnly")
-                and (described := await run_in_threadpool(cur._describe_only, sql_text)) is not None  # noqa: SLF001
-            ):
-                return self._describe_only_response(sess, cur, described, expr, stmt_type)
+            if body_json.get("describeOnly"):
+                described = await run_in_threadpool(eng_session.describe, sql_text)
+                if described.columns is not None:
+                    return self._describe_only_response(sess, described)
 
             if batch is None:
-                await run_in_threadpool(cur.execute, sql_text, binding_params=params, server=True)
-            else:
-                await run_in_threadpool(cur.executemany, sql_text, batch, server=True)
+                outcome = await run_in_threadpool(eng_session.execute, sql_text, params)
+                if isinstance(outcome, UploadSpec):
+                    return self._upload_response(request, sess.storage, outcome)
+                return self._query_result_response(sess, outcome)
 
-            transformed = cur._last_transformed  # noqa: SLF001
-            assert transformed
-            if put_stage_data := transformed.args.get("put_stage_data"):
-                return self._upload_response(request, sess.storage, put_stage_data)
-
-            sfqid = cur.sfqid
-            assert sfqid
-            cached = conn.results_cache[sfqid]
-            return self._query_result_response(sess, cached)
+            batch_result, _ = await run_in_threadpool(
+                eng_session.execute_batch, sql_text, batch, aggregate_all_dml=True
+            )
+            assert batch_result is not None
+            return self._query_result_response(sess, batch_result)
 
         except snowflake.connector.errors.DatabaseError as e:
             logger.info(f"{sql_text=} {type(e).__name__} {e}")
@@ -322,8 +310,8 @@ class ConnectorApi:
                     "returned": total,
                     "queryId": cached.sfqid,
                     "statementTypeId": int(cached.statement_type),
-                    "finalDatabaseName": sess.conn.database,
-                    "finalSchemaName": sess.conn.schema,
+                    "finalDatabaseName": sess.session.database,
+                    "finalSchemaName": sess.session.schema,
                     **result,
                 },
                 "success": True,
@@ -334,26 +322,26 @@ class ConnectorApi:
         try:
             sess = self._to_session(_to_token(request))
             sfqid = request.path_params["sfqid"]
-            cached = sess.conn.results_cache.get(sfqid)
-            if cached is None or (cached.transformed is not None and cached.transformed.args.get("put_stage_data")):
+            cached = sess.session.get_result(sfqid)
+            if cached is None or cached.is_put:
                 raise ServerError(status_code=404, code="000709", message=f"Statement {sfqid} not found")
             return self._query_result_response(sess, cached)
         except ServerError as e:
             return e.response()
 
     @staticmethod
-    def _upload_response(request: Request, storage: StageStorage, put: stage.PutStage) -> JSONResponse:
+    def _upload_response(request: Request, storage: StageStorage, spec: UploadSpec) -> JSONResponse:
         """Send uploads over HTTP, even if the client and server don't share a filesystem."""
         client, _, version = request.headers.get("User-Agent", "").partition("/")
         major = version.partition(".")[0]
-        if client == "Go" and glob.has_magic(put["source"]):
+        if client == "Go" and glob.has_magic(spec.source):
             raise snowflake.connector.errors.ProgrammingError(
                 msg="Go wildcard PUT is not supported over HTTP; upload files using paths without *, ? or [.",
                 errno=1003,
                 sqlstate="0A000",
             )
         if client == "PythonConnector" and major.isdecimal() and int(major) >= 5:
-            directory = storage.rel_path(put["directory"])
+            directory = storage.rel_path(spec.directory)
             stage_info = {
                 "locationType": "GCS",
                 "location": f"fs_bucket/{storage.bucket_id}/{directory}/",
@@ -362,8 +350,8 @@ class ConnectorApi:
                 "creds": {"GCS_ACCESS_TOKEN": "fakesnow"},
             }
         else:
-            filename = os.path.basename(put["source"])
-            target = os.path.join(put["directory"], filename)
+            filename = os.path.basename(spec.source)
+            target = os.path.join(spec.directory, filename)
             path = quote(storage.rel_path(target))
             signed_headers = quote("host;x-goog-if-generation-match;x-goog-meta-sfc-digest")
             presigned_url = (
@@ -371,7 +359,7 @@ class ConnectorApi:
             )
             stage_info = {
                 "locationType": "GCS",
-                "location": f"{put['stage_name']}/",
+                "location": f"{spec.stage_name}/",
                 "region": "us-east1",
                 "endPoint": None,
                 "creds": {},
@@ -381,9 +369,9 @@ class ConnectorApi:
             {
                 "data": {
                     "stageInfo": stage_info,
-                    "src_locations": [put["source"]],
+                    "src_locations": [spec.source],
                     "parallel": 4,
-                    "autoCompress": put["auto_compress"],
+                    "autoCompress": spec.auto_compress,
                     "sourceCompression": "auto_detect",
                     "overwrite": False,
                     "command": "UPLOAD",
@@ -416,30 +404,25 @@ class ConnectorApi:
         return Response()
 
     @staticmethod
-    def _describe_only_response(
-        sess: ServerSession,
-        cur: FakeSnowflakeCursor,
-        columns: tuple[Column, ...],
-        expr: Expr,
-        stmt_type: StatementType,
-    ) -> JSONResponse:
+    def _describe_only_response(sess: ServerSession, described: DescribeResult) -> JSONResponse:
+        assert described.columns is not None
         result = (
             {"queryResultFormat": "arrow", "rowsetBase64": ""}
-            if stmt_type == StatementType.SELECT and not sess.json_results
+            if described.statement_type == StatementType.SELECT and not sess.json_results
             else {"queryResultFormat": "json", "rowset": []}
         )
         return JSONResponse(
             {
                 "data": {
-                    "rowtype": columns_to_connector_rowtype(columns),
+                    "rowtype": columns_to_connector_rowtype(described.columns),
                     "total": 0,
                     "returned": 0,
-                    "queryId": cur.sfqid,
-                    "statementTypeId": int(stmt_type),
-                    "numberOfBinds": len(list(expr.find_all(exp.Placeholder))),
-                    "arrayBindSupported": stmt_type == StatementType.INSERT,
-                    "finalDatabaseName": sess.conn.database,
-                    "finalSchemaName": sess.conn.schema,
+                    "queryId": described.sfqid,
+                    "statementTypeId": int(described.statement_type),
+                    "numberOfBinds": described.num_binds,
+                    "arrayBindSupported": described.array_bind_supported,
+                    "finalDatabaseName": sess.session.database,
+                    "finalSchemaName": sess.session.schema,
                     **result,
                 },
                 "success": True,
@@ -453,7 +436,7 @@ class ConnectorApi:
 
             if bool(request.query_params.get("delete")):
                 del self.sessions[token]
-                sess.conn.close()
+                sess.session.close()
                 if sess.owned_fs is not None:
                     self._buckets.pop(sess.owned_fs.storage.bucket_id, None)
                     sess.owned_fs.close()
@@ -469,7 +452,7 @@ class ConnectorApi:
             return e.response()
 
         sfqid = request.path_params["sfqid"]
-        if sfqid not in sess.conn.results_cache:
+        if not sess.session.has_result(sfqid):
             return JSONResponse({"data": {"queries": []}, "success": True})
 
         return JSONResponse({"data": {"queries": [{"status": "SUCCESS"}]}, "success": True})

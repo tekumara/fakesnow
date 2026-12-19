@@ -1,52 +1,44 @@
-# ruff: noqa: SLF001
+"""Core protocol-agnostic Snowflake execution engine (FakeSnow instance and Session)."""
+
 from __future__ import annotations
 
-import importlib
 import os
 import re
 import sys
+import threading
 import uuid
-from collections.abc import Callable, Iterator, Sequence
-from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self, cast
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
-import pyarrow
+import pyarrow as pa
 import snowflake.connector.errors
 from duckdb import DuckDBPyConnection, DuckDBPyRelation
-from snowflake.connector.cursor import ResultMetadata
-from snowflake.connector.result_batch import ResultBatch
 from sqlglot import Expr, exp
 from sqlglot.errors import ParseError
 
 import fakesnow.checks as checks
 import fakesnow.expr as expr
+import fakesnow.info_schema as info_schema
+import fakesnow.macros as macros
 import fakesnow.transforms as transforms
 from fakesnow import logger
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, statement_type_of, syntax_error
 from fakesnow.params import MutableParams
-from fakesnow.transforms import stage
+from fakesnow.session_catalog import SessionCatalog
+from fakesnow.storage import StageStorage
+from fakesnow.transforms import show, stage
 from fakesnow.transforms.merge import operations as merge_operations
-from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
-from fakesnow.wire.codec import columns_to_result_metadata, describe_rows_to_columns
+from fakesnow.types import Column, DescribeResult, QueryResult, SnowflakeType, StatementType, UploadSpec
+from fakesnow.variables import Variables
+from fakesnow.wire.codec import describe_rows_to_columns
 
 if TYPE_CHECKING:
-    # don't require pandas at import time
     import pandas as pd
-    from snowflake.connector import SnowflakeConnection
 
-    # avoid circular import
-    from fakesnow.conn import FakeSnowflakeConnection
-
-
-try:  # Connector 5.x
-    _Converter = importlib.import_module("snowflake.connector._internal.binding_converters").ClientSideBindingConverter
-except ModuleNotFoundError as e:  # Connector 4.x
-    if e.name not in {"snowflake.connector._internal", "snowflake.connector._internal.binding_converters"}:
-        raise
-    _Converter = importlib.import_module("snowflake.connector.converter").SnowflakeConverter  # ty: ignore[missing-attribute]
-
+GLOBAL_DATABASE_NAME = "_fs_global"
 
 _STATUS_COLUMNS: tuple[Column, ...] = (Column("status", SnowflakeType.text()),)
 _INSERT_COLUMNS: tuple[Column, ...] = (Column("number of rows inserted", SnowflakeType.fixed()),)
@@ -66,7 +58,6 @@ _PUT_COLUMNS: tuple[Column, ...] = (
     Column("message", SnowflakeType.text()),
 )
 
-# The result columns Snowflake reports when asked to describe a statement without running it.
 _DESCRIBE_COLUMNS: dict[type[Expr], tuple[Column, ...]] = {
     exp.Create: _STATUS_COLUMNS,
     exp.Drop: _STATUS_COLUMNS,
@@ -78,245 +69,447 @@ _DESCRIBE_COLUMNS: dict[type[Expr], tuple[Column, ...]] = {
 }
 
 
-class FakeSnowflakeCursor:
+class FakeSnow:
+    """Owns a shared DuckDB database instance, result cache, and stage storage."""
+
     def __init__(
         self,
-        conn: FakeSnowflakeConnection,
-        duck_conn: DuckDBPyConnection,
-        use_dict_result: bool = False,
+        create_database_on_connect: bool = True,
+        create_schema_on_connect: bool = True,
+        db_path: str | os.PathLike | None = None,
+        nop_regexes: list[str] | None = None,
     ) -> None:
-        """Create a fake snowflake cursor backed by DuckDB.
+        self.create_database_on_connect = create_database_on_connect
+        self.create_schema_on_connect = create_schema_on_connect
+        self.db_path = db_path
+        self.nop_regexes = nop_regexes
 
-        Args:
-            conn (FakeSnowflakeConnection): Used to maintain current database and schema.
-            duck_conn (DuckDBPyConnection): DuckDB connection.
-            use_dict_result (bool, optional): If true rows are returned as dicts otherwise they
-                are returned as tuples. Defaults to False.
-        """
-        self._conn = conn
-        self._duck_conn = duck_conn
-        self._use_dict_result = use_dict_result
-        self._current_result: QueryResult | None = None
-        self._last_transformed = None
-        self._sqlstate = None
-        self._arraysize = 1
-        self._arrow_table = None
-        self._arrow_table_fetch_index = None
-        self._rowcount = None
-        self._sfqid = None
-        self._converter = _Converter()
-        self._prefetch_hook: Callable[[], None] | None = None
+        self.results_cache: dict[str, QueryResult] = {}
+        self.storage = StageStorage()
+        # Connection setup can create shared databases and schemas. Serialize the
+        # existence checks and creation so concurrent connections cannot race.
+        self._connect_lock = threading.Lock()
+        self.duck_conn = duckdb.connect(
+            database=":memory:",
+            config={
+                # Snowflake keeps a transaction active when a statement in it fails, see
+                # https://docs.snowflake.com/en/sql-reference/transactions#failed-statements-within-a-transaction
+                # so like DuckDB 1.x don't abort the transaction on parser, binder or catalog errors.
+                "default_transaction_invalidation_policy": "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE",
+            },
+        )
 
-    def __enter__(self) -> Self:
-        return self
+        # create a "global" database for storing objects which span databases.
+        self.duck_conn.execute(f"ATTACH IF NOT EXISTS ':memory:' AS {GLOBAL_DATABASE_NAME}")
+        # create the info schema extensions, show views, and internal macros
+        self.duck_conn.execute(info_schema.fs_global_creation_sql())
+        self.duck_conn.execute(show.fs_global_creation_sql())
+        self.duck_conn.execute(macros.fs_global_creation_sql())
 
-    def __exit__(
+        # use UTC instead of local time zone for consistent testing
+        self.duck_conn.execute("SET GLOBAL TimeZone = 'UTC'")
+
+    def open_session(
         self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
+        database: str | None = None,
+        schema: str | None = None,
+        *,
+        nop_regexes: list[str] | None = None,
+        autocommit: bool = True,
+    ) -> Session:
+        """Open an isolated session backed by its own DuckDB cursor."""
+        with self._connect_lock:
+            return Session(
+                self.duck_conn.cursor(),
+                self.results_cache,
+                self.storage,
+                database=database,
+                schema=schema,
+                create_database=self.create_database_on_connect,
+                create_schema=self.create_schema_on_connect,
+                db_path=self.db_path,
+                nop_regexes=nop_regexes or self.nop_regexes,
+                autocommit=autocommit,
+            )
+
+    def close(self) -> None:
+        self.duck_conn.close()
+        self.storage.close()
+
+
+class Session:
+    """Protocol-agnostic Snowflake session: owns namespace, transactions, catalog, and SQL execution."""
+
+    def __init__(
+        self,
+        duck_conn: DuckDBPyConnection,
+        results_cache: dict[str, QueryResult],
+        storage: StageStorage,
+        *,
+        database: str | None = None,
+        schema: str | None = None,
+        create_database: bool = True,
+        create_schema: bool = True,
+        db_path: str | os.PathLike | None = None,
+        nop_regexes: list[str] | None = None,
+        autocommit: bool = True,
     ) -> None:
-        pass
+        self._duck_conn = duck_conn
+        self._is_closed = False
+        self._database = database and expr.encode_ident(expr.normalise_ident(database))
+        self._schema = schema and (
+            "_FS_INFORMATION_SCHEMA"
+            if expr.normalise_ident(schema) == "INFORMATION_SCHEMA"
+            else expr.encode_ident(expr.normalise_ident(schema))
+        )
+
+        self.database_set = False
+        self.schema_set = False
+        self.db_path = Path(db_path) if db_path else None
+        self.nop_regexes = nop_regexes
+        self.variables = Variables()
+        self.catalog = SessionCatalog(duck_conn)
+        self.table_stages = stage.TableStages(duck_conn, self.catalog)
+        self.results_cache = results_cache
+        self.storage = storage
+        self._autocommit = autocommit
+        self._in_transaction = False
+
+        # create database if needed
+        if (
+            create_database
+            and self._database
+            and not duck_conn.execute(
+                f"""select * from information_schema.schemata
+                where upper(catalog_name) = '{self._database}'"""
+            ).fetchall()
+        ):
+            if self.db_path:
+                if not os.path.isdir(self.db_path):
+                    raise NotADirectoryError(f"No such directory: '{self.db_path}'. Please ensure db_path exists.")
+                db_file = f"{self.db_path / self._database}.db"
+            else:
+                db_file = ":memory:"
+
+            duck_conn.execute(f"ATTACH DATABASE '{db_file}' AS \"{self._database}\"")
+            self._init_database(self._database)
+
+        # create schema if needed
+        if (
+            create_schema
+            and self._database
+            and self._schema
+            and not duck_conn.execute(
+                f"""select * from information_schema.schemata
+                where upper(catalog_name) = '{self._database}' and upper(schema_name) = '{self._schema}'"""
+            ).fetchall()
+        ):
+            duck_conn.execute(f'CREATE SCHEMA "{self._database}"."{self._schema}"')
+
+        # set database and schema if both exist
+        if (
+            self._database
+            and self._schema
+            and duck_conn.execute(
+                f"""select * from information_schema.schemata
+                where upper(catalog_name) = '{self._database}'
+                  and upper(schema_name) = '{self._schema}'
+                  and schema_name != 'main'"""
+            ).fetchall()
+        ):
+            duck_conn.execute(f"SET schema='{self._database}.{self._schema}'")
+            self.database_set = True
+            self.schema_set = True
+        elif (
+            self._database
+            and duck_conn.execute(
+                f"""select * from information_schema.schemata
+                where upper(catalog_name) = '{self._database}'"""
+            ).fetchall()
+        ):
+            duck_conn.execute(f"SET schema='{self._database}.main'")
+            self.database_set = True
 
     @property
-    def arraysize(self) -> int:
-        return self._arraysize
-
-    @arraysize.setter
-    def arraysize(self, value: int) -> None:
-        self._arraysize = value
-
-    def close(self) -> bool:
-        self._current_result = None
-        self._last_transformed = None
-        return True
-
-    def describe(self, command: str, *args: Any, **kwargs: Any) -> list[ResultMetadata]:
-        """Return the schema of the result without executing the query.
-
-        Takes the same arguments as execute
-
-        Returns:
-            list[ResultMetadata]: _description_
-        """
-
-        describe = f"DESCRIBE {command}"
-        self.execute(describe, *args, **kwargs)
-        return columns_to_result_metadata(describe_rows_to_columns(self.fetchall()))
+    def database(self) -> str | None:
+        return expr.decode_ident(self._database) if self._database else None
 
     @property
-    def description(self) -> list[ResultMetadata] | None:
-        if self._current_result is None:
-            return None
-        return columns_to_result_metadata(self._current_result.columns)
+    def schema(self) -> str | None:
+        if self._schema == "_FS_INFORMATION_SCHEMA":
+            return "INFORMATION_SCHEMA"
+        return expr.decode_ident(self._schema) if self._schema else None
 
-    def _describe_only(self, command: str) -> tuple[Column, ...] | None:
-        """Describe the result columns of command without executing it.
+    @property
+    def autocommit_enabled(self) -> bool:
+        return self._autocommit
 
-        Snowflake does this for describeOnly requests, which clients send before executing a
-        prepared statement, eg: the JDBC driver before a batch insert.
+    @property
+    def _logical_schema(self) -> str | None:
+        return "INFORMATION_SCHEMA" if self._schema == "_FS_INFORMATION_SCHEMA" else self._schema
 
-        Returns None for statements we can only describe by running them.
-        """
+    def set_autocommit(self, mode: bool) -> None:
+        if not self._autocommit:
+            self._duck_conn.commit()
+            self._in_transaction = False
+        self._autocommit = mode
 
+    def commit(self) -> QueryResult:
+        res = self.execute("COMMIT")
+        assert isinstance(res, QueryResult)
+        return res
+
+    def rollback(self) -> QueryResult:
+        res = self.execute("ROLLBACK")
+        assert isinstance(res, QueryResult)
+        return res
+
+    def close(self) -> None:
+        self._duck_conn.close()
+        self._is_closed = True
+
+    def is_closed(self) -> bool:
+        return self._is_closed
+
+    def interrupt(self) -> None:
+        self._duck_conn.interrupt()
+
+    def get_result(self, sfqid: str) -> QueryResult | None:
+        return self.results_cache.get(sfqid)
+
+    def has_result(self, sfqid: str) -> bool:
+        return sfqid in self.results_cache
+
+    def _has_schema(self, database: str, schema: str) -> bool:
+        return bool(
+            self._duck_conn.execute(
+                "SELECT 1 FROM information_schema.schemata WHERE catalog_name = ? AND schema_name = ?",
+                [database, schema],
+            ).fetchone()
+        )
+
+    def _init_database(self, database: str) -> None:
+        if not self._has_schema(database, "_fs_information_schema"):
+            self._duck_conn.execute(f'CREATE SCHEMA "{database}"."PUBLIC"')
+        self._duck_conn.execute(info_schema.per_db_creation_sql(database))
+
+    def _reset_schema(self) -> None:
+        assert self._database is not None
+        has_public = self._has_schema(self._database, "PUBLIC")
+        self._duck_conn.execute(f"SET schema='{self._database}.{'PUBLIC' if has_public else 'main'}'")
+        self._schema = "PUBLIC" if has_public else None
+        self.schema_set = has_public
+
+    def describe(self, command: str) -> DescribeResult:
+        """Describe a statement without executing it when possible (Snowflake describeOnly)."""
         expression = parse_one(command)
+        stmt_type = statement_type_of(expression)
+        num_binds = len(list(expression.find_all(exp.Placeholder)))
+        array_bind_supported = stmt_type == StatementType.INSERT
 
         if cols := _DESCRIBE_COLUMNS.get(type(expression)):
-            self._sfqid = str(uuid.uuid4())
-            return cols
+            return DescribeResult(
+                sfqid=str(uuid.uuid4()),
+                statement_type=stmt_type,
+                columns=cols,
+                num_binds=num_binds,
+                array_bind_supported=array_bind_supported,
+            )
         if isinstance(expression, exp.Merge):
-            self._sfqid = str(uuid.uuid4())
-            return tuple(
+            cols = tuple(
                 Column(f"number of rows {op}", SnowflakeType.fixed())
                 for op, indices in merge_operations(expression).items()
                 if indices
             )
+            return DescribeResult(
+                sfqid=str(uuid.uuid4()),
+                statement_type=stmt_type,
+                columns=cols,
+                num_binds=num_binds,
+                array_bind_supported=array_bind_supported,
+            )
         if isinstance(expression, exp.Select):
-            # a describe request carries no bindings, so replace the placeholders with null to
-            # make the statement runnable. it doesn't change the columns the query returns.
             describe = expression.transform(lambda e: exp.Null() if isinstance(e, exp.Placeholder) else e).sql(
                 dialect="snowflake"
             )
-            self.execute(f"DESCRIBE {describe}")
-            return describe_rows_to_columns(self.fetchall())
-        return None
+            res = self.execute(f"DESCRIBE {describe}")
+            assert isinstance(res, QueryResult)
+            rows = list(zip(*(col.to_pylist() for col in res.table.columns), strict=True))
+            return DescribeResult(
+                sfqid=res.sfqid,
+                statement_type=stmt_type,
+                columns=describe_rows_to_columns(rows),
+                num_binds=num_binds,
+                array_bind_supported=array_bind_supported,
+            )
+        return DescribeResult(
+            sfqid=None,
+            statement_type=stmt_type,
+            columns=None,
+            num_binds=num_binds,
+            array_bind_supported=array_bind_supported,
+        )
+
+    def describe_query(self, command: str, params: Sequence[Any] | dict[Any, Any] | None = None) -> tuple[Column, ...]:
+        """Describe a query's result columns via DESCRIBE (DB-API cursor.describe)."""
+        res = self.execute(f"DESCRIBE {command}", params)
+        assert isinstance(res, QueryResult)
+        rows = list(zip(*(col.to_pylist() for col in res.table.columns), strict=True))
+        return describe_rows_to_columns(rows)
 
     def execute(
         self,
         command: str,
         params: Sequence[Any] | dict[Any, Any] | None = None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> FakeSnowflakeCursor:
+    ) -> QueryResult | UploadSpec:
+        """Execute a single Snowflake SQL statement with already-decoded bindings."""
         try:
-            self._sqlstate = None
-            self._prefetch_hook = None
-
             if os.environ.get("FAKESNOW_DEBUG") == "snowflake":
-                p = params or kwargs.get("binding_params")
-                print(f"{command};params={p}" if p else f"{command};", file=sys.stderr)
+                print(f"{command};params={params}" if params else f"{command};", file=sys.stderr)
 
-            command = self._inline_variables(command)
-            if kwargs.get("binding_params"):
-                # params have come via the server
-                params = kwargs["binding_params"]
-            else:
-                command, params = self._rewrite_with_params(command, params)
+            command = self.variables.inline_variables(command)
+            mutable_params: MutableParams | None = (
+                list(params) if params is not None and not isinstance(params, (list, dict)) else params
+            )
 
-            # convert tuple to mutable list
-            if not isinstance(params, (list, dict)) and params is not None:
-                params = list(params)
-
-            if self._conn.nop_regexes and any(re.match(p, command, re.IGNORECASE) for p in self._conn.nop_regexes):
-                transformed = transforms.SUCCESS_NOP
-                self._execute(transformed, params, statement_type=StatementType.UNKNOWN)
-                return self
+            if self.nop_regexes and any(re.match(p, command, re.IGNORECASE) for p in self.nop_regexes):
+                return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
 
             expression = parse_one(command)
             stmt_type = statement_type_of(expression)
-            self.check_db_and_schema(expression)
+            self._check_db_and_schema(expression)
 
+            last_result: QueryResult | None = None
+            last_transformed: Expr | None = None
             for statement in self._transform_explode(expression):
-                transformed = self._transform(statement, params)
-                # a statement split into several, eg: MERGE, keeps the placeholders in whichever
-                # part reads the source rows. duckdb rejects params for the parts without any.
-                self._execute(
+                transformed = self._transform(statement, mutable_params)
+                last_transformed = transformed
+                last_result = self._execute_transformed(
                     transformed,
-                    params if transformed.find(exp.Placeholder) else None,
+                    mutable_params if transformed.find(exp.Placeholder) else None,
                     statement_type=stmt_type,
                 )
 
-            if not kwargs.get("server") and (put_stage_data := transformed.args.get("put_stage_data")):
-                self._put_file(put_stage_data)
-
-            return self
-        except snowflake.connector.errors.ProgrammingError as e:
-            self._sqlstate = e.sqlstate
-            raise e
+            assert last_result is not None and last_transformed is not None
+            if put_stage_data := last_transformed.args.get("put_stage_data"):
+                return UploadSpec(
+                    sfqid=last_result.sfqid,
+                    stage_name=put_stage_data["stage_name"],
+                    directory=put_stage_data["directory"],
+                    stage_path=put_stage_data["stage_path"],
+                    source=put_stage_data["source"],
+                    auto_compress=put_stage_data["auto_compress"],
+                )
+            return last_result
         except duckdb.InvalidInputException as e:
             message = str(e)
             if "Values were not provided for the following parameters:" not in message:
                 raise
-            error = snowflake.connector.errors.ProgrammingError(msg=message, errno=2049, sqlstate="42601")
-            self._sqlstate = error.sqlstate
-            raise error from None
+            raise snowflake.connector.errors.ProgrammingError(msg=message, errno=2049, sqlstate="42601") from None
         except ParseError as e:
-            error = syntax_error(e)
-            self._sqlstate = error.sqlstate
-            raise error from None
+            raise syntax_error(e) from None
         except NotImplementedError as e:
             msg = f"{e} not implemented. Please raise an issue via https://github.com/tekumara/fakesnow/issues/new"
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=9999, sqlstate="99999") from e
 
-    def execute_async(
+    def execute_batch(
         self,
         command: str,
-        params: Sequence[Any] | dict[Any, Any] | None = None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> FakeSnowflakeCursor:
-        return self.execute(command, params, *args, **kwargs)
+        rows: Sequence[Any],
+        *,
+        aggregate_all_dml: bool = True,
+    ) -> tuple[QueryResult | None, int | None]:
+        """Execute a statement across a sequence of parameter sets.
 
-    def get_results_from_sfqid(self, sfqid: str) -> None:
-        def prefetch() -> None:
-            if not self._restore_result(sfqid):
-                raise snowflake.connector.errors.DatabaseError(
-                    "Cannot retrieve data on the status of this query. "
-                    "No information returned from server for query '{}'"
+        When aggregate_all_dml is True (server array bindings), DML counts are combined into
+        one cached QueryResult. When False (in-process DB-API), only INSERT/MULTI_INSERT are
+        combined into one QueryResult; other DML retains the last statement's result while
+        returning the total affected rowcount separately.
+        """
+        batch_counts: list[int] | None = None
+        affected_count: int | None = None
+        last_result: QueryResult | None = None
+
+        for p in rows:
+            outcome = self.execute(command, p)
+            if isinstance(outcome, UploadSpec):
+                outcome = self.complete_local_put(outcome)
+            last_result = outcome
+
+            if outcome.statement_type.is_dml:
+                affected_count = (affected_count or 0) + outcome.rowcount
+                if aggregate_all_dml or outcome.statement_type in {StatementType.INSERT, StatementType.MULTI_INSERT}:
+                    counts = [int(cast(pa.Scalar, column[0]).as_py()) for column in outcome.table.columns]
+                    batch_counts = (
+                        counts
+                        if batch_counts is None
+                        else [total + count for total, count in zip(batch_counts, counts, strict=True)]
+                    )
+
+        if batch_counts is not None:
+            assert last_result is not None and affected_count is not None
+            table = pa.Table.from_arrays(
+                [
+                    pa.array([count], type=column.type)
+                    for count, column in zip(batch_counts, last_result.table.columns, strict=True)
+                ],
+                schema=last_result.table.schema,
+            )
+            combined = self._cache(
+                QueryResult(
+                    sfqid=last_result.sfqid,
+                    statement_type=last_result.statement_type,
+                    columns=last_result.columns,
+                    table=table,
+                    rowcount=affected_count,
+                    transformed=last_result.transformed,
+                    is_batch=aggregate_all_dml,
                 )
-            self._prefetch_hook = None
+            )
+            return combined, affected_count
 
-        self._prefetch_hook = prefetch
+        return last_result, affected_count
 
-    def _restore_result(self, sfqid: str) -> bool:
-        if (result := self._conn.results_cache.get(sfqid)) is None:
-            return False
-        if result.transformed.args.get("put_stage_data"):
-            raise snowflake.connector.errors.ProgrammingError(msg="Result not found", errno=612, sqlstate="02000")
-        self._use_result(result)
-        return True
-
-    def _use_result(self, result: QueryResult) -> None:
-        self._current_result = result
-        self._arrow_table = result.table
-        self._rowcount = result.rowcount
-        self._last_transformed = result.transformed
-        self._sfqid = result.sfqid
-        self._arrow_table_fetch_index = None
-
-    def _store_result(self, result: QueryResult) -> None:
-        self._conn.results_cache[result.sfqid] = result
-        self._use_result(result)
-
-    def _put_file(self, put_stage_data: stage.PutStage) -> None:
-        uploaded = self._conn.storage.upload_file(
-            put_stage_data["source"],
-            put_stage_data["directory"],
-            auto_compress=put_stage_data["auto_compress"],
-        )
+    def complete_local_put(self, spec: UploadSpec) -> QueryResult:
+        """Perform a local filesystem PUT upload and cache its result (marked as a PUT result)."""
+        uploaded = self.storage.upload_file(spec.source, spec.directory, auto_compress=spec.auto_compress)
         row = tuple(uploaded[col.name] for col in _PUT_COLUMNS)
-        assert self._sfqid and self._last_transformed is not None
-        self._store_result(
+        return self._cache(
             QueryResult.from_rows(
                 _PUT_COLUMNS,
                 (row,),
-                sfqid=self._sfqid,
+                sfqid=spec.sfqid,
                 statement_type=StatementType.UNKNOWN,
-                transformed=self._last_transformed,
+                is_put=True,
             )
         )
 
-    def check_db_and_schema(self, expression: Expr) -> None:
+    def insert_dataframe(self, table_sql: str, escaped_cols: str, df: pd.DataFrame) -> int:
+        """Register a DataFrame on this session's DuckDB connection and insert it into table_sql."""
+        df_view = f"_FS_DF_{uuid.uuid4().hex.upper()}"
+        self._duck_conn.register(df_view, df)
+        try:
+            outcome = self.execute(f"INSERT INTO {table_sql}({escaped_cols}) SELECT * FROM temp.main.{df_view}")
+            assert isinstance(outcome, QueryResult)
+            return outcome.rowcount
+        finally:
+            self._duck_conn.unregister(df_view)
+
+    def _cache(self, result: QueryResult) -> QueryResult:
+        self.results_cache[result.sfqid] = result
+        return result
+
+    def _check_db_and_schema(self, expression: Expr) -> None:
         no_database, no_schema = checks.is_unqualified_table_expression(expression)
 
-        if no_database and not self._conn.database_set:
+        if no_database and not self.database_set:
             cmd = expr.key_command(expression)
             raise snowflake.connector.errors.ProgrammingError(
                 msg=f"Cannot perform {cmd}. This session does not have a current database. Call 'USE DATABASE', or use a qualified name.",  # noqa: E501
                 errno=90105,
                 sqlstate="22000",
             )
-        elif no_schema and not self._conn.schema_set:
+        if no_schema and not self.schema_set:
             cmd = expr.key_command(expression)
             raise snowflake.connector.errors.ProgrammingError(
                 msg=f"Cannot perform {cmd}. This session does not have a current schema. Call 'USE SCHEMA', or use a qualified name.",  # noqa: E501
@@ -329,14 +522,14 @@ class FakeSnowflakeCursor:
             expression.transform(lambda e: transforms.identifier(e, params), copy=False)
             .transform(transforms.upper_case_unquoted_identifiers, copy=False)
             .transform(transforms.alter_session, copy=False)
-            .transform(transforms.update_variables, variables=self._conn.variables, copy=False)
+            .transform(transforms.update_variables, variables=self.variables, copy=False)
             .transform(transforms.current_version, copy=False)
             .transform(transforms.current_database_schema, copy=False)
-            .transform(transforms.set_schema, current_database=self._conn._database, copy=False)
-            .transform(transforms.create_database, db_path=self._conn.db_path, copy=False)
+            .transform(transforms.set_schema, current_database=self._database, copy=False)
+            .transform(transforms.create_database, db_path=self.db_path, copy=False)
             .transform(transforms.extract_comment_on_columns, copy=False)
             .transform(transforms.information_schema_fs, copy=False)
-            .transform(transforms.information_schema_databases, current_schema=self._conn.schema, copy=False)
+            .transform(transforms.information_schema_databases, current_schema=self.schema, copy=False)
             .transform(transforms.drop_schema_cascade, copy=False)
             .transform(transforms.tag, copy=False)
             .transform(transforms.semi_structured_types, copy=False)
@@ -383,16 +576,15 @@ class FakeSnowflakeCursor:
             .transform(transforms.show_procedures, copy=False)
             .transform(transforms.show_parameters, copy=False)
             .transform(transforms.show_warehouses, copy=False)
-            .transform(lambda e: transforms.show_schemas(e, self._conn.database), copy=False)
-            .transform(lambda e: transforms.show_tables_etc(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.show_columns(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.show_stages(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.show_sequences(e, self._conn.database, self._conn.schema), copy=False)
-            .transform(lambda e: transforms.show_indexes(e, self._conn.database, self._duck_conn), copy=False)
-            # TODO collapse into a single show_keys function
-            .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="PRIMARY"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="UNIQUE"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, self._conn._database, kind="FOREIGN"), copy=False)
+            .transform(lambda e: transforms.show_schemas(e, self.database), copy=False)
+            .transform(lambda e: transforms.show_tables_etc(e, self.database, self.schema), copy=False)
+            .transform(lambda e: transforms.show_columns(e, self.database, self.schema), copy=False)
+            .transform(lambda e: transforms.show_stages(e, self.database, self.schema), copy=False)
+            .transform(lambda e: transforms.show_sequences(e, self.database, self.schema), copy=False)
+            .transform(lambda e: transforms.show_indexes(e, self.database, self._duck_conn), copy=False)
+            .transform(lambda e: transforms.show_keys(e, self._database, kind="PRIMARY"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, self._database, kind="UNIQUE"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, self._database, kind="FOREIGN"), copy=False)
             .transform(transforms.show_users, copy=False)
             .transform(transforms.create_user, copy=False)
             .transform(transforms.haversine, copy=False)
@@ -403,26 +595,22 @@ class FakeSnowflakeCursor:
             .transform(transforms.alter_table_strip_cluster_by, copy=False)
             .transform(transforms.numeric_agg_implicit_cast, copy=False)
             .transform(
-                lambda e: transforms.create_stage(e, self._conn.database, self._conn.schema, self._conn.storage),
+                lambda e: transforms.create_stage(e, self.database, self.schema, self.storage),
                 copy=False,
             )
-            .transform(lambda e: transforms.create_file_format(e, self._conn.database, self._conn.schema), copy=False)
+            .transform(lambda e: transforms.create_file_format(e, self.database, self.schema), copy=False)
             .transform(
-                lambda e: transforms.list_stage(e, self._conn.database, self._conn.schema, self._conn.table_stages),
+                lambda e: transforms.list_stage(e, self.database, self.schema, self.table_stages),
                 copy=False,
             )
             .transform(
-                lambda e: transforms.put_stage(
-                    e, self._conn.database, self._conn.schema, params, self._conn.table_stages
-                ),
+                lambda e: transforms.put_stage(e, self.database, self.schema, params, self.table_stages),
                 copy=False,
             )
         )
 
-    def _transform_explode(self, expression: Expr) -> list[Expr]:
-        # Applies transformations that require splitting the expression into multiple expressions
-        # Split transforms have limited support at the moment.
-
+    @staticmethod
+    def _transform_explode(expression: Expr) -> list[Expr]:
         auto_seq_result = transforms.create_table_autoincrement(expression)
         if len(auto_seq_result) > 1:
             return auto_seq_result
@@ -439,22 +627,15 @@ class FakeSnowflakeCursor:
         if len(overwrite_result) > 1:
             return overwrite_result
 
-        # Return original expression if no transform applied
         return [expression]
 
-    def _execute(
+    def _execute_transformed(
         self,
         transformed: Expr,
         params: MutableParams | None = None,
         *,
         statement_type: StatementType = StatementType.UNKNOWN,
-    ) -> None:
-        self._current_result = None
-        self._arrow_table = None
-        self._arrow_table_fetch_index = None
-        self._rowcount = None
-        self._sfqid = None
-
+    ) -> QueryResult:
         cmd = expr.key_command(transformed)
 
         if (
@@ -462,8 +643,6 @@ class FakeSnowflakeCursor:
             and isinstance(transformed, exp.Command)
             and re.search(r"\bMACRO\b", transformed.expression, re.IGNORECASE)
         ):
-            # Snowflake has no CREATE MACRO statement, so it fails as a syntax error rather than
-            # silently creating a DuckDB macro as a side effect.
             raise snowflake.connector.errors.ProgrammingError(
                 msg="SQL compilation error:\nsyntax error line 1 at position 0 unexpected 'AS'.",
                 errno=1003,
@@ -471,17 +650,15 @@ class FakeSnowflakeCursor:
             )
 
         if sfqid := transformed.args.get("result_scan_sfqid"):
-            if (source := self._conn.results_cache.get(sfqid)) is None:
+            if (source := self.results_cache.get(sfqid)) is None:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"Statement {sfqid} not found", errno=709, sqlstate="02000"
                 )
-            if source.transformed.args.get("put_stage_data"):
-                # PUT's result is produced by the client, not stored as a SQL result.
+            if source.is_put:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"Result for query {sfqid} has expired", errno=710, sqlstate="02000"
                 )
-            # RESULT_SCAN is a new SELECT, not a restoration of the original statement.
-            self._store_result(
+            return self._cache(
                 QueryResult(
                     sfqid=str(uuid.uuid4()),
                     statement_type=StatementType.SELECT,
@@ -491,14 +668,7 @@ class FakeSnowflakeCursor:
                     transformed=transformed,
                 )
             )
-            return
 
-        # Snowflake implicitly commits any active transaction before executing DDL statements,
-        # whether the transaction started implicitly (autocommit=False) or via explicit BEGIN.
-        # Commit before temporary-table preparation so catalog lookups do not run inside an
-        # aborted transaction and temp catalog DDL is never rolled back.
-        # see https://docs.snowflake.com/en/sql-reference/transactions#ddl
-        # and https://docs.snowflake.com/en/sql-reference/sql-ddl-summary
         is_ddl = (
             (
                 isinstance(transformed, (exp.Alter, exp.Comment, exp.Create, exp.Drop, exp.TruncateTable))
@@ -507,11 +677,11 @@ class FakeSnowflakeCursor:
             or bool(transformed.args.get("create_stage_name"))
             or bool(transformed.args.get("col_comments"))
         )
-        if is_ddl and (self._conn._in_transaction or not self._conn._autocommit):
+        if is_ddl and (self._in_transaction or not self._autocommit):
             self._duck_conn.commit()
-            self._conn._in_transaction = False
+            self._in_transaction = False
 
-        bound = self._conn.catalog.prepare(transformed, self._conn._database, self._conn._logical_schema)
+        bound = self.catalog.prepare(transformed, self._database, self._logical_schema)
         transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
         cmd = expr.key_command(transformed)
 
@@ -527,44 +697,38 @@ class FakeSnowflakeCursor:
         synthetic_result: QueryResult | None = None
 
         if (
-            not self._conn._autocommit
-            # Start implicit transaction for DML (INSERT, UPDATE, DELETE, MERGE, COPY)
-            # see https://docs.snowflake.com/en/sql-reference/transactions#autocommit
-            # don't treat CREATE STAGE or CREATE FILE FORMAT as DML statements (they're transformed to INSERTs)
+            not self._autocommit
             and isinstance(transformed, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Copy))
             and not transformed.args.get("create_stage_name")
             and not transformed.args.get("create_file_format_name")
-            and not self._conn._in_transaction
+            and not self._in_transaction
         ):
             self._duck_conn.begin()
-            self._conn._in_transaction = True
+            self._in_transaction = True
 
         affected_count = None
-        result: pyarrow.Table | None = None
+        result: pa.Table | None = None
         columns: tuple[Column, ...] | None = None
         try:
             if isinstance(transformed, exp.Copy):
                 assert bound.target is not None
                 synthetic_result = copy_into(
                     self._duck_conn,
-                    self._conn._database,
-                    self._conn._logical_schema,
+                    self._database,
+                    self._logical_schema,
                     transformed,
-                    self._conn.table_stages,
-                    self._conn.catalog,
+                    self.table_stages,
+                    self.catalog,
                     bound.target,
-                    self._conn.storage,
+                    self.storage,
                     params,
                 )
             elif transformed.args.get("create_file_format_name"):
-                # File formats persist without committing the caller's DML. A separate DuckDB
-                # cursor uses an independent transaction, avoiding cross-database writes too.
                 logger.log_sql(sql, params)
                 with self._duck_conn.cursor() as metadata_conn:
                     (affected_count,) = metadata_conn.execute(sql, params).fetchall()[0]
             else:
                 logger.log_sql(sql, params)
-                # a relation returns arrow without the extra copy made by the DB-API result
                 relation = self._duck_conn.sql(sql, params=params)
                 if relation is not None:
                     result, columns = _materialize_relation(relation)
@@ -591,12 +755,10 @@ class FakeSnowflakeCursor:
                 errno, sqlstate = 2043, "02000"
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate) from e
         except duckdb.ResourceInUseException as e:
-            # DuckDB reports a duplicate CREATE DATABASE as an attach conflict.
             raise snowflake.connector.errors.ProgrammingError(
                 msg=expr.decode_ident(e.args[0]), errno=2002, sqlstate="42710"
             ) from e
         except duckdb.CatalogException as e:
-            # minimal processing to make it look like a snowflake exception, message content may differ
             msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
             if transformed.args.get("set_schema") or transformed.args.get("set_database"):
                 errno, sqlstate = 2043, "02000"
@@ -607,7 +769,6 @@ class FakeSnowflakeCursor:
             if "cannot rollback - no transaction is active" in str(
                 e
             ) or "cannot commit - no transaction is active" in str(e):
-                # snowflake doesn't error on rollback or commit outside a tx
                 synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
             else:
                 raise e
@@ -616,15 +777,11 @@ class FakeSnowflakeCursor:
         except duckdb.ParserException as e:
             raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=1003, sqlstate="42000") from e
         except duckdb.ConversionException as e:
-            # a value that can't be cast, eg: a time zone name snowflake wouldn't accept either.
-            # snowflake reports this as an error rather than failing, message content may differ.
             msg = cast(str, e.args[0]).split("\n")[0]
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=100035, sqlstate="22007") from e
         except duckdb.ConstraintException as e:
-            # message content may differ from Snowflake
             msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
             if "NOT NULL constraint failed" in msg:
-                # the connector raises IntegrityError for this vendor code, see VENDOR_CODE_TO_EXCEPTION
                 raise snowflake.connector.errors.IntegrityError(msg=msg, errno=100072, sqlstate="22000") from e
             if "violates primary key constraint" in msg:
                 errno = 200001
@@ -635,29 +792,29 @@ class FakeSnowflakeCursor:
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate="22000") from e
 
         if isinstance(transformed, exp.Transaction):
-            self._conn._in_transaction = True
+            self._in_transaction = True
         elif isinstance(transformed, (exp.Commit, exp.Rollback)):
-            self._conn._in_transaction = False
+            self._in_transaction = False
 
-        bound.commit(in_transaction=self._conn._in_transaction)
+        bound.commit(in_transaction=self._in_transaction)
 
         if set_database := transformed.args.get("set_database"):
-            self._conn._database = set_database
-            self._conn.database_set = True
+            self._database = set_database
+            self.database_set = True
             if not transformed.args.get("set_schema"):
-                self._conn._reset_schema()
+                self._reset_schema()
             synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
         if set_schema := transformed.args.get("set_schema"):
-            self._conn._schema = set_schema
-            self._conn.schema_set = True
+            self._schema = set_schema
+            self.schema_set = True
             synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
         elif (set_autocommit := transformed.args.get("set_autocommit")) is not None:
-            self._conn.autocommit(set_autocommit)
+            self.set_autocommit(set_autocommit)
 
         elif create_db_name := transformed.args.get("create_db_name"):
-            self._conn._init_database(create_db_name)
+            self._init_database(create_db_name)
             synthetic_result = QueryResult.status(
                 f"Database {expr.decode_ident(create_db_name)} successfully created.",
                 statement_type=statement_type,
@@ -707,7 +864,7 @@ class FakeSnowflakeCursor:
                 )
 
         elif transformed.args.get("list_stage_name") or transformed.args.get("put_stage_data"):
-            result_sql = stage.complete_stage_lookup(transformed, _first_row(result), self._conn.storage)
+            result_sql = stage.complete_stage_lookup(transformed, _first_row(result), self.storage)
 
         elif cmd == "INSERT":
             affected_count = _affected_count(result)
@@ -738,9 +895,7 @@ class FakeSnowflakeCursor:
             synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
         elif cmd in {"DESCRIBE TABLE", "DESCRIBE VIEW"}:
-            # DESCRIBE TABLE/VIEW has already been run above to detect and error if the table exists
-            # We now rerun DESCRIBE TABLE/VIEW but transformed with columns to match Snowflake
-            result_sql = self._conn.catalog.describe_sql(bound, self._conn._database, self._conn._logical_schema)
+            result_sql = self.catalog.describe_sql(bound, self._database, self._logical_schema)
 
         elif eid := transformed.find(exp.Identifier, bfs=False):
             raw_ident = bound.target.table if bound.target is not None else eid.name
@@ -748,14 +903,14 @@ class FakeSnowflakeCursor:
             if cmd == "CREATE SCHEMA" and ident:
                 table = transformed.find(exp.Table)
                 assert table and table.db
-                database = table.catalog or self._conn._database
+                database = table.catalog or self._database
                 assert database
                 schema = table.db
                 self._duck_conn.execute(f"SET schema='{database}.{schema}'")
-                self._conn._database = database
-                self._conn.database_set = True
-                self._conn._schema = schema
-                self._conn.schema_set = True
+                self._database = database
+                self.database_set = True
+                self._schema = schema
+                self.schema_set = True
                 synthetic_result = QueryResult.status(
                     f"Schema {ident} successfully created.", statement_type=statement_type, transformed=transformed
                 )
@@ -783,20 +938,17 @@ class FakeSnowflakeCursor:
                     f"{ident} successfully dropped.", statement_type=statement_type, transformed=transformed
                 )
 
-                # if dropping the current database/schema then reset conn metadata
-                if cmd == "DROP DATABASE" and raw_ident == self._conn._database:
-                    self._conn._database = None
-                    self._conn._schema = None
-                    self._conn.database_set = False
-                    self._conn.schema_set = False
+                if cmd == "DROP DATABASE" and raw_ident == self._database:
+                    self._database = None
+                    self._schema = None
+                    self.database_set = False
+                    self.schema_set = False
 
-                elif cmd == "DROP SCHEMA" and self._conn.schema_set:
+                elif cmd == "DROP SCHEMA" and self.schema_set:
                     table = transformed.find(exp.Table)
                     assert table and table.db
-                    if (
-                        table.catalog or self._conn._database
-                    ) == self._conn._database and table.db == self._conn._logical_schema:
-                        self._conn._reset_schema()
+                    if (table.catalog or self._database) == self._database and table.db == self._logical_schema:
+                        self._reset_schema()
         elif (
             cmd == "CREATE"
             and isinstance(transformed, exp.Command)
@@ -810,8 +962,7 @@ class FakeSnowflakeCursor:
             )
 
         if synthetic_result is not None:
-            self._store_result(synthetic_result)
-            return
+            return self._cache(synthetic_result)
 
         if result_sql:
             logger.log_sql(result_sql)
@@ -821,11 +972,9 @@ class FakeSnowflakeCursor:
 
         assert result is not None and columns is not None
         if transformed.args.get("merge_counts"):
-            # a merge returns a count per operation, but snowflake reports their total as the
-            # rows affected, not the single row those counts are in
-            affected_count = int(sum(cast(pyarrow.Scalar, c[0]).as_py() for c in result.columns))
+            affected_count = int(sum(cast(pa.Scalar, c[0]).as_py() for c in result.columns))
         rowcount = affected_count if affected_count is not None else result.num_rows
-        self._store_result(
+        return self._cache(
             QueryResult(
                 sfqid=str(uuid.uuid4()),
                 statement_type=statement_type,
@@ -833,185 +982,12 @@ class FakeSnowflakeCursor:
                 table=result,
                 rowcount=rowcount,
                 transformed=transformed,
+                is_put=bool(transformed.args.get("put_stage_data")),
             )
         )
 
-    def executemany(
-        self,
-        command: str,
-        seqparams: Sequence[Any] | dict[str, Any],
-        **kwargs: Any,
-    ) -> FakeSnowflakeCursor:
-        if isinstance(seqparams, dict):
-            # see https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-api
-            raise NotImplementedError("executemany dict params")
 
-        # Snowflake combines INSERT bindings into one statement. Other embedded DML runs
-        # separately: rowcount is the total, but the query ID belongs to the last execution.
-        batch_counts: list[int] | None = None
-        affected_count: int | None = None
-        for p in seqparams:
-            if kwargs.get("server"):
-                self.execute(command, binding_params=p, **kwargs)
-            else:
-                self.execute(command, p, **kwargs)
-
-            transformed = self._last_transformed
-            if (
-                transformed
-                and (
-                    isinstance(transformed, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.MultitableInserts))
-                    or transformed.args.get("merge_counts")
-                )
-                and not transformed.args.get("create_stage_name")
-                and not transformed.args.get("create_file_format_name")
-            ):
-                assert self._current_result is not None
-                affected_count = (affected_count or 0) + self._current_result.rowcount
-                if kwargs.get("server") or isinstance(transformed, (exp.Insert, exp.MultitableInserts)):
-                    counts = [
-                        int(cast(pyarrow.Scalar, column[0]).as_py()) for column in self._current_result.table.columns
-                    ]
-                    batch_counts = (
-                        counts
-                        if batch_counts is None
-                        else [total + count for total, count in zip(batch_counts, counts, strict=True)]
-                    )
-
-        if batch_counts is not None:
-            assert self._current_result is not None and self._sfqid and affected_count is not None
-            result = self._current_result
-            table = pyarrow.Table.from_arrays(
-                [
-                    pyarrow.array([count], type=column.type)
-                    for count, column in zip(batch_counts, result.table.columns, strict=True)
-                ],
-                schema=result.table.schema,
-            )
-            self._store_result(
-                QueryResult(
-                    sfqid=self._sfqid,
-                    statement_type=result.statement_type,
-                    columns=result.columns,
-                    table=table,
-                    rowcount=affected_count,
-                    transformed=result.transformed,
-                    is_batch=bool(kwargs.get("server")),
-                )
-            )
-        elif affected_count is not None:
-            self._rowcount = affected_count
-
-        return self
-
-    def fetchall(self) -> list[tuple] | list[dict]:
-        if self._prefetch_hook is not None:
-            self._prefetch_hook()
-        if self._arrow_table is None:
-            # mimic snowflake python connector error type
-            raise TypeError("No open result set")
-        return self.fetchmany(self._arrow_table.num_rows)
-
-    def fetch_pandas_all(self, **kwargs: dict[str, Any]) -> pd.DataFrame:
-        if self._prefetch_hook is not None:
-            self._prefetch_hook()
-        if self._arrow_table is None:
-            # mimic snowflake python connector error type
-            raise snowflake.connector.NotSupportedError("No open result set")
-        return self._arrow_table.to_pandas()
-
-    def fetchone(self) -> dict | tuple | None:
-        result = self.fetchmany(1)
-        return result[0] if result else None
-
-    def fetchmany(self, size: int | None = None) -> list[tuple] | list[dict]:
-        # https://peps.python.org/pep-0249/#fetchmany
-        size = size or self._arraysize
-
-        if self._prefetch_hook is not None:
-            self._prefetch_hook()
-        if self._arrow_table is None:
-            # mimic snowflake python connector error type
-            raise TypeError("No open result set")
-        tslice = self._arrow_table.slice(offset=self._arrow_table_fetch_index or 0, length=size)
-
-        if self._arrow_table_fetch_index is None:
-            self._arrow_table_fetch_index = size
-        else:
-            self._arrow_table_fetch_index += size
-
-        return tslice.to_pylist() if self._use_dict_result else list(_iter_arrow_tuples(tslice))
-
-    def get_result_batches(self) -> list[ResultBatch] | None:
-        if self._arrow_table is None:
-            return None
-        return [FakeResultBatch(self._use_dict_result, b) for b in self._arrow_table.to_batches(max_chunksize=1000)]
-
-    @property
-    def rowcount(self) -> int | None:
-        return self._rowcount
-
-    @property
-    def sfqid(self) -> str | None:
-        return self._sfqid
-
-    @property
-    def sqlstate(self) -> str | None:
-        return self._sqlstate
-
-    def _rewrite_with_params(
-        self,
-        command: str,
-        params: Sequence[Any] | dict[Any, Any] | None = None,
-    ) -> tuple[str, Sequence[Any] | dict[Any, Any] | None]:
-        if params and self._conn._paramstyle in ("pyformat", "format"):
-            # handle client-side in the same manner as the snowflake python connector
-
-            def convert(param: Any) -> Any:  # noqa: ANN401
-                return self._converter.quote(self._converter.escape(self._converter.to_snowflake(param)))
-
-            if isinstance(params, dict):
-                params = {k: convert(v) for k, v in params.items()}
-            else:
-                params = tuple(convert(v) for v in params)
-
-            return command % params, None
-
-        return command, params
-
-    def _inline_variables(self, sql: str) -> str:
-        return self._conn.variables.inline_variables(sql)
-
-
-class FakeResultBatch(ResultBatch):
-    def __init__(self, use_dict_result: bool, batch: pyarrow.RecordBatch):
-        self._use_dict_result = use_dict_result
-        self._batch = batch
-
-    def create_iter(
-        self, *args: Any, **kwargs: Any
-    ) -> Iterator[dict | Exception] | Iterator[tuple | Exception] | Iterator[pyarrow.Table] | Iterator[pd.DataFrame]:
-        if self._use_dict_result:
-            return iter(self._batch.to_pylist())
-
-        return _iter_arrow_tuples(self._batch)
-
-    @property
-    def rowcount(self) -> int:
-        return self._batch.num_rows
-
-    def to_pandas(self, *args: Any, **kwargs: Any) -> pd.DataFrame:
-        return self._batch.to_pandas()
-
-    def to_arrow(self, *args: Any, **kwargs: Any) -> pyarrow.Table:
-        raise NotImplementedError()
-
-    def populate_data(self, connection: SnowflakeConnection | None = None, **kwargs: Any) -> Self:
-        raise NotImplementedError()
-
-
-def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tuple[Column, ...]]:
-    # Arrow physical types alone lose DuckDB logical types such as JSON.
+def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pa.Table, tuple[Column, ...]]:
     decoded_names = [expr.decode_ident(col) for col in relation.columns]
     columns = tuple(
         Column(name, SnowflakeType.from_duckdb(str(type_)))
@@ -1023,17 +999,12 @@ def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pyarrow.Table, tu
     return table, columns
 
 
-def _affected_count(table: pyarrow.Table | None) -> int:
+def _affected_count(table: pa.Table | None) -> int:
     assert table is not None
-    return cast(pyarrow.Scalar, table.column(0)[0]).as_py()
+    return cast(pa.Scalar, table.column(0)[0]).as_py()
 
 
-def _first_row(table: pyarrow.Table | None) -> tuple | None:
+def _first_row(table: pa.Table | None) -> tuple | None:
     if table is None or table.num_rows == 0:
         return None
-    return tuple(cast(pyarrow.Scalar, column[0]).as_py() for column in table.columns)
-
-
-def _iter_arrow_tuples(table: pyarrow.Table | pyarrow.RecordBatch) -> Iterator[tuple]:
-    # Read columns positionally; table.to_pylist() builds dicts and drops duplicate column names.
-    return zip(*(column.to_pylist() for column in table.columns), strict=True)
+    return tuple(cast(pa.Scalar, column[0]).as_py() for column in table.columns)

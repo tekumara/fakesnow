@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 
 from starlette.applications import Starlette
 
-from fakesnow.instance import FakeSnow
+from fakesnow.engine import FakeSnow
 from fakesnow.wire.connector_api import ConnectorApi
 from fakesnow.wire.sql_api import SqlApi
 

@@ -11,8 +11,8 @@ from contextlib import contextmanager
 import snowflake.connector
 import snowflake.connector.pandas_tools
 
-import fakesnow.fakes as fakes
-from fakesnow.instance import FakeSnow
+import fakesnow.dbapi as dbapi
+from fakesnow.engine import FakeSnow
 
 
 @contextmanager
@@ -59,8 +59,8 @@ def patch(
     )
 
     fake_fns = {
-        snowflake.connector.connect: fs.connect,
-        snowflake.connector.pandas_tools.write_pandas: fakes.write_pandas,
+        snowflake.connector.connect: lambda *args, **kwargs: dbapi.connect_dbapi(fs, *args, **kwargs),
+        snowflake.connector.pandas_tools.write_pandas: dbapi.write_pandas,
     }
 
     std_targets = ["snowflake.connector.connect", "snowflake.connector.pandas_tools.write_pandas"]

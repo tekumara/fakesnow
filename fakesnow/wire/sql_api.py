@@ -20,8 +20,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from fakesnow.dialect import parse
-from fakesnow.fakes import FakeSnowflakeConnection
-from fakesnow.instance import FakeSnow
+from fakesnow.engine import FakeSnow, Session
+from fakesnow.types import QueryResult
 from fakesnow.wire.codec import columns_to_sql_api_rowtype, from_binding, to_json_rows
 
 logger = logging.getLogger("fakesnow.sql_api")
@@ -40,7 +40,7 @@ class Statement:
     task: asyncio.Task[None] | None = None
     response: dict[str, Any] | None = None
     status_code: int = 202
-    connection: FakeSnowflakeConnection | None = None
+    session: Session | None = None
     cancelled: bool = False
     timed_out: bool = False
 
@@ -60,8 +60,8 @@ class Statement:
 
     def interrupt(self) -> None:
         self.cancelled = True
-        if connection := self.connection:
-            connection._duck_conn.interrupt()  # noqa: SLF001
+        if session := self.session:
+            session.interrupt()
 
 
 class SqlApi:
@@ -228,16 +228,13 @@ class SqlApi:
             )
         if statement.cancelled:
             return {}
-        connection = self.fs.connect(body.get("database"), body.get("schema"))
+        session = self.fs.open_session(body.get("database"), body.get("schema"))
         try:
             if statement.cancelled:
                 return {}
-            statement.connection = connection
-            cursor = connection.cursor()
-            cursor.execute(body["statement"], binding_params=bindings, server=True)
-            sfqid = cursor.sfqid
-            assert sfqid
-            result = connection.results_cache[sfqid]
+            statement.session = session
+            result = session.execute(body["statement"], bindings)
+            assert isinstance(result, QueryResult)
             rows = to_json_rows(result.table, result.columns, nullable)
             partitions = [rows[i : i + PARTITION_ROWS] for i in range(0, len(rows), PARTITION_ROWS)] or [[]]
             partition_info = [{"rowCount": len(part), "uncompressedSize": 0} for part in partitions]
@@ -260,8 +257,8 @@ class SqlApi:
                 partition_info[0]["uncompressedSize"] = size
             return response | {"_partitions": partitions}
         finally:
-            statement.connection = None
-            connection.close()
+            statement.session = None
+            session.close()
 
     async def get(self, request: Request) -> Response:
         if error := self._authorize(request):

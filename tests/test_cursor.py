@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import cast
 
 import pandas as pd
 import pytest
@@ -11,7 +10,6 @@ from dirty_equals import IsUUID
 from pandas.testing import assert_frame_equal
 
 import fakesnow
-from fakesnow.cursor import FakeSnowflakeCursor
 
 
 def test_binding_pyformat(conn: snowflake.connector.SnowflakeConnection):
@@ -140,36 +138,26 @@ def test_execute_string(conn: snowflake.connector.SnowflakeConnection):
 
 
 @pytest.mark.parametrize(
-    ("metadata_statement", "metadata_arg"),
+    "metadata_statement",
     [
-        # these statements add metadata to SUCCESS_NOP
-        ("ALTER TABLE table1 ALTER id COMMENT 'column comment'", "col_comments"),
-        ("ALTER SESSION SET AUTOCOMMIT = FALSE", "set_autocommit"),
+        "ALTER TABLE table1 ALTER id COMMENT 'column comment'",
+        "ALTER SESSION SET AUTOCOMMIT = FALSE",
     ],
 )
-def test_success_nop_metadata_is_not_inherited(metadata_statement: str, metadata_arg: str):
-    custom_args = {"col_comments", "set_autocommit"}
-
+def test_nop_statement_does_not_inherit_session_side_effects(metadata_statement: str):
     with fakesnow.patch(nop_regexes=["^CALL.*"]):
         with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
-            fake_cur = cast(FakeSnowflakeCursor, cur)
-            fake_cur.execute("create table table1 (id int)")
+            cur.execute("create table table1 (id int)")
+            cur.execute(metadata_statement)
 
-            fake_cur.execute(metadata_statement)
-            metadata_result = fake_cur._last_transformed  # noqa: SLF001
-            assert metadata_result is not None
-            assert metadata_arg in metadata_result.args
-
-        with snowflake.connector.connect() as conn, conn.cursor() as cur:
-            # The skipped CALL produces a SUCCESS_NOP which must not inherit metadata from the prior
-            # statement.
+        with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
             cur.execute("call this_procedure_does_not_exist('foo', 'bar);")
             assert cur.fetchall() == [("Statement executed successfully.",)]
-
-            fake_cur = cast(FakeSnowflakeCursor, cur)
-            nop_result = fake_cur._last_transformed  # noqa: SLF001
-            assert nop_result is not None
-            assert custom_args.isdisjoint(nop_result.args)
+            # Autocommit must still be active: an insert followed by rollback stays committed.
+            cur.execute("insert into table1 values (1)")
+            conn.rollback()
+            cur.execute("select id from table1")
+            assert cur.fetchall() == [(1,)]
 
 
 def test_fetchall(conn: snowflake.connector.SnowflakeConnection):
