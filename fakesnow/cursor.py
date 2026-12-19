@@ -26,7 +26,7 @@ import fakesnow.expr as expr
 import fakesnow.transforms as transforms
 from fakesnow import logger
 from fakesnow.copy_into import copy_into
-from fakesnow.dialect import parse_one, syntax_error
+from fakesnow.dialect import FakesnowDuckDB, parse_one, syntax_error
 from fakesnow.params import MutableParams
 from fakesnow.rowtype import ColumnInfo, columns_as_rowtype, describe_as_result_metadata, rowtype_as_result_metadata
 from fakesnow.transforms import stage
@@ -235,6 +235,8 @@ class FakeSnowflakeCursor:
 
             expression = parse_one(command)
             self.check_db_and_schema(expression)
+            # Resolve IDENTIFIER() before exploding (eg: MERGE) so its text stays a name rather than SQL.
+            expression = expression.transform(lambda e: transforms.identifier(e, params), copy=False)
 
             for statement in self._transform_explode(expression):
                 transformed = self._transform(statement, params)
@@ -333,8 +335,7 @@ class FakeSnowflakeCursor:
 
     def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
         return (
-            expression.transform(lambda e: transforms.identifier(e, params), copy=False)
-            .transform(transforms.upper_case_unquoted_identifiers, copy=False)
+            expression.transform(transforms.upper_case_unquoted_identifiers, copy=False)
             .transform(transforms.alter_session, copy=False)
             .transform(transforms.update_variables, variables=self._conn.variables, copy=False)
             .transform(transforms.current_version, copy=False)
@@ -505,7 +506,7 @@ class FakeSnowflakeCursor:
         transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
         cmd = expr.key_command(transformed)
 
-        sql = transformed.sql(dialect="duckdb")
+        sql = transformed.sql(dialect=FakesnowDuckDB)
 
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))
