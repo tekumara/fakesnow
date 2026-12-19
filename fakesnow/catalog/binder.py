@@ -14,7 +14,6 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
-from fakesnow.backend import decode_ident, encode_ident
 from fakesnow.catalog.show import ShowQuery, build_show_query, describe_info_schema_sql, describe_table_sql
 from fakesnow.catalog.store import (
     TEMP_CATALOG,
@@ -35,6 +34,7 @@ from fakesnow.catalog.store import (
     stage_not_found_error,
 )
 from fakesnow.catalog.views import per_db_init_sql
+from fakesnow.dialect import ident_logical
 from fakesnow.storage import StageStorage, is_table_stage
 
 if TYPE_CHECKING:
@@ -57,8 +57,8 @@ class BoundStatement:
 class Catalog(TableMetadataStore):
     """Unified per-session catalog owning all Snowflake namespaces, metadata, stages, formats, users, SHOW & DESCRIBE.
 
-    Public methods take logical (decoded) Snowflake database/schema/object names; DuckDB PUA
-    identifier encoding is handled strictly inside the catalog and backend layers.
+    All methods operate in logical Snowflake identifiers; DuckDB PUA encoding is confined to
+    the DuckDB storage boundary (TableMetadataStore, views, show, backend, FakesnowDuckDB).
     """
 
     def __init__(self, duck_conn: DuckDBPyConnection) -> None:
@@ -76,9 +76,7 @@ class Catalog(TableMetadataStore):
         fqname = f"{database}.{schema}.{stage_name}"
         if is_table_stage(stage_name):
             table_name = stage_name[1:]
-            if temp := self.resolve_qualified_temp(
-                encode_ident(database), encode_ident(schema), encode_ident(table_name)
-            ):
+            if temp := self.resolve_qualified_temp(database, schema, table_name):
                 return f"{self._session_id}.{temp.temp_id}.%"
             if self.permanent_table_exists_exact(database, schema, table_name):
                 return fqname
@@ -104,16 +102,11 @@ class Catalog(TableMetadataStore):
         if is_table_stage(stage_name):
             storage_key = self.resolve_stage_storage(database, schema, stage_name)
             owner = (database, schema, stage_name[1:])
-            decoded_target = (
-                decode_ident(target.database),
-                decode_ident(target.schema),
-                decode_ident(target.table),
-            )
-            if owner != decoded_target:
+            if owner != (target.database, target.schema, target.table):
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=(
                         f"SQL compilation error:\nAccess to the stage area of a table ({owner[2]}) "
-                        f"with the schema of another table ({decoded_target[2]}) is not allowed."
+                        f"with the schema of another table ({target.table}) is not allowed."
                     ),
                     errno=1023,
                     sqlstate="42601",
@@ -157,13 +150,11 @@ class Catalog(TableMetadataStore):
 
         table = bound.expression.find(exp.Table)
         assert table is not None
-        enc_db = encode_ident(current_database) if current_database else None
-        enc_schema = encode_ident(current_schema) if current_schema else None
-        catalog = table.catalog or enc_db
-        schema = table.db or enc_schema
+        catalog = ident_logical(table.args.get("catalog")) or current_database
+        schema = ident_logical(table.args.get("db")) or current_schema
         if schema == "_FS_INFORMATION_SCHEMA":
             return describe_info_schema_sql(schema, table.name)
-        return describe_table_sql(catalog, schema, table.name)
+        return describe_table_sql(catalog, schema, ident_logical(table.this) or table.name)
 
     # --- AST binding & metadata lifecycle ---
 
@@ -177,12 +168,12 @@ class Catalog(TableMetadataStore):
         allow_public_fallback: bool = True,
     ) -> ResolvedTable | None:
         """Resolve a table reference to a live TempTable or PermanentTable (marking PUBLIC fallbacks)."""
-        name = _ident_name(table.this)
+        name = ident_logical(table.this)
         if not name:
             return None
 
-        catalog = _ident_name(table.args.get("catalog"))
-        db = _ident_name(table.args.get("db"))
+        catalog = ident_logical(table.args.get("catalog"))
+        db = ident_logical(table.args.get("db"))
 
         if catalog or db:
             resolved_db = catalog or current_database
@@ -212,13 +203,10 @@ class Catalog(TableMetadataStore):
     def prepare(
         self,
         expression: Expr,
-        logical_database: str | None,
-        logical_schema: str | None,
+        current_database: str | None,
+        current_schema: str | None,
     ) -> BoundStatement:
-        """Bind a normalized (PUA-encoded) Snowflake AST and capture pending metadata effects."""
-        current_database = encode_ident(logical_database) if logical_database else None
-        current_schema = encode_ident(logical_schema) if logical_schema else None
-
+        """Bind a normalized Snowflake AST and capture pending metadata effects."""
         effects: list[Callable[[], None]] = []
         resolved_target: ResolvedTable | None = None
 
@@ -332,9 +320,9 @@ class Catalog(TableMetadataStore):
         # both kinds are recorded and only the standard ones are taken away from duckdb.
         constraints = _extract_constraints(expression, strip=not expression.find(exp.HybridProperty))
 
-        table_name = _ident_name(target.this)
-        db = _ident_name(target.args.get("catalog")) or current_database
-        schema = _ident_name(target.args.get("db")) or current_schema
+        table_name = ident_logical(target.this)
+        db = ident_logical(target.args.get("catalog")) or current_database
+        schema = ident_logical(target.args.get("db")) or current_schema
         if not (db and schema and table_name):
             return None
 
@@ -345,10 +333,7 @@ class Catalog(TableMetadataStore):
             schema_oid = self.schema_oid(db, schema)
             if schema_oid is None:
                 raise snowflake.connector.errors.ProgrammingError(
-                    msg=(
-                        "SQL compilation error:\n"
-                        f"Schema '{decode_ident(db)}.{decode_ident(schema)}' does not exist or not authorized."
-                    ),
+                    msg=f"SQL compilation error:\nSchema '{db}.{schema}' does not exist or not authorized.",
                     errno=2003,
                     sqlstate="42S02",
                 )
@@ -358,10 +343,7 @@ class Catalog(TableMetadataStore):
             if existing is not None:
                 if existing.kind != kind:
                     raise snowflake.connector.errors.ProgrammingError(
-                        msg=(
-                            "SQL compilation error:\n"
-                            f"Object '{decode_ident(table_name)}' already exists as {existing.kind}"
-                        ),
+                        msg=f"SQL compilation error:\nObject '{table_name}' already exists as {existing.kind}",
                         errno=1998,
                         sqlstate="42710",
                     )
@@ -371,7 +353,7 @@ class Catalog(TableMetadataStore):
                     return existing
                 if not replace:
                     raise snowflake.connector.errors.ProgrammingError(
-                        msg=f"SQL compilation error:\nObject '{decode_ident(table_name)}' already exists.",
+                        msg=f"SQL compilation error:\nObject '{table_name}' already exists.",
                         errno=2002,
                         sqlstate="42710",
                     )
@@ -448,8 +430,7 @@ class Catalog(TableMetadataStore):
             raise snowflake.connector.errors.ProgrammingError(
                 msg=(
                     "SQL compilation error:\n"
-                    f"Table '{decode_ident(resolved.database)}.{decode_ident(resolved.schema)}."
-                    f"{decode_ident(resolved.table)}' does not exist or not authorized."
+                    f"Table '{resolved.database}.{resolved.schema}.{resolved.table}' does not exist or not authorized."
                 ),
                 errno=2003,
                 sqlstate="42S02",
@@ -548,7 +529,7 @@ class Catalog(TableMetadataStore):
                 len(actions) == 1
                 and isinstance(actions[0], exp.AlterRename)
                 and isinstance(actions[0].this, exp.Table)
-                and (new_name := _ident_name(actions[0].this.this))
+                and (new_name := ident_logical(actions[0].this.this))
             ):
                 new_target = PermanentTable(resolved.database, resolved.schema, new_name)
                 if new_name != resolved.table:
@@ -561,25 +542,22 @@ class Catalog(TableMetadataStore):
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
             new_tbl = actions[0].this
-            new_name = _ident_name(new_tbl.this)
+            new_name = ident_logical(new_tbl.this)
             if not new_name:
                 return False, resolved
-            new_db = _ident_name(new_tbl.args.get("catalog")) or resolved.database
-            new_schema = _ident_name(new_tbl.args.get("db")) or resolved.schema
+            new_db = ident_logical(new_tbl.args.get("catalog")) or resolved.database
+            new_schema = ident_logical(new_tbl.args.get("db")) or resolved.schema
             new_schema_oid = self.schema_oid(new_db, new_schema)
             if new_schema_oid is None:
                 raise snowflake.connector.errors.ProgrammingError(
-                    msg=(
-                        "SQL compilation error:\n"
-                        f"Schema '{decode_ident(new_db)}.{decode_ident(new_schema)}' does not exist or not authorized."
-                    ),
+                    msg=f"SQL compilation error:\nSchema '{new_db}.{new_schema}' does not exist or not authorized.",
                     errno=2003,
                     sqlstate="42S02",
                 )
             conflict = live.get((new_db, new_schema, new_name))
             if conflict is not None and conflict.temp_id != resolved.temp_id:
                 raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"SQL compilation error:\nObject '{decode_ident(new_name)}' already exists.",
+                    msg=f"SQL compilation error:\nObject '{new_name}' already exists.",
                     errno=2002,
                     sqlstate="42710",
                 )
@@ -668,7 +646,7 @@ class Catalog(TableMetadataStore):
         if table is None:
             return None
         skip_ids.add(id(table))
-        if _ident_name(table.args.get("db")) == "_FS_INFORMATION_SCHEMA":
+        if ident_logical(table.args.get("db")) == "_FS_INFORMATION_SCHEMA":
             return None
 
         resolved = self._resolve_table(table, current_database, current_schema, live)
@@ -755,25 +733,23 @@ class Catalog(TableMetadataStore):
                 _rewrite_table_ref(table, resolved, col_root, allow_alias=True)
 
     def _overlay_info_schema_table(self, table: exp.Table, current_database: str | None) -> bool:
-        name = _ident_name(table.this)
-        if _ident_name(table.args.get("db")) != "_FS_INFORMATION_SCHEMA" or name not in {
+        name = ident_logical(table.this)
+        if ident_logical(table.args.get("db")) != "_FS_INFORMATION_SCHEMA" or name not in {
             "_FS_TABLES",
             "_FS_COLUMNS",
             "_FS_LOAD_HISTORY",
         }:
             return False
-        catalog = _ident_name(table.args.get("catalog")) or current_database
+        catalog = ident_logical(table.args.get("catalog")) or current_database
         if not catalog:
             return True
 
         alias = table.args.get("alias")
         perm_ref = table.copy()
         perm_ref.set("alias", None)
-        catalog_lit = exp.Literal.string(decode_ident(catalog)).sql(dialect="duckdb")
+        catalog_lit = exp.Literal.string(catalog).sql(dialect="duckdb")
         if name == "_FS_LOAD_HISTORY":
-            union_sql = (
-                f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
-                f"UNION ALL "
+            temp_sql = (
                 f"SELECT SCHEMA_NAME, FILE_NAME, TABLE_NAME, LAST_LOAD_TIME, STATUS, "
                 f"ROW_COUNT, ROW_PARSED, FIRST_ERROR_MESSAGE, FIRST_ERROR_LINE_NUMBER, "
                 f"FIRST_ERROR_CHARACTER_POSITION, FIRST_ERROR_COL_NAME, ERROR_COUNT, ERROR_LIMIT "
@@ -782,24 +758,17 @@ class Catalog(TableMetadataStore):
             )
         else:
             temp_view = TEMP_INFO_TABLES_VIEW if name == "_FS_TABLES" else TEMP_INFO_COLUMNS_VIEW
-            union_sql = (
-                f"SELECT * FROM {perm_ref.sql(dialect='duckdb')} "
-                f"UNION ALL "
-                f"SELECT * FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{temp_view} "
-                f"WHERE TABLE_CATALOG = {catalog_lit}"
-            )
+            temp_sql = f"SELECT * FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{temp_view} WHERE TABLE_CATALOG = {catalog_lit}"
         subquery = exp.Subquery(
-            this=sqlglot.parse_one(union_sql, read="duckdb"),
+            this=exp.union(
+                exp.select(exp.Star()).from_(perm_ref),
+                sqlglot.parse_one(temp_sql, read="duckdb"),
+                distinct=False,
+            ),
             alias=alias or exp.TableAlias(this=exp.Identifier(this=name, quoted=False)),
         )
         table.replace(subquery)
         return True
-
-
-def _ident_name(identifier: Expr | None) -> str | None:
-    if not isinstance(identifier, exp.Identifier):
-        return None
-    return identifier.name if identifier.quoted else identifier.name.upper()
 
 
 def _extract_target_table(node: Expr | None) -> exp.Table | None:
@@ -891,14 +860,14 @@ def _rewrite_table_ref(
     allow_alias: bool = False,
 ) -> None:
     if isinstance(resolved, TempTable):
-        orig_catalog = _ident_name(table.args.get("catalog"))
-        orig_db = _ident_name(table.args.get("db"))
+        orig_catalog = ident_logical(table.args.get("catalog"))
+        orig_db = ident_logical(table.args.get("db"))
         alias = table.args.get("alias")
         if allow_alias and alias is None:
             alias = exp.TableAlias(this=exp.Identifier(this=resolved.table, quoted=True))
         _rewrite_to_temp(table, resolved.physical_name, alias=alias if allow_alias else None)
         if allow_alias and col_root is not None:
-            bound_alias = _ident_name(alias.this) if isinstance(alias, exp.TableAlias) else resolved.table
+            bound_alias = ident_logical(alias.this) if isinstance(alias, exp.TableAlias) else resolved.table
             assert bound_alias is not None
             _strip_qualified_column_prefixes(col_root, orig_catalog, orig_db, resolved.table, bound_alias)
     elif resolved.from_public_fallback:
@@ -985,7 +954,7 @@ def _make_column_not_null(column: exp.ColumnDef) -> None:
 
 def _column_name(node: Expr | None) -> str | None:
     """The name of a column in an ALTER action, in the form the catalog records."""
-    return _ident_name(node.this if isinstance(node, exp.Column) else node)
+    return ident_logical(node.this if isinstance(node, exp.Column) else node)
 
 
 def _strip_qualified_column_prefixes(
@@ -1001,11 +970,11 @@ def _strip_qualified_column_prefixes(
     only multi-part qualifiers or colliding scope aliases need rewriting.
     """
     for col in root.find_all(exp.Column):
-        col_table = _ident_name(col.args.get("table"))
+        col_table = ident_logical(col.args.get("table"))
         if col_table != logical_table:
             continue
-        col_db = _ident_name(col.args.get("db"))
-        col_catalog = _ident_name(col.args.get("catalog"))
+        col_db = ident_logical(col.args.get("db"))
+        col_catalog = ident_logical(col.args.get("catalog"))
         if col_db is None and col_catalog is None:
             if bound_alias != logical_table:
                 col.set("table", exp.Identifier(this=bound_alias, quoted=True))

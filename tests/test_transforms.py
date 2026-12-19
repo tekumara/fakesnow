@@ -1,9 +1,10 @@
 import pytest
 import snowflake.connector.errors
 import sqlglot
-from sqlglot import Expr
+from sqlglot import Expr, exp
 
-from fakesnow.dialect import FakesnowDuckDB, parse_one
+from fakesnow.backend import encode_ident
+from fakesnow.dialect import FakesnowDuckDB, parse_one, raw_identifier
 from fakesnow.lowering import (
     alias_in_join,
     create_clone,
@@ -521,9 +522,19 @@ def test_trim_cast_varchar() -> None:
 
 def test_upper_case_unquoted_identifiers() -> None:
     assert (
-        sqlglot.parse_one("select name, name as fname from table1").transform(upper_case_unquoted_identifiers).sql()
-        == "SELECT NAME, NAME AS FNAME FROM TABLE1"
+        sqlglot.parse_one('select name, "lower_col" as fname from "my_table"')
+        .transform(upper_case_unquoted_identifiers)
+        .sql()
+        == 'SELECT NAME, "lower_col" AS FNAME FROM "my_table"'
     )
+
+
+def test_fakesnow_duckdb_encodes_quoted_identifiers_at_codegen() -> None:
+    assert _gen('SELECT "lower_col", UPPER_COL FROM "my_table"') == (
+        f'SELECT "{encode_ident("lower_col")}", UPPER_COL FROM "{encode_ident("my_table")}"'
+    )
+    raw = exp.select(exp.Column(this=raw_identifier("parquet_col", quoted=True)))
+    assert raw.sql(dialect=FakesnowDuckDB) == 'SELECT "parquet_col"'
 
 
 def test_values_columns() -> None:

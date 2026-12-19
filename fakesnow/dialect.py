@@ -13,7 +13,7 @@ from sqlglot.dialects.duckdb import DuckDB
 from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
 
-from fakesnow.backend import sql_decode
+from fakesnow.backend import encode_ident, sql_decode
 from fakesnow.types import SERVER_VERSION, StatementType
 
 _STATEMENT_TYPES: dict[type[Expr], StatementType] = {
@@ -232,11 +232,23 @@ class FakesnowDuckDB(DuckDB):
             exp.JSONExtract: _json_extract_sql,
         }
 
+        def identifier_sql(self, expression: exp.Identifier) -> str:
+            if expression.quoted and not expression.meta.get("raw") and isinstance(expression.this, str):
+                encoded = encode_ident(expression.this)
+                if encoded != expression.this:
+                    expression = expression.copy()
+                    expression.set("this", encoded)
+            return super().identifier_sql(expression)
+
         def dynamicidentifier_sql(self, expression: exp.DynamicIdentifier) -> str:
             this = expression.this
             if this and this.is_string and "expressions" not in expression.args:
                 # IDENTIFIER() holds a name, not SQL, so quote reserved words inside it like DuckDB does.
-                return sqlglot.maybe_parse(this.name).sql(DuckDB)
+                parsed = sqlglot.maybe_parse(this.name)
+                for ident in parsed.find_all(exp.Identifier):
+                    if isinstance(ident.this, str):
+                        ident.set("this", encode_ident(ident.this) if ident.quoted else ident.this.upper())
+                return parsed.sql(DuckDB)
             return super().dynamicidentifier_sql(expression)
 
         def _current_db_schema_sql(self, expression: exp.CurrentDatabase | exp.CurrentSchema) -> str:
@@ -323,7 +335,13 @@ class FakesnowDuckDB(DuckDB):
                 and expression.this.this.upper() == "NEXTVAL"
                 and expression.table
             ):
-                sql = self.func("NEXTVAL", exp.Literal.string(expression.table))
+                table_ident = expression.args.get("table")
+                seq_name = (
+                    encode_ident(expression.table)
+                    if isinstance(table_ident, exp.Identifier) and table_ident.quoted
+                    else expression.table
+                )
+                sql = self.func("NEXTVAL", exp.Literal.string(seq_name))
                 return f"{sql} AS NEXTVAL" if isinstance(expression.parent, exp.Select) else sql
             return super().column_sql(expression)
 
@@ -385,6 +403,20 @@ class FakesnowDuckDB(DuckDB):
                     "REGEXP_REPLACE with additional parameters (eg: <position>, <occurrence>, <parameters>)"
                 )
             return super().regexpreplace_sql(expression)
+
+
+def ident_logical(node: Expr | None) -> str | None:
+    """Return the logical Snowflake name of an Identifier node (case-folded if unquoted)."""
+    if not isinstance(node, exp.Identifier):
+        return None
+    return node.name if node.quoted else node.name.upper()
+
+
+def raw_identifier(name: str, *, quoted: bool | None = None) -> exp.Identifier:
+    """Build a DuckDB Identifier emitted without PUA encoding (e.g. external Parquet columns)."""
+    ident = exp.to_identifier(name, quoted=quoted)
+    ident.meta["raw"] = True
+    return ident
 
 
 def parse(command: str) -> list[Expr | None]:

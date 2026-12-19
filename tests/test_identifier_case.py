@@ -627,3 +627,55 @@ def test_use_database_does_not_bind_to_quoted_lowercase_public(
         cur.execute("USE DATABASE db2")
         assert conn.database == "DB2"
         assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("DB2", None)]
+
+
+def test_quoted_lowercase_sequence_nextval(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE SEQUENCE "my_seq" START = 10 INCREMENT = 2')
+    dcur.execute('SELECT "my_seq".nextval')
+    assert dcur.fetchall() == [{"NEXTVAL": 10}]
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("SELECT my_seq.nextval")
+    assert excinfo.value.errno == 2003
+
+
+def test_quoted_lowercase_ctas_select_star(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "src" ("id" INT, "name" VARCHAR)')
+    dcur.execute("""INSERT INTO "src" VALUES (1, 'Ada')""")
+    dcur.execute('CREATE TABLE "dst" ("a" INT, "b" VARCHAR) AS SELECT * FROM "src"')
+
+    dcur.execute('SELECT "a", "b" FROM "dst"')
+    assert dcur.fetchall() == [{"a": 1, "b": "Ada"}]
+
+
+def test_show_indexes_in_quoted_lowercase_table(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "orders" ("id" INT)')
+    dcur.execute('SHOW INDEXES IN TABLE "orders"')
+    assert dcur.fetchall() == []
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("SHOW INDEXES IN TABLE orders")
+    assert excinfo.value.errno == 2003
+
+
+def test_copy_into_parquet_single_variant_with_lowercase_columns(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute('CREATE TABLE "events" ("payload" VARIANT)')
+    table = pa.table({"event_id": [1], "label": ["click"]})
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        parquet_path = os.path.join(tmpdir, "events.parquet")
+        pq.write_table(table, parquet_path)
+
+        dcur.execute(f"PUT 'file://{parquet_path}' @%\"events\" AUTO_COMPRESS=FALSE")
+        dcur.execute('COPY INTO "events" FROM @%"events" FILE_FORMAT = (TYPE = PARQUET)')
+
+    dcur.execute('SELECT "payload":event_id::INT AS id, "payload":label::VARCHAR AS label FROM "events"')
+    assert dcur.fetchall() == [{"ID": 1, "LABEL": "click"}]

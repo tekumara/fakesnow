@@ -4,22 +4,20 @@ from __future__ import annotations
 
 from sqlglot import Expr, exp
 
-from fakesnow.backend import encode_ident
-
 _INFO_SCHEMA_VIEWS = frozenset({"COLUMNS", "TABLES", "VIEWS", "SCHEMATA", "LOAD_HISTORY", "DATABASES"})
 
 
 def upper_case_unquoted_identifiers(expression: Expr) -> Expr:
-    """Upper-case unquoted identifiers and PUA-encode lowercase letters in quoted identifiers.
+    """Upper-case unquoted identifiers to match Snowflake's case-folding semantics.
 
-    Snowflake resolves unquoted identifiers as upper case and quoted identifiers case-sensitively,
-    while DuckDB resolves all identifiers case-insensitively on ASCII a-z.
+    Snowflake resolves unquoted identifiers as upper case and quoted identifiers case-sensitively.
+    Case-sensitive PUA encoding for quoted identifiers is deferred to FakesnowDuckDB SQL generation.
     """
-    if isinstance(expression, exp.Identifier) and isinstance(expression.this, str):
-        updated = encode_ident(expression.this) if expression.quoted else expression.this.upper()
-        if updated != expression.this:
+    if isinstance(expression, exp.Identifier) and not expression.quoted and isinstance(expression.this, str):
+        upper = expression.this.upper()
+        if upper != expression.this:
             new = expression.copy()
-            new.set("this", updated)
+            new.set("this", upper)
             return new
     return expression
 

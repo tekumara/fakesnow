@@ -297,6 +297,19 @@ class DuckDBSession:
             relation = self.raw.sql(sql, params=params)
             return None if relation is None else materialize_relation(relation)
 
+    def describe_column_names(
+        self,
+        sql: str,
+        params: Sequence[Any] | dict[Any, Any] | None = None,
+        *,
+        transformed: Expr | None = None,
+    ) -> list[str]:
+        """Execute a DESCRIBE query and return decoded logical column names."""
+        mat = self.execute_relation(sql, params, transformed=transformed)
+        assert mat is not None
+        table, _ = mat
+        return [decode_ident(str(col)) for col in table.column(0).to_pylist()]
+
     def has_database(self, logical_db: str) -> bool:
         enc_db = encode_ident(logical_db)
         return bool(

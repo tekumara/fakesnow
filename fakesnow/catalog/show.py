@@ -9,8 +9,9 @@ import snowflake.connector.errors
 import sqlglot
 from sqlglot import Expr, TokenType, exp
 
-from fakesnow.backend import decode_ident, encode_ident, sql_decode
+from fakesnow.backend import encode_ident, sql_decode
 from fakesnow.catalog.store import TableMetadataStore
+from fakesnow.dialect import ident_logical
 
 
 @dataclass(frozen=True)
@@ -45,12 +46,6 @@ def is_show_statement(expression: Expr) -> bool:
     return False
 
 
-def _ident_logical(node: Expr | None) -> str | None:
-    if not isinstance(node, exp.Identifier):
-        return None
-    return node.name if node.quoted else node.name.upper()
-
-
 def _parse_show_scope(
     expression: exp.Show,
     current_database: str | None,
@@ -67,20 +62,20 @@ def _parse_show_scope(
     if scope_kind == "ACCOUNT":
         return None, None, None
     if scope_kind == "DATABASE":
-        catalog = (_ident_logical(table.this) if table else None) or current_database
+        catalog = (ident_logical(table.this) if table else None) or current_database
         return catalog, None, None
     if scope_kind == "SCHEMA" or (table_is_schema and scope_kind == "TABLE"):
         if table:
-            catalog = _ident_logical(table.args.get("db")) or current_database
-            schema = _ident_logical(table.this)
+            catalog = ident_logical(table.args.get("db")) or current_database
+            schema = ident_logical(table.this)
             return catalog, schema, None
         return current_database, current_schema, None
     if allow_table and scope_kind in ("TABLE", "VIEW"):
         if not table:
             raise ValueError(f"SHOW {expression.name} with {scope_kind} scope requires a table")
-        catalog = _ident_logical(table.args.get("catalog")) or current_database
-        schema = _ident_logical(table.args.get("db")) or current_schema
-        return catalog, schema, _ident_logical(table.this)
+        catalog = ident_logical(table.args.get("catalog")) or current_database
+        schema = ident_logical(table.args.get("db")) or current_schema
+        return catalog, schema, ident_logical(table.this)
     if not scope_kind:
         return current_database, (current_schema if default_schema else None), None
 
@@ -284,16 +279,6 @@ def _show_keys(
     return ShowQuery(sql=f"{select_sql}{where_sql}", params=tuple(params))
 
 
-def _encode_table_identifiers(table: exp.Table) -> exp.Table:
-    """Encode identifiers in an un-lowered Table node for DuckDB + Catalog binding."""
-    encoded = table.copy()
-    for ident in encoded.find_all(exp.Identifier):
-        logical = ident.name if ident.quoted else ident.name.upper()
-        ident.set("this", encode_ident(logical))
-        ident.set("quoted", True)
-    return encoded
-
-
 def _show_indexes(
     expression: exp.Show,
     current_database: str | None,
@@ -314,11 +299,11 @@ def _show_indexes(
 
     if scope_kind in ("DATABASE", "SCHEMA") and table_expr is not None:
         if scope_kind == "DATABASE":
-            db_name = None if table_expr.db else _ident_logical(table_expr.this)
+            db_name = None if table_expr.db else ident_logical(table_expr.this)
             ok = bool(db_name and store.show_database_exists(db_name))
         else:
-            db = _ident_logical(table_expr.args.get("db")) or current_database
-            raw_schema = _ident_logical(table_expr.this)
+            db = ident_logical(table_expr.args.get("db")) or current_database
+            raw_schema = ident_logical(table_expr.this)
             schema = "information_schema" if raw_schema == "INFORMATION_SCHEMA" else raw_schema
             ok = bool(not table_expr.catalog and db and schema and store.show_schema_exists(db, schema))
         if not ok:
@@ -337,7 +322,7 @@ def _show_indexes(
     if table is not None:
         select = sqlglot.parse_one(sql, read="duckdb")
         assert isinstance(select, exp.Select)
-        select = select.from_(_encode_table_identifiers(table))
+        select = select.from_(table.copy())
         return ShowQuery(sql="", bind_expr=select)
     return ShowQuery(sql=sql)
 
@@ -440,13 +425,13 @@ def describe_table_sql(
 ) -> str:
     """Build Snowflake-compatible DESCRIBE TABLE/VIEW SQL."""
     if constraint_where is None:
-        c_cat = exp.Literal.string(catalog or "").sql(dialect="duckdb")
-        c_sch = exp.Literal.string(schema or "").sql(dialect="duckdb")
-        c_tbl = exp.Literal.string(table).sql(dialect="duckdb")
+        c_cat = exp.Literal.string(encode_ident(catalog or "")).sql(dialect="duckdb")
+        c_sch = exp.Literal.string(encode_ident(schema or "")).sql(dialect="duckdb")
+        c_tbl = exp.Literal.string(encode_ident(table)).sql(dialect="duckdb")
         constraint_where = f"database_name = {c_cat} AND schema_name = {c_sch} AND table_name = {c_tbl}"
-    cat_lit = exp.Literal.string(decode_ident(catalog or "")).sql(dialect="duckdb")
-    sch_lit = exp.Literal.string(decode_ident(schema or "")).sql(dialect="duckdb")
-    tbl_lit = exp.Literal.string(decode_ident(table)).sql(dialect="duckdb")
+    cat_lit = exp.Literal.string(catalog or "").sql(dialect="duckdb")
+    sch_lit = exp.Literal.string(schema or "").sql(dialect="duckdb")
+    tbl_lit = exp.Literal.string(table).sql(dialect="duckdb")
     return f"""
 SELECT
     column_name AS "name",

@@ -14,7 +14,7 @@ from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import traverse_scope
 
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, is_show_statement, parts_from_var
-from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, parse_options, statement_type_of
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical, parse_options, statement_type_of
 from fakesnow.lowering import expand_statements
 from fakesnow.types import StatementType
 
@@ -320,12 +320,6 @@ def check_db_and_schema(expression: Expr, *, database_set: bool, schema_set: boo
         )
 
 
-def _ident_logical(node: Expr | None) -> str | None:
-    if not isinstance(node, exp.Identifier):
-        return None
-    return node.this if node.quoted else node.this.upper()
-
-
 def _resolve_dynamic_identifiers(expression: Expr, binder: ParamBinder) -> Expr:
     """Resolve Snowflake IDENTIFIER(...) table nodes before further planning."""
 
@@ -359,7 +353,7 @@ def _resolve_dynamic_identifiers(expression: Expr, binder: ParamBinder) -> Expr:
                 parts.append(exp.Identifier(this=p[1:-1], quoted=True))
             elif p.lower() in SNOWFLAKE_RESERVED_NAMES:
                 # Quote reserved names so FakesnowDuckDB leaves only real SQL keywords unquoted;
-                # uppercase first because upper_case_unquoted_identifiers treats quoted lowercase as case-sensitive.
+                # uppercase first because quoted lowercase identifiers are treated as case-sensitive.
                 parts.append(exp.Identifier(this=p.upper(), quoted=True))
             else:
                 parts.append(exp.Identifier(this=p, quoted=False))
@@ -459,7 +453,7 @@ def _plan_use(expression: exp.Use) -> Plan:
         assert isinstance(ident, exp.Identifier)
         return UseDatabasePlan(database=ident.this if ident.quoted else ident.this.upper())
 
-    explicit_db = _ident_logical(expression.this.args.get("db"))
+    explicit_db = ident_logical(expression.this.args.get("db"))
     schema_ident = expression.this.this
     assert isinstance(schema_ident, exp.Identifier)
     if not schema_ident.quoted and schema_ident.this.upper() == "MAIN":
@@ -484,9 +478,9 @@ def _resolve_create_target(
             errno=1003,
             sqlstate="42000",
         )
-    catalog = _ident_logical(table.args.get("catalog")) or current_database
-    schema = _ident_logical(table.args.get("db")) or current_schema
-    name = _ident_logical(ident)
+    catalog = ident_logical(table.args.get("catalog")) or current_database
+    schema = ident_logical(table.args.get("db")) or current_schema
+    name = ident_logical(ident)
     assert catalog and schema and name
     return catalog, schema, name
 
@@ -692,13 +686,13 @@ def _build_sql_step(statement: Expr, *, current_database: str | None) -> SqlStep
         )
 
     if eid := statement.find(exp.Identifier, bfs=False):
-        ident = _ident_logical(eid) or eid.name
+        ident = ident_logical(eid) or eid.name
         table = statement.find(exp.Table)
-        obj_name = (_ident_logical(table.this) if table else None) or ident
+        obj_name = (ident_logical(table.this) if table else None) or ident
         if cmd == "CREATE SCHEMA":
             assert table and table.db
-            db = _ident_logical(table.args.get("catalog")) or current_database
-            schema = _ident_logical(table.args.get("db"))
+            db = ident_logical(table.args.get("catalog")) or current_database
+            schema = ident_logical(table.args.get("db"))
             assert db and schema
             return SqlStep(
                 expression=statement,
@@ -727,8 +721,8 @@ def _build_sql_step(statement: Expr, *, current_database: str | None) -> SqlStep
         if cmd.startswith("DROP"):
             dropped_schema: tuple[str, str] | None = None
             if cmd == "DROP SCHEMA" and table and table.db:
-                db = _ident_logical(table.args.get("catalog")) or current_database
-                sc = _ident_logical(table.args.get("db"))
+                db = ident_logical(table.args.get("catalog")) or current_database
+                sc = ident_logical(table.args.get("db"))
                 if db and sc:
                     dropped_schema = (db, sc)
                     obj_name = sc
@@ -837,7 +831,7 @@ def plan_statement(
         if create_kind == "DATABASE":
             ident = expression.find(exp.Identifier)
             assert ident, f"No identifier in {expression.sql}"
-            logical_db = _ident_logical(ident)
+            logical_db = ident_logical(ident)
             assert logical_db is not None
             return CreateDatabasePlan(database=logical_db, if_not_exists=bool(expression.args.get("exists")))
         if create_kind == "STAGE":

@@ -611,7 +611,7 @@ class Session:
         query = self.catalog.build_show_query(show_expr, self._database, self._schema)
         if query.bind_expr is not None:
             bound = self.catalog.prepare(query.bind_expr, self._database, self._schema)
-            sql = bound.expression.sql(dialect="duckdb")
+            sql = bound.expression.sql(dialect=FakesnowDuckDB)
             mat = self._duck.execute_relation(sql, transformed=bound.expression)
         else:
             mat = self._duck.execute_relation(query.sql, list(query.params) if query.params else None)
@@ -658,10 +658,7 @@ class Session:
         def _describe_select_columns(select: Expr) -> list[str]:
             desc_params = params if select.find(exp.Placeholder) else None
             desc_sql = f"DESCRIBE {select.sql(dialect=FakesnowDuckDB)}"
-            desc_mat = self._duck.execute_relation(desc_sql, desc_params, transformed=bound.expression)
-            assert desc_mat is not None
-            desc_table, _ = desc_mat
-            return [str(col) for col in desc_table.column(0).to_pylist()]
+            return self._duck.describe_column_names(desc_sql, desc_params, transformed=bound.expression)
 
         transformed = expand_create_table_as(bound.expression, _describe_select_columns)
         sql = transformed.sql(dialect=FakesnowDuckDB)

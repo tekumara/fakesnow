@@ -13,9 +13,8 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
 import fakesnow.backend as backend
-from fakesnow.backend import decode_ident, encode_ident
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, LoadHistoryRecord
-from fakesnow.dialect import FakesnowDuckDB, parse_options
+from fakesnow.dialect import FakesnowDuckDB, parse_options, raw_identifier
 from fakesnow.planner import ParamBinder, Params
 from fakesnow.storage import StageStorage
 from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
@@ -68,7 +67,7 @@ def copy_into(
 
     parquet_info = None
     if isinstance(cparams.file_format, ReadParquet) and not isinstance(expr.args["files"][0], exp.Subquery):
-        columns = _describe_table(target, duck_conn)
+        columns = catalog.table_columns(target)
         if cparams.match_by_column_name != MatchByColumnName.NONE:
             target_cols: list[str] | None = [col[0] for col in columns]
         else:
@@ -110,9 +109,9 @@ def copy_into(
                     storage.remove_file(path)
 
             history = LoadHistoryRecord(
-                schema_name=decode_ident(target.schema),
+                schema_name=target.schema,
                 file_name=url,
-                table_name=decode_ident(target.table),
+                table_name=target.table,
                 last_load_time=load_time,
                 status=status,
                 row_count=affected_count,
@@ -158,12 +157,6 @@ def copy_into(
 def _result_file_name(url: str, storage: StageStorage) -> str:
     path = storage.file_path(url)
     return storage.internal_file_name(path) if storage.is_internal(path) else url
-
-
-def _describe_table(target: ResolvedTable, duck_conn: DuckDBPyConnection) -> list[tuple[str, str]]:
-    """Get (column_name, data_type) pairs for a resolved table via DESCRIBE."""
-    result = duck_conn.execute(f"DESCRIBE {target.duckdb_table_sql()}").fetchall()
-    return [(decode_ident(row[0]), row[1]) for row in result]
 
 
 def _params(
@@ -344,11 +337,9 @@ def _inserts(
                 return [
                     exp.Alias(
                         this=(
-                            exp.Column(this=exp.Identifier(this=matched[tc], quoted=True))
-                            if tc in matched
-                            else exp.Null()
+                            exp.Column(this=raw_identifier(matched[tc], quoted=True)) if tc in matched else exp.Null()
                         ),
-                        alias=exp.Identifier(this=encode_ident(tc), quoted=True),
+                        alias=exp.Identifier(this=tc, quoted=True),
                     )
                     for tc in parquet_info.target_columns
                 ]
@@ -356,7 +347,7 @@ def _inserts(
             json_args: list[Expr] = [
                 arg
                 for col in parquet_cols
-                for arg in (exp.Literal.string(col), exp.Column(this=exp.Identifier(this=col, quoted=True)))
+                for arg in (exp.Literal.string(col), exp.Column(this=raw_identifier(col, quoted=True)))
             ]
             return [exp.Anonymous(this="json_object", expressions=json_args)]
 
@@ -405,7 +396,7 @@ def _strip_json_extract(expr: exp.Select) -> exp.Select:
 
     for p in expr.find_all(exp.Parameter):
         if p == dollar1 and p.parent and (key := p.parent.expression.find(exp.JSONPathKey)):
-            p.parent.replace(exp.to_identifier(key.this))
+            p.parent.replace(raw_identifier(key.this))
 
     return expr
 

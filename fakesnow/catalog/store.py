@@ -15,6 +15,7 @@ from sqlglot import exp
 
 from fakesnow.backend import decode_ident, encode_ident, sql_decode
 from fakesnow.catalog.views import columns_projection_sql, tables_projection_sql
+from fakesnow.dialect import FakesnowDuckDB
 from fakesnow.storage import StageStorage, is_table_stage
 from fakesnow.types import normalize_ident
 
@@ -206,7 +207,7 @@ class LoadHistoryRecord(NamedTuple):
 
 @dataclass(frozen=True)
 class PermanentTable:
-    """Resolved permanent table identity (database/schema/table stored in DuckDB encoded form)."""
+    """Resolved permanent table identity (logical Snowflake database/schema/table names)."""
 
     database: str
     schema: str
@@ -218,7 +219,32 @@ class PermanentTable:
             catalog=exp.Identifier(this=self.database, quoted=True),
             db=exp.Identifier(this=self.schema, quoted=True),
             this=exp.Identifier(this=self.table, quoted=True),
-        ).sql(dialect="duckdb")
+        ).sql(dialect=FakesnowDuckDB)
+
+
+def _enc_key(database: str, schema: str, table: str) -> tuple[str, str, str]:
+    return encode_ident(database), encode_ident(schema), encode_ident(table)
+
+
+def _temp_from_row(row: tuple[Any, ...]) -> TempTable:
+    db, schema, tbl, temp_id, physical_name, owner_schema_oid, kind = row
+    return TempTable(
+        decode_ident(db),
+        decode_ident(schema),
+        decode_ident(tbl),
+        temp_id,
+        physical_name,
+        owner_schema_oid,
+        kind=kind or "TABLE",
+    )
+
+
+def _load_history_table_sql(database: str) -> str:
+    return exp.Table(
+        catalog=exp.Identifier(this=database, quoted=True),
+        db=exp.Identifier(this="_fs_information_schema", quoted=False),
+        this=exp.Identifier(this="_fs_load_history", quoted=False),
+    ).sql(dialect=FakesnowDuckDB)
 
 
 @dataclass(frozen=True)
@@ -297,7 +323,7 @@ class TableMetadataStore:
         if not self._initialized:
             return {}
         rows = self._duck_conn.execute(_SQL_SELECT_LIVE_TEMP_RELATIONS).fetchall()
-        return {(row[0], row[1], row[2]): TempTable(*row) for row in rows}
+        return {(t.database, t.schema, t.table): t for t in (_temp_from_row(row) for row in rows)}
 
     def resolve_qualified_temp(self, database: str, schema: str, table: str) -> TempTable | None:
         if not self._initialized:
@@ -308,9 +334,9 @@ class TableMetadataStore:
             WHERE r.database_name = ? AND r.schema_name = ? AND r.table_name = ?
             LIMIT 1
             """,
-            [database, schema, table],
+            [*_enc_key(database, schema, table)],
         ).fetchall()
-        return TempTable(*rows[0]) if rows else None
+        return _temp_from_row(rows[0]) if rows else None
 
     def schema_oid(self, database: str, schema: str) -> int | None:
         rows = self._duck_conn.execute(
@@ -320,11 +346,12 @@ class TableMetadataStore:
               AND schema_name != 'main'
             LIMIT 1
             """,
-            [database, schema],
+            [encode_ident(database), encode_ident(schema)],
         ).fetchall()
         return int(rows[0][0]) if rows else None
 
     def permanent_relation_exists(self, database: str, schema: str, table: str) -> bool:
+        enc = _enc_key(database, schema, table)
         rows = self._duck_conn.execute(
             """
             SELECT 1 FROM duckdb_tables()
@@ -340,7 +367,7 @@ class TableMetadataStore:
               AND view_name = ?
             LIMIT 1
             """,
-            [database, schema, table, database, schema, table],
+            [*enc, *enc],
         ).fetchall()
         return bool(rows)
 
@@ -354,9 +381,14 @@ class TableMetadataStore:
               AND table_name = ?
             LIMIT 1
             """,
-            [encode_ident(logical_db), encode_ident(logical_schema), encode_ident(logical_table)],
+            [*_enc_key(logical_db, logical_schema, logical_table)],
         ).fetchall()
         return bool(rows)
+
+    def table_columns(self, target: ResolvedTable) -> list[tuple[str, str]]:
+        """Return logical (column_name, duckdb_type) pairs for a resolved table via DESCRIBE."""
+        rows = self._duck_conn.execute(f"DESCRIBE {target.duckdb_table_sql()}").fetchall()
+        return [(decode_ident(str(row[0])), str(row[1])) for row in rows]
 
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         if isinstance(target, TempTable):
@@ -368,9 +400,9 @@ class TableMetadataStore:
             return bool(rows)
 
         rows = self._duck_conn.execute(
-            f'SELECT 1 FROM "{target.database}"._fs_information_schema._fs_load_history '
+            f"SELECT 1 FROM {_load_history_table_sql(target.database)} "
             "WHERE FILE_NAME = ? AND TABLE_NAME = ? AND SCHEMA_NAME = ? LIMIT 1",
-            [file_name, decode_ident(target.table), decode_ident(target.schema)],
+            [file_name, target.table, target.schema],
         ).fetchall()
         return bool(rows)
 
@@ -384,8 +416,7 @@ class TableMetadataStore:
             return
 
         self._duck_conn.executemany(
-            f'INSERT INTO "{target.database}"._fs_information_schema._fs_load_history '
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT INTO {_load_history_table_sql(target.database)} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [tuple(h) for h in records],
         )
 
@@ -400,7 +431,12 @@ class TableMetadataStore:
                  owner_schema_oid, created_at, last_altered)
             VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             """,
-            [table.temp_id, table.physical_name, table.database, table.schema, table.table, table.owner_schema_oid],
+            [
+                table.temp_id,
+                table.physical_name,
+                *_enc_key(table.database, table.schema, table.table),
+                table.owner_schema_oid,
+            ],
         )
 
     def remove_temp_table(self, table: TempTable, *, drop_physical: bool) -> None:
@@ -420,7 +456,7 @@ class TableMetadataStore:
                 owner_schema_oid = ?, last_altered = CURRENT_TIMESTAMP
             WHERE temp_id = ?
             """,
-            [table.database, table.schema, table.table, table.owner_schema_oid, table.temp_id],
+            [*_enc_key(table.database, table.schema, table.table), table.owner_schema_oid, table.temp_id],
         )
 
     def touch_temp_last_altered(self, temp_id: str) -> None:
@@ -434,19 +470,21 @@ class TableMetadataStore:
         )
 
     def delete_permanent_table_meta(self, target: PermanentTable) -> None:
+        enc_key = [*_enc_key(target.database, target.schema, target.table)]
         for table, db_col, schema_col, tbl_col in _PERM_META_TABLES:
             self._duck_conn.execute(
                 f"DELETE FROM {table} WHERE {db_col} = ? AND {schema_col} = ? AND {tbl_col} = ?",
-                [target.database, target.schema, target.table],
+                enc_key,
             )
 
     def rename_permanent_table_meta(self, old: PermanentTable, new: PermanentTable) -> None:
         self.delete_permanent_table_meta(new)
+        params = [*_enc_key(new.database, new.schema, new.table), *_enc_key(old.database, old.schema, old.table)]
         for table, db_col, schema_col, tbl_col in _PERM_META_TABLES:
             self._duck_conn.execute(
                 f"UPDATE {table} SET {db_col} = ?, {schema_col} = ?, {tbl_col} = ? "
                 f"WHERE {db_col} = ? AND {schema_col} = ? AND {tbl_col} = ?",
-                [new.database, new.schema, new.table, old.database, old.schema, old.table],
+                params,
             )
 
     def _constraint_target(self, target: ResolvedTable) -> tuple[str, str, list[str]]:
@@ -455,7 +493,7 @@ class TableMetadataStore:
         return (
             "_fs_global._fs_information_schema._fs_constraints",
             "database_name = ? AND schema_name = ? AND table_name = ?",
-            [target.database, target.schema, target.table],
+            [*_enc_key(target.database, target.schema, target.table)],
         )
 
     def write_constraints(self, target: ResolvedTable, constraints: Sequence[DeclaredConstraint]) -> None:
@@ -465,7 +503,7 @@ class TableMetadataStore:
         placeholders = ", ".join(["?"] * (len(key_params) + 2))
         self._duck_conn.executemany(
             f"INSERT INTO {table_sql} ({cols}, constraint_type, constraint_column_names) VALUES ({placeholders})",
-            [(*key_params, c.constraint_type, list(c.columns)) for c in constraints],
+            [(*key_params, c.constraint_type, [encode_ident(col) for col in c.columns]) for c in constraints],
         )
 
     def has_enforced_constraints(self, target: ResolvedTable) -> bool:
@@ -485,7 +523,7 @@ class TableMetadataStore:
               AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
             LIMIT 1
             """,
-            [target.database, target.schema, target.table],
+            [*_enc_key(target.database, target.schema, target.table)],
         ).fetchall()
         return bool(rows)
 
@@ -493,6 +531,7 @@ class TableMetadataStore:
         """Keep the recorded constraints naming the column after a rename."""
         if old_column == new_column:
             return
+        enc_old, enc_new = encode_ident(old_column), encode_ident(new_column)
         table_sql, where_sql, key_params = self._constraint_target(target)
         self._duck_conn.execute(
             f"""
@@ -502,7 +541,7 @@ class TableMetadataStore:
             )
             WHERE {where_sql} AND list_contains(constraint_column_names, ?)
             """,
-            [old_column, new_column, *key_params, old_column],
+            [enc_old, enc_new, *key_params, enc_old],
         )
 
     def delete_constraint_columns(self, target: ResolvedTable, columns: Sequence[str]) -> None:
@@ -510,16 +549,15 @@ class TableMetadataStore:
         table_sql, where_sql, key_params = self._constraint_target(target)
         self._duck_conn.execute(
             f"DELETE FROM {table_sql} WHERE {where_sql} AND list_has_any(constraint_column_names, ?)",
-            [*key_params, list(columns)],
+            [*key_params, [encode_ident(c) for c in columns]],
         )
 
     def reset_permanent_table(self, target: PermanentTable) -> None:
         self.delete_permanent_table_meta(target)
         # A newly created table object has no load history.
         self._duck_conn.execute(
-            f'DELETE FROM "{target.database}"._fs_information_schema._fs_load_history '
-            "WHERE SCHEMA_NAME = ? AND TABLE_NAME = ?",
-            [decode_ident(target.schema), decode_ident(target.table)],
+            f"DELETE FROM {_load_history_table_sql(target.database)} WHERE SCHEMA_NAME = ? AND TABLE_NAME = ?",
+            [target.schema, target.table],
         )
 
     def write_table_comment(
@@ -547,12 +585,13 @@ class TableMetadataStore:
                     character_octet_length = excluded.character_octet_length
                 """,
                 [
-                    (target.temp_id, col_name, size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
+                    (target.temp_id, encode_ident(col_name), size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
                     for col_name, size in lengths
                 ],
             )
             return
 
+        enc_db, enc_schema, enc_table = _enc_key(target.database, target.schema, target.table)
         self._duck_conn.executemany(
             """
             INSERT INTO _fs_global._fs_information_schema._fs_columns_ext
@@ -565,7 +604,7 @@ class TableMetadataStore:
                 ext_character_octet_length = excluded.ext_character_octet_length
             """,
             [
-                (target.database, target.schema, target.table, col_name, size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
+                (enc_db, enc_schema, enc_table, encode_ident(col_name), size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
                 for col_name, size in lengths
             ],
         )
@@ -588,10 +627,10 @@ class TableMetadataStore:
                 WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
                   AND ext_character_maximum_length IS NOT NULL
                 """,
-                [src.database, src.schema, src.table],
+                [*_enc_key(src.database, src.schema, src.table)],
             ).fetchall()
 
-        return [(str(col), int(size)) for col, size in rows]
+        return [(decode_ident(str(col)), int(size)) for col, size in rows]
 
     def prune_orphaned_temps(self) -> None:
         """Drop physical temp tables whose owning schema was dropped or replaced."""
@@ -608,11 +647,8 @@ class TableMetadataStore:
                 WHERE s.oid IS NULL
                 """
             ).fetchall()
-            for db, schema, tbl, temp_id, physical_name, owner_schema_oid, kind in orphans:
-                self.remove_temp_table(
-                    TempTable(db, schema, tbl, temp_id, physical_name, owner_schema_oid, kind=kind or "TABLE"),
-                    drop_physical=kind is not None,
-                )
+            for row in orphans:
+                self.remove_temp_table(_temp_from_row(row), drop_physical=row[6] is not None)
         except duckdb.TransactionException:
             # Never interfere with an active or aborted transaction; stale rows are already
             # hidden from reads and views by the duckdb_schemas() OID join.
