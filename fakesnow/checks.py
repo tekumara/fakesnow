@@ -14,7 +14,11 @@ def is_unqualified_table_expression(expression: Expr) -> tuple[bool, bool]:
     no_database = False
     no_schema = False
 
+    is_dml = isinstance(expression, (exp.Select, exp.Insert, exp.Update, exp.Delete))
     for table in _relevant_tables(expression):
+        if is_dml and not table.args.get("catalog") and not table.args.get("db"):
+            # On Snowflake, 1-part DML table names fail with 002003 (42S02) rather than 090105/090106.
+            continue
         missing_database, missing_schema = _missing_qualifiers(table)
         no_database |= missing_database
         no_schema |= missing_schema

@@ -771,7 +771,7 @@ class FakeSnowflakeCursor:
 
     def _try_batch_insert(self, command: str, seqparams: Sequence[Any], *, server: bool) -> bool:
         """Fast-path simple parameterized INSERT ... VALUES (?, ...) batches via Arrow."""
-        if len(seqparams) <= 1 or self._conn.nop_regexes:
+        if not isinstance(seqparams, Sequence) or len(seqparams) <= 1 or self._conn.nop_regexes:
             return False
         if not server and self._conn._paramstyle != "qmark":
             return False
@@ -782,7 +782,7 @@ class FakeSnowflakeCursor:
         num_cols = len(first)
         if num_cols == 0 or any(
             not isinstance(row, Sequence) or isinstance(row, (str, bytes, bytearray)) or len(row) != num_cols
-            for row in seqparams
+            for row in seqparams[1:]
         ):
             return False
 
@@ -813,24 +813,26 @@ class FakeSnowflakeCursor:
                 return False
             try:
                 columns.append(pyarrow.array(col_values))
-            except (pyarrow.ArrowException, TypeError, ValueError):
+            except (pyarrow.ArrowException, OverflowError, TypeError, ValueError):
                 return False
 
+        batch_name = f"_fs_batch_{uuid.uuid4().hex}"
         batch_table = pyarrow.Table.from_arrays(columns, names=[f"_c{i}" for i in range(num_cols)])
-        expression.set("expression", exp.select(exp.Star()).from_("_fs_batch"))
+        expression.set("expression", exp.select(exp.Star()).from_(batch_name))
 
         self._sqlstate = None
         self._prefetch_hook = None
-        self.check_db_and_schema(expression)
-        transformed = self._transform(expression, None)
-        self._duck_conn.register("_fs_batch", batch_table)
         try:
-            self._execute(transformed)
+            self.check_db_and_schema(expression)
+            transformed = self._transform(expression, None)
+            self._duck_conn.register(batch_name, batch_table)
+            try:
+                self._execute(transformed)
+            finally:
+                self._duck_conn.unregister(batch_name)
         except snowflake.connector.errors.ProgrammingError as e:
             self._sqlstate = e.sqlstate
             raise
-        finally:
-            self._duck_conn.unregister("_fs_batch")
         return True
 
     def executemany(

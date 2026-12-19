@@ -280,23 +280,6 @@ def test_server_query_reports_returned_rows(server_query: ServerQuery) -> None:
     assert data["returned"] == 2
 
 
-def test_server_array_binding_batch_insert(server: dict) -> None:
-    count = 500
-    with (
-        snowflake.connector.connect(**server, database="db1", schema="schema1", paramstyle="qmark") as conn,
-        conn.cursor() as cur,
-    ):
-        cur.execute("create table batch_items (id int, name varchar, price double)")
-        cur.executemany(
-            "insert into batch_items values (?, ?, ?)",
-            [(i, None if i == 0 else f"item_{i}", i * 1.5) for i in range(count)],
-        )
-        assert cur.rowcount == count
-
-        cur.execute("select count(*), min(id), max(id), count(name) from batch_items")
-        assert cur.fetchone() == (count, 0, count - 1, count - 1)
-
-
 def test_server_query_reports_output_format_parameters(server_query: ServerQuery) -> None:
     # the Node.js connector reads output formats from parameters and crashes on BINARY without BINARY_OUTPUT_FORMAT
     params = {p["name"]: p["value"] for p in server_query("select 1")["data"]["parameters"]}
@@ -357,19 +340,17 @@ def test_server_query_result_format_selection(
 
 
 def test_server_executemany_qmark(server: dict) -> None:
+    rows = [(1, None, 1.5), (2, "two", 3.0), (3, "three", 4.5)]
     with (
         snowflake.connector.connect(**server, database="db1", schema="schema1", paramstyle="qmark") as conn,
         conn.cursor() as cur,
     ):
-        cur.execute("create or replace table example (id int, name varchar)")
-        cur.executemany("insert into example values (?, ?)", [(1, "one"), (2, "two"), (3, "three")])
+        cur.execute("create or replace table example (id int, name varchar, price double)")
+        cur.executemany("insert into example values (?, ?, ?)", rows)
+        assert cur.rowcount == len(rows)
 
-        cur.execute("select id, name from example order by id")
-        assert cur.fetchall() == [
-            (1, "one"),
-            (2, "two"),
-            (3, "three"),
-        ]
+        cur.execute("select id, name, price from example order by id")
+        assert cur.fetchall() == rows
 
 
 def test_server_array_binding_returns_one_count_row(server_query: ServerQuery) -> None:
