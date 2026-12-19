@@ -122,18 +122,23 @@ def test_executemany_qmark_accepts_generator(qcur: snowflake.connector.cursor.Sn
     assert qcur.fetchall() == [(0,), (1,), (2,)]
 
 
-def test_executemany_qmark_sets_sqlstate_without_database(_fakesnow: None) -> None:
+def test_executemany_qmark_qualified_table_without_current_database(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as setup_conn,
+        setup_conn.cursor() as setup_cur,
+    ):
+        setup_cur.execute("create table qualified_batch (id int)")
+
     with (
         snowflake.connector.connect(paramstyle="qmark") as conn,
         conn.cursor() as cur,
     ):
-        with pytest.raises(snowflake.connector.errors.ProgrammingError) as error:
-            cur.executemany("insert into missing_db values (?)", [(1,), (2,)])
+        cur.executemany("insert into db1.schema1.qualified_batch values (?)", [(1,), (2,)])
+        cur.execute("select id from db1.schema1.qualified_batch order by id")
+        assert cur.fetchall() == [(1,), (2,)]
 
-        assert (cur.sqlstate, error.value.errno, error.value.sqlstate) == ("42S02", 2003, "42S02")
 
-
-def test_executemany_qmark_sets_sqlstate_schema_qualified_without_database(_fakesnow: None) -> None:
+def test_executemany_qmark_sets_sqlstate_without_database(_fakesnow: None) -> None:
     with (
         snowflake.connector.connect(paramstyle="qmark") as conn,
         conn.cursor() as cur,
