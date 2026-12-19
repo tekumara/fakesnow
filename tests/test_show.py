@@ -393,6 +393,16 @@ def test_show_objects(dcur: snowflake.connector.cursor.SnowflakeCursor):
     ]
 
 
+def test_show_objects_limit(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table example1(x int)")
+    dcur.execute("create table example2(x int)")
+
+    dcur.execute("show terse objects in db1.schema1 limit 1")
+    rows = dcur.fetchall()
+    assert len(rows) == 1
+    assert rows[0]["name"] in {"EXAMPLE1", "EXAMPLE2"}
+
+
 def test_show_schemas(dcur: snowflake.connector.cursor.SnowflakeCursor):
     dcur.execute("create database db2")
     dcur.execute("create schema db2.schema2")

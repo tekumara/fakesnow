@@ -321,8 +321,10 @@ def test_sql_api_retry_does_not_repeat_successful_statement(api: tuple[str, dict
 
 
 def test_sql_api_put_returns_422(api: tuple[str, dict[str, str], str]) -> None:
+    assert submit(api, "create table t (id integer)").status_code == 200
     response = submit(api, "PUT file:///tmp/nonexistent.csv @%t")
     assert response.status_code == 422
+    assert response.json()["sqlState"] == "0A000"
 
 
 def test_sql_api_shutdown_interrupts_running_async_statement() -> None:

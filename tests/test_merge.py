@@ -89,9 +89,7 @@ def test_merge_not_matched_condition(conn: snowflake.connector.SnowflakeConnecti
         cursor_class=snowflake.connector.cursor.DictCursor,
     )
 
-    # TODO: Check what the python connector actually returns, does include the updates and deletes?
-    # Ours currently returns None values for those columns.
-    # assert dcur.fetchall() == [{"number of rows inserted": 1}]
+    assert dcur.fetchall() == [{"number of rows inserted": 1}]
 
     dcur.execute("select * from t1 order by t1key")
     res = dcur.fetchall()
@@ -210,9 +208,7 @@ def test_merge_with_source_subquery(conn: snowflake.connector.SnowflakeConnectio
         cursor_class=snowflake.connector.cursor.DictCursor,
     )
 
-    # TODO: Check what the python connector actually returns, does include the updates and deletes?
-    # Ours currently returns None values for those columns.
-    # assert dcur.fetchall() == [{"number of rows inserted": 1}]
+    assert dcur.fetchall() == [{"number of rows updated": 1}]
 
     dcur.execute("select * from line order by id")
     res = dcur.fetchall()
