@@ -14,7 +14,7 @@ import snowflake.connector
 import snowflake.connector.errors
 from snowflake.connector.cursor import DictCursor, ResultMetadata, SnowflakeCursor
 from snowflake.connector.result_batch import ResultBatch
-from sqlglot import exp
+from sqlglot import Expr, exp
 
 from fakesnow.dialect import parse
 from fakesnow.engine import FakeSnow, Session
@@ -106,7 +106,7 @@ class FakeSnowflakeConnection:
         **kwargs: Any,
     ) -> Iterable[FakeSnowflakeCursor]:
         cursors = [
-            self.cursor(cursor_class).execute(e.sql(dialect="snowflake"))
+            self.cursor(cursor_class).execute_parsed(e)
             for e in parse(sql_text)
             if e and not isinstance(e, exp.Semicolon)
         ]
@@ -210,6 +210,22 @@ class FakeSnowflakeCursor:
             self._sqlstate = e.sqlstate
             raise
 
+    def execute_parsed(self, expression: Expr) -> FakeSnowflakeCursor:
+        self._sqlstate = None
+        self._prefetch_hook = None
+        self._result = None
+        self._fetch_index = 0
+        self._rowcount_override = None
+        try:
+            outcome = self._session.execute_parsed(expression)
+            if isinstance(outcome, UploadSpec):
+                outcome = self._session.complete_local_put(outcome)
+            self._result = outcome
+            return self
+        except snowflake.connector.errors.ProgrammingError as e:
+            self._sqlstate = e.sqlstate
+            raise
+
     def execute_async(
         self,
         command: str,
@@ -269,7 +285,6 @@ class FakeSnowflakeCursor:
                         columns=last_result.columns,
                         table=table,
                         rowcount=affected_count,
-                        transformed=last_result.transformed,
                     )
                     self._session.results_cache[combined.sfqid] = combined
                     self._result = combined

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import datetime
+import json
 import os
 import re
 import sys
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -17,20 +20,37 @@ from sqlglot import Expr, exp
 from sqlglot.errors import ParseError
 
 import fakesnow.backend as backend
-import fakesnow.checks as checks
-import fakesnow.expr as expr
 import fakesnow.info_schema as info_schema
 import fakesnow.transforms as transforms
-from fakesnow.backend import DuckDBInstance, DuckDBSession, decode_ident, encode_ident
+from fakesnow.backend import DuckDBInstance, DuckDBSession, encode_ident
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, statement_type_of, syntax_error
-from fakesnow.params import MutableParams
+from fakesnow.planner import (
+    CopyIntoPlan,
+    CreateDatabasePlan,
+    CreateFileFormatPlan,
+    CreateStagePlan,
+    CreateUserPlan,
+    ListStagePlan,
+    NopPlan,
+    Plan,
+    PutStagePlan,
+    ResultScanPlan,
+    SetAutocommitPlan,
+    SetVariablePlan,
+    SqlPlan,
+    SqlStep,
+    TxPlan,
+    UnsetVariablePlan,
+    UseDatabasePlan,
+    UseSchemaPlan,
+    merge_operations,
+    plan_statement,
+)
 from fakesnow.session_catalog import SessionCatalog
-from fakesnow.storage import StageStorage
+from fakesnow.storage import StageStorage, is_table_stage
 from fakesnow.transforms import show, stage
-from fakesnow.transforms.merge import operations as merge_operations
 from fakesnow.types import Column, DescribeResult, Ident, QueryResult, SnowflakeType, StatementType, UploadSpec
-from fakesnow.variables import Variables
 from fakesnow.wire.codec import describe_rows_to_columns
 
 if TYPE_CHECKING:
@@ -63,6 +83,8 @@ _DESCRIBE_COLUMNS: dict[type[Expr], tuple[Column, ...]] = {
     exp.Update: _UPDATE_COLUMNS,
     exp.Delete: _DELETE_COLUMNS,
 }
+
+_MERGE_ACTION_TO_OP = {"INSERT": "inserted", "UPDATE": "updated", "DELETE": "deleted"}
 
 
 class FakeSnow:
@@ -144,7 +166,7 @@ class Session:
         self.schema_set = False
         self.db_path = Path(db_path) if db_path else None
         self.nop_regexes = nop_regexes
-        self.variables = Variables()
+        self.variables: dict[str, Expr] = {}
         self.catalog = SessionCatalog(duck.raw)
         self.table_stages = stage.TableStages(duck.raw, self.catalog)
         self.results_cache = results_cache
@@ -230,6 +252,18 @@ class Session:
         self._schema = "PUBLIC" if has_public else None
         self.schema_set = has_public
 
+    def _commit_if_active_for_ddl(self) -> None:
+        """Snowflake implicitly commits any active transaction before executing DDL."""
+        if self._in_transaction or not self._autocommit:
+            self._duck.commit()
+            self._in_transaction = False
+
+    def _begin_implicit_tx_if_needed(self) -> None:
+        """Snowflake starts an implicit transaction for DML when AUTOCOMMIT is False."""
+        if not self._autocommit and not self._in_transaction:
+            self._duck.begin()
+            self._in_transaction = True
+
     def describe(self, command: str) -> DescribeResult:
         """Describe a statement without executing it when possible (Snowflake describeOnly)."""
         expression = parse_one(command)
@@ -246,11 +280,7 @@ class Session:
                 array_bind_supported=array_bind_supported,
             )
         if isinstance(expression, exp.Merge):
-            cols = tuple(
-                Column(f"number of rows {op}", SnowflakeType.fixed())
-                for op, indices in merge_operations(expression).items()
-                if indices
-            )
+            cols = tuple(Column(f"number of rows {op}", SnowflakeType.fixed()) for op in merge_operations(expression))
             return DescribeResult(
                 sfqid=str(uuid.uuid4()),
                 statement_type=stmt_type,
@@ -292,45 +322,39 @@ class Session:
         command: str,
         params: Sequence[Any] | dict[Any, Any] | None = None,
     ) -> QueryResult | UploadSpec:
-        """Execute a single Snowflake SQL statement with already-decoded bindings."""
+        """Parse and execute a single Snowflake SQL statement with already-decoded bindings."""
         try:
             if os.environ.get("FAKESNOW_DEBUG") == "snowflake":
                 print(f"{command};params={params}" if params else f"{command};", file=sys.stderr)
-
-            command = self.variables.inline_variables(command)
-            mutable_params: MutableParams | None = (
-                list(params) if params is not None and not isinstance(params, (list, dict)) else params
-            )
 
             if self.nop_regexes and any(re.match(p, command, re.IGNORECASE) for p in self.nop_regexes):
                 return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
 
             expression = parse_one(command)
-            stmt_type = statement_type_of(expression)
-            self._check_db_and_schema(expression)
+            return self.execute_parsed(expression, params)
+        except ParseError as e:
+            raise syntax_error(e) from None
+        except NotImplementedError as e:
+            msg = f"{e} not implemented. Please raise an issue via https://github.com/tekumara/fakesnow/issues/new"
+            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=9999, sqlstate="99999") from e
 
-            last_result: QueryResult | None = None
-            last_transformed: Expr | None = None
-            for statement in self._transform_explode(expression):
-                transformed = self._transform(statement, mutable_params)
-                last_transformed = transformed
-                last_result = self._execute_transformed(
-                    transformed,
-                    mutable_params if transformed.find(exp.Placeholder) else None,
-                    statement_type=stmt_type,
-                )
-
-            assert last_result is not None and last_transformed is not None
-            if put_stage_data := last_transformed.args.get("put_stage_data"):
-                return UploadSpec(
-                    sfqid=last_result.sfqid,
-                    stage_name=put_stage_data["stage_name"],
-                    directory=put_stage_data["directory"],
-                    stage_path=put_stage_data["stage_path"],
-                    source=put_stage_data["source"],
-                    auto_compress=put_stage_data["auto_compress"],
-                )
-            return last_result
+    def execute_parsed(
+        self,
+        expression: Expr,
+        params: Sequence[Any] | dict[Any, Any] | None = None,
+    ) -> QueryResult | UploadSpec:
+        """Plan and execute an already-parsed Snowflake AST."""
+        try:
+            plan = plan_statement(
+                expression,
+                current_database=self._database,
+                current_schema=self._schema,
+                database_set=self.database_set,
+                schema_set=self.schema_set,
+                variables=self.variables,
+                params=params,
+            )
+            return self._execute_plan(plan)
         except duckdb.InvalidInputException as e:
             message = str(e)
             if "Values were not provided for the following parameters:" not in message:
@@ -349,13 +373,7 @@ class Session:
         *,
         aggregate_all_dml: bool = True,
     ) -> tuple[QueryResult | None, int | None]:
-        """Execute a statement across a sequence of parameter sets.
-
-        When aggregate_all_dml is True (server array bindings), DML counts are combined into
-        one cached QueryResult. When False (in-process DB-API), only INSERT/MULTI_INSERT are
-        combined into one QueryResult; other DML retains the last statement's result while
-        returning the total affected rowcount separately.
-        """
+        """Execute a statement across a sequence of parameter sets."""
         batch_counts: list[int] | None = None
         affected_count: int | None = None
         last_result: QueryResult | None = None
@@ -392,7 +410,6 @@ class Session:
                     columns=last_result.columns,
                     table=table,
                     rowcount=affected_count,
-                    transformed=last_result.transformed,
                     is_batch=aggregate_all_dml,
                 )
             )
@@ -429,40 +446,439 @@ class Session:
         self.results_cache[result.sfqid] = result
         return result
 
-    def _check_db_and_schema(self, expression: Expr) -> None:
-        no_database, no_schema = checks.is_unqualified_table_expression(expression)
+    def _execute_plan(self, plan: Plan) -> QueryResult | UploadSpec:
+        match plan:
+            case NopPlan(statement_type=stmt_type, commits_tx=commits_tx, message=message):
+                if commits_tx:
+                    self._commit_if_active_for_ddl()
+                return self._cache(QueryResult.status(message, statement_type=stmt_type))
 
-        if no_database and not self.database_set:
-            cmd = expr.key_command(expression)
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=f"Cannot perform {cmd}. This session does not have a current database. Call 'USE DATABASE', or use a qualified name.",  # noqa: E501
-                errno=90105,
-                sqlstate="22000",
+            case ResultScanPlan(sfqid=sfqid):
+                if (source := self.results_cache.get(sfqid)) is None:
+                    raise snowflake.connector.errors.ProgrammingError(
+                        msg=f"Statement {sfqid} not found", errno=709, sqlstate="02000"
+                    )
+                if source.is_put:
+                    raise snowflake.connector.errors.ProgrammingError(
+                        msg=f"Result for query {sfqid} has expired", errno=710, sqlstate="02000"
+                    )
+                return self._cache(
+                    QueryResult(
+                        sfqid=str(uuid.uuid4()),
+                        statement_type=StatementType.SELECT,
+                        columns=source.columns,
+                        table=source.table,
+                        rowcount=source.table.num_rows,
+                    )
+                )
+
+            case SetVariablePlan(name=name, value=value):
+                self.variables[name] = value
+                return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
+
+            case UnsetVariablePlan(name=name):
+                self.variables.pop(name)
+                return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
+
+            case SetAutocommitPlan(enabled=enabled):
+                self.set_autocommit(enabled)
+                return self._cache(QueryResult.status(statement_type=StatementType.DDL))
+
+            case UseDatabasePlan(database=db):
+                try:
+                    self._duck.set_schema(db, None)
+                except Exception as e:
+                    if translated := backend.translate_duckdb_error(e, is_use_op=True):
+                        raise translated from e
+                    raise
+                self._database = db
+                self.database_set = True
+                self._reset_schema()
+                return self._cache(QueryResult.status(statement_type=StatementType.USE))
+
+            case UseSchemaPlan(database=explicit_db, schema=schema):
+                target_db = explicit_db or self._database
+                assert target_db is not None
+                try:
+                    self._duck.set_schema(target_db, schema)
+                except Exception as e:
+                    if translated := backend.translate_duckdb_error(e, is_use_op=True):
+                        raise translated from e
+                    raise
+                if explicit_db is not None:
+                    self._database = explicit_db
+                    self.database_set = True
+                self._schema = schema
+                self.schema_set = True
+                return self._cache(QueryResult.status(statement_type=StatementType.USE))
+
+            case TxPlan(action=action):
+                return self._execute_tx(action)
+
+            case CreateDatabasePlan(database=db, if_not_exists=if_not_exists):
+                return self._execute_create_database(db, if_not_exists=if_not_exists)
+
+            case CreateStagePlan():
+                return self._execute_create_stage(plan)
+
+            case CreateFileFormatPlan():
+                return self._execute_create_file_format(plan)
+
+            case CreateUserPlan(name=name):
+                self._commit_if_active_for_ddl()
+                self._duck.execute_raw(
+                    "INSERT INTO _fs_global._fs_information_schema._fs_users (name) VALUES (?)",
+                    [name],
+                )
+                return self._cache(
+                    QueryResult.status(f"User {name} successfully created.", statement_type=StatementType.DDL)
+                )
+
+            case ListStagePlan():
+                storage_name = self._resolve_stage_storage(plan.database, plan.schema, plan.stage_name)
+                mat = self._duck.execute_relation(self.storage.list_stage_files_sql(storage_name))
+                assert mat is not None
+                table, columns = mat
+                return self._cache(
+                    QueryResult(
+                        sfqid=str(uuid.uuid4()),
+                        statement_type=StatementType.UNKNOWN,
+                        columns=columns,
+                        table=table,
+                        rowcount=table.num_rows,
+                    )
+                )
+
+            case PutStagePlan():
+                storage_name = self._resolve_stage_storage(plan.database, plan.schema, plan.stage_name)
+                directory = self.storage.internal_dir(storage_name, plan.stage_path)
+                sfqid = str(uuid.uuid4())
+                # Cache placeholder marked is_put so RESULT_SCAN/monitoring/get_result reject PUT cleanly.
+                self._cache(
+                    QueryResult.from_rows(
+                        _STATUS_COLUMNS,
+                        (("Statement executed successfully.",),),
+                        sfqid=sfqid,
+                        statement_type=StatementType.UNKNOWN,
+                        is_put=True,
+                    )
+                )
+                return UploadSpec(
+                    sfqid=sfqid,
+                    stage_name=f"{plan.database}.{plan.schema}.{plan.stage_name}",
+                    directory=directory,
+                    stage_path=plan.stage_path,
+                    source=plan.source,
+                    auto_compress=plan.auto_compress,
+                )
+
+            case CopyIntoPlan(expression=copy_expr, params=copy_params):
+                return self._execute_copy_into(copy_expr, copy_params)
+
+            case SqlPlan(statement_type=stmt_type, steps=steps, params=sql_params):
+                last: QueryResult | None = None
+                for step in steps:
+                    last = self._execute_sql_step(step, sql_params, statement_type=stmt_type)
+                assert last is not None
+                return last
+
+    def _execute_tx(self, action: str) -> QueryResult:
+        try:
+            if action == "begin":
+                self._duck.begin()
+                self._in_transaction = True
+            elif action == "commit":
+                self._duck.commit()
+                self._in_transaction = False
+            else:
+                self._duck.rollback()
+                self._in_transaction = False
+        except duckdb.TransactionException as e:
+            if "cannot rollback - no transaction is active" in str(
+                e
+            ) or "cannot commit - no transaction is active" in str(e):
+                self._in_transaction = False
+            else:
+                raise
+        return self._cache(QueryResult.status(statement_type=StatementType.TCL))
+
+    def _execute_create_database(self, logical_db: str, *, if_not_exists: bool) -> QueryResult:
+        self._commit_if_active_for_ddl()
+        if if_not_exists and self._duck.has_database(logical_db):
+            self._init_database(logical_db)
+            return self._cache(
+                QueryResult.status(
+                    f"Database {logical_db} successfully created.",
+                    statement_type=StatementType.DDL,
+                )
             )
-        if no_schema and not self.schema_set:
-            cmd = expr.key_command(expression)
+        db_file = f"{self.db_path / encode_ident(logical_db)}.db" if self.db_path else ":memory:"
+        try:
+            self._duck.attach_database(db_file, logical_db)
+        except Exception as e:
+            if translated := backend.translate_duckdb_error(e):
+                raise translated from e
+            raise
+        self._init_database(logical_db)
+        return self._cache(
+            QueryResult.status(
+                f"Database {logical_db} successfully created.",
+                statement_type=StatementType.DDL,
+            )
+        )
+
+    def _execute_create_stage(self, plan: CreateStagePlan) -> QueryResult:
+        self._commit_if_active_for_ddl()
+        now = datetime.datetime.now(datetime.UTC).isoformat()
+        cloud = "AWS" if plan.url.startswith("s3://") else None
+        stage_type = ("EXTERNAL" if plan.url else "INTERNAL") + (" TEMPORARY" if plan.is_temp else "")
+        fqname = f"{plan.database}.{plan.schema}.{plan.name}"
+
+        exists = bool(
+            self._duck.execute_raw(
+                """
+                SELECT 1 FROM _fs_global._fs_information_schema._fs_stages
+                WHERE name = ? AND database_name = ? AND schema_name = ?
+                LIMIT 1
+                """,
+                [plan.name, plan.database, plan.schema],
+            )
+        )
+        if exists and not plan.replace:
+            if plan.if_not_exists:
+                return self._cache(
+                    QueryResult.status(
+                        f"{plan.name} already exists, statement succeeded.", statement_type=StatementType.DDL
+                    )
+                )
             raise snowflake.connector.errors.ProgrammingError(
-                msg=f"Cannot perform {cmd}. This session does not have a current schema. Call 'USE SCHEMA', or use a qualified name.",  # noqa: E501
-                errno=90106,
-                sqlstate="22000",
+                msg=f"SQL compilation error:\nObject '{plan.name}' already exists.",
+                errno=2002,
+                sqlstate="42710",
             )
 
-    def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
+        if plan.replace:
+            self.storage.delete_stage(fqname)
+
+        self._duck.execute_raw(
+            f"""
+            INSERT {"OR REPLACE" if plan.replace else ""} INTO _fs_global._fs_information_schema._fs_stages
+            (created_on, name, database_name, schema_name, url, has_credentials, has_encryption_key, owner,
+             comment, region, type, cloud, notification_channel, storage_integration, endpoint, owner_role_type,
+             directory_enabled)
+            VALUES (?, ?, ?, ?, ?, 'N', 'N', 'SYSADMIN', '', NULL, ?, ?, NULL, NULL, NULL, 'ROLE', 'N')
+            """,
+            [now, plan.name, plan.database, plan.schema, plan.url, stage_type, cloud],
+        )
+        return self._cache(
+            QueryResult.status(f"Stage area {plan.name} successfully created.", statement_type=StatementType.DDL)
+        )
+
+    def _execute_create_file_format(self, plan: CreateFileFormatPlan) -> QueryResult:
+        # File formats persist on a separate cursor without committing the caller's DML transaction.
+        now = datetime.datetime.now(datetime.UTC).isoformat()
+        exists = bool(
+            self._duck.execute_meta(
+                """
+                SELECT 1 FROM _fs_global._fs_information_schema._fs_file_formats
+                WHERE name = ? AND database_name = ? AND schema_name = ?
+                LIMIT 1
+                """,
+                [plan.name, plan.database, plan.schema],
+            )
+        )
+        if exists and not plan.replace:
+            if plan.if_not_exists:
+                return self._cache(
+                    QueryResult.status(
+                        f"{plan.name} already exists, statement succeeded.", statement_type=StatementType.DDL
+                    )
+                )
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nObject '{plan.name}' already exists.",
+                errno=2002,
+                sqlstate="42710",
+            )
+
+        self._duck.execute_meta(
+            f"""
+            INSERT {"OR REPLACE" if plan.replace else ""} INTO _fs_global._fs_information_schema._fs_file_formats
+            (created_on, name, database_name, schema_name, type, options, comment)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            [now, plan.name, plan.database, plan.schema, plan.format_type, json.dumps(plan.options), plan.comment],
+        )
+        return self._cache(
+            QueryResult.status(f"File format {plan.name} successfully created.", statement_type=StatementType.DDL)
+        )
+
+    def _resolve_stage_storage(self, catalog: str, schema: str, stage_name: str) -> str:
+        fqname = f"{catalog}.{schema}.{stage_name}"
+        if is_table_stage(stage_name):
+            rows = self._duck.execute_raw(self.table_stages.lookup_sql(catalog, schema, stage_name))
+        else:
+            rows = self._duck.execute_raw(
+                """
+                SELECT ? AS storage_name
+                FROM _fs_global._fs_information_schema._fs_stages
+                WHERE database_name = ? AND schema_name = ? AND name = ?
+                """,
+                [fqname, catalog, schema, stage_name],
+            )
+        if not rows:
+            raise stage.not_found_error(fqname)
+        return str(rows[0][0])
+
+    def _execute_copy_into(self, expression: exp.Copy, params: list[Any] | dict[Any, Any] | None) -> QueryResult:
+        transformed = self._lower_ast(expression)
+        assert isinstance(transformed, exp.Copy)
+        enc_db = encode_ident(self._database) if self._database else None
+        enc_schema = encode_ident(self._schema) if self._schema else None
+        bound = self.catalog.prepare(transformed, enc_db, enc_schema)
+        assert isinstance(bound.expression, exp.Copy) and bound.target is not None
+
+        self._begin_implicit_tx_if_needed()
+        try:
+            result = copy_into(
+                self._duck.raw,
+                enc_db,
+                enc_schema,
+                bound.expression,
+                self.table_stages,
+                self.catalog,
+                bound.target,
+                self.storage,
+                params,
+            )
+        except Exception as e:
+            if translated := backend.translate_duckdb_error(e, transformed=bound.expression):
+                raise translated from e
+            raise
+        bound.commit(in_transaction=self._in_transaction)
+        return self._cache(result)
+
+    def _execute_sql_step(
+        self,
+        step: SqlStep,
+        params: list[Any] | dict[Any, Any] | None,
+        *,
+        statement_type: StatementType,
+    ) -> QueryResult:
+        if step.is_ddl:
+            self._commit_if_active_for_ddl()
+
+        transformed = self._lower_ast(step.expression)
+        enc_db = encode_ident(self._database) if self._database else None
+        enc_schema = encode_ident(self._schema) if self._schema else None
+        bound = self.catalog.prepare(transformed, enc_db, enc_schema)
+
+        if bound.no_op:
+            bound.commit(in_transaction=self._in_transaction)
+            return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
+
+        transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck.raw), copy=False)
+        sql = transformed.sql(dialect="duckdb")
+        if not sql:
+            raise NotImplementedError(transformed.sql(dialect="snowflake"))
+        if step.seed and transformed.find(exp.Select):
+            sql = f"SELECT setseed({step.seed}); {sql}"
+
+        if step.is_dml:
+            self._begin_implicit_tx_if_needed()
+
+        step_params = params if transformed.find(exp.Placeholder) else None
+        mat = self._duck.execute_relation(sql, step_params, transformed=transformed)
+        bound.commit(in_transaction=self._in_transaction)
+
+        if step.switch_to_schema is not None:
+            db, sc = step.switch_to_schema
+            self._duck.set_schema(db, sc)
+            self._database = db
+            self.database_set = True
+            self._schema = sc
+            self.schema_set = True
+
+        if step.dropped_database is not None and step.dropped_database == self._database:
+            self._database = None
+            self._schema = None
+            self.database_set = False
+            self.schema_set = False
+
+        if step.dropped_schema is not None and self.schema_set:
+            dropped_db, dropped_sc = step.dropped_schema
+            if dropped_db == self._database and dropped_sc == self._schema:
+                self._reset_schema()
+
+        if step.result_kind == "status":
+            return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
+
+        if step.result_kind == "insert":
+            count = _affected_count(mat)
+            return self._cache(
+                QueryResult.dml_counts([("number of rows inserted", count)], statement_type=statement_type)
+            )
+
+        if step.result_kind == "update":
+            count = _affected_count(mat)
+            return self._cache(
+                QueryResult.dml_counts(
+                    [("number of rows updated", count), ("number of multi-joined rows updated", 0)],
+                    statement_type=statement_type,
+                    rowcount=count,
+                )
+            )
+
+        if step.result_kind == "delete":
+            count = _affected_count(mat)
+            return self._cache(
+                QueryResult.dml_counts([("number of rows deleted", count)], statement_type=statement_type)
+            )
+
+        if step.result_kind == "merge":
+            assert mat is not None
+            table, _ = mat
+            action_counts = Counter(
+                _MERGE_ACTION_TO_OP[action] for action in table.column(0).to_pylist() if action in _MERGE_ACTION_TO_OP
+            )
+            counts = [(f"number of rows {op}", action_counts[op]) for op in step.merge_ops]
+            return self._cache(QueryResult.dml_counts(counts, statement_type=statement_type))
+
+        if step.result_kind == "describe_table":
+            desc_sql = self.catalog.describe_sql(bound, enc_db, enc_schema)
+            desc_mat = self._duck.execute_relation(desc_sql)
+            assert desc_mat is not None
+            table, columns = desc_mat
+            return self._cache(
+                QueryResult(
+                    sfqid=str(uuid.uuid4()),
+                    statement_type=statement_type,
+                    columns=columns,
+                    table=table,
+                    rowcount=table.num_rows,
+                )
+            )
+
+        assert mat is not None
+        table, columns = mat
+        return self._cache(
+            QueryResult(
+                sfqid=str(uuid.uuid4()),
+                statement_type=statement_type,
+                columns=columns,
+                table=table,
+                rowcount=table.num_rows,
+            )
+        )
+
+    def _lower_ast(self, expression: Expr) -> Expr:
         enc_db = encode_ident(self._database) if self._database else None
         return (
-            expression.transform(lambda e: transforms.identifier(e, params), copy=False)
-            .transform(transforms.upper_case_unquoted_identifiers, copy=False)
-            .transform(transforms.alter_session, copy=False)
-            .transform(transforms.update_variables, variables=self.variables, copy=False)
+            expression.transform(transforms.upper_case_unquoted_identifiers, copy=False)
             .transform(transforms.current_version, copy=False)
             .transform(transforms.current_database_schema, copy=False)
-            .transform(transforms.set_schema, current_database=enc_db, copy=False)
-            .transform(transforms.create_database, db_path=self.db_path, copy=False)
-            .transform(transforms.extract_comment_on_columns, copy=False)
             .transform(transforms.information_schema_fs, copy=False)
             .transform(transforms.information_schema_databases, current_schema=self.schema, copy=False)
             .transform(transforms.drop_schema_cascade, copy=False)
-            .transform(transforms.tag, copy=False)
             .transform(transforms.semi_structured_types, copy=False)
             .transform(transforms.try_parse_json, copy=False)
             .transform(transforms.split, copy=False)
@@ -477,7 +893,6 @@ class Session:
             .transform(transforms.flatten, copy=False)
             .transform(transforms.regex_replace, copy=False)
             .transform(transforms.regex_substr, copy=False)
-            .transform(transforms.result_scan, copy=False)
             .transform(transforms.sequence_nextval, copy=False)
             .transform(transforms.values_columns, copy=False)
             .transform(transforms.to_date, copy=False)
@@ -517,367 +932,16 @@ class Session:
             .transform(lambda e: transforms.show_keys(e, enc_db, kind="UNIQUE"), copy=False)
             .transform(lambda e: transforms.show_keys(e, enc_db, kind="FOREIGN"), copy=False)
             .transform(transforms.show_users, copy=False)
-            .transform(transforms.create_user, copy=False)
             .transform(transforms.haversine, copy=False)
             .transform(transforms.hex_string, copy=False)
             .transform(transforms.sha256, copy=False)
             .transform(transforms.create_clone, copy=False)
             .transform(transforms.alias_in_join, copy=False)
-            .transform(transforms.alter_table_strip_cluster_by, copy=False)
             .transform(transforms.numeric_agg_implicit_cast, copy=False)
-            .transform(
-                lambda e: transforms.create_stage(e, self.database, self.schema, self.storage),
-                copy=False,
-            )
-            .transform(lambda e: transforms.create_file_format(e, self.database, self.schema), copy=False)
-            .transform(
-                lambda e: transforms.list_stage(e, self.database, self.schema, self.table_stages),
-                copy=False,
-            )
-            .transform(
-                lambda e: transforms.put_stage(e, self.database, self.schema, params, self.table_stages),
-                copy=False,
-            )
-        )
-
-    @staticmethod
-    def _transform_explode(expression: Expr) -> list[Expr]:
-        auto_seq_result = transforms.create_table_autoincrement(expression)
-        if len(auto_seq_result) > 1:
-            return auto_seq_result
-
-        merge_result = transforms.merge(expression)
-        if len(merge_result) > 1:
-            return merge_result
-
-        alter_result = transforms.alter_table_add_multiple_columns(expression)
-        if len(alter_result) > 1:
-            return alter_result
-
-        overwrite_result = transforms.insert_overwrite(expression)
-        if len(overwrite_result) > 1:
-            return overwrite_result
-
-        return [expression]
-
-    def _execute_transformed(
-        self,
-        transformed: Expr,
-        params: MutableParams | None = None,
-        *,
-        statement_type: StatementType = StatementType.UNKNOWN,
-    ) -> QueryResult:
-        cmd = expr.key_command(transformed)
-
-        if (
-            cmd == "CREATE"
-            and isinstance(transformed, exp.Command)
-            and re.search(r"\bMACRO\b", transformed.expression, re.IGNORECASE)
-        ):
-            raise snowflake.connector.errors.ProgrammingError(
-                msg="SQL compilation error:\nsyntax error line 1 at position 0 unexpected 'AS'.",
-                errno=1003,
-                sqlstate="42000",
-            )
-
-        if sfqid := transformed.args.get("result_scan_sfqid"):
-            if (source := self.results_cache.get(sfqid)) is None:
-                raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"Statement {sfqid} not found", errno=709, sqlstate="02000"
-                )
-            if source.is_put:
-                raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"Result for query {sfqid} has expired", errno=710, sqlstate="02000"
-                )
-            return self._cache(
-                QueryResult(
-                    sfqid=str(uuid.uuid4()),
-                    statement_type=StatementType.SELECT,
-                    columns=source.columns,
-                    table=source.table,
-                    rowcount=source.table.num_rows,
-                    transformed=transformed,
-                )
-            )
-
-        is_ddl = (
-            (
-                isinstance(transformed, (exp.Alter, exp.Comment, exp.Create, exp.Drop, exp.TruncateTable))
-                and not transformed.args.get("merge_internal")
-            )
-            or bool(transformed.args.get("create_stage_name"))
-            or bool(transformed.args.get("col_comments"))
-        )
-        if is_ddl and (self._in_transaction or not self._autocommit):
-            self._duck.commit()
-            self._in_transaction = False
-
-        enc_db = encode_ident(self._database) if self._database else None
-        enc_schema = encode_ident(self._schema) if self._schema else None
-        bound = self.catalog.prepare(transformed, enc_db, enc_schema)
-        transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck.raw), copy=False)
-        cmd = expr.key_command(transformed)
-
-        sql = transformed.sql(dialect="duckdb")
-
-        if not sql:
-            raise NotImplementedError(transformed.sql(dialect="snowflake"))
-
-        if transformed.find(exp.Select) and (seed := transformed.args.get("seed")):
-            sql = f"SELECT setseed({seed}); {sql}"
-
-        result_sql: str | None = None
-        synthetic_result: QueryResult | None = None
-
-        if (
-            not self._autocommit
-            and isinstance(transformed, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Copy))
-            and not transformed.args.get("create_stage_name")
-            and not transformed.args.get("create_file_format_name")
-            and not self._in_transaction
-        ):
-            self._duck.begin()
-            self._in_transaction = True
-
-        affected_count = None
-        result: pa.Table | None = None
-        columns: tuple[Column, ...] | None = None
-        is_use_op = bool(transformed.args.get("set_schema") or transformed.args.get("set_database"))
-        try:
-            if isinstance(transformed, exp.Copy):
-                assert bound.target is not None
-                synthetic_result = copy_into(
-                    self._duck.raw,
-                    enc_db,
-                    enc_schema,
-                    transformed,
-                    self.table_stages,
-                    self.catalog,
-                    bound.target,
-                    self.storage,
-                    params,
-                )
-            elif transformed.args.get("create_file_format_name"):
-                (affected_count,) = self._duck.execute_meta(sql, params)[0]
-            else:
-                mat = self._duck.execute_relation(sql, params, transformed=transformed, is_use_op=is_use_op)
-                if mat is not None:
-                    result, columns = mat
-        except duckdb.TransactionException as e:
-            if "cannot rollback - no transaction is active" in str(
-                e
-            ) or "cannot commit - no transaction is active" in str(e):
-                synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
-            else:
-                raise e
-        except Exception as e:
-            if translated := backend.translate_duckdb_error(e, transformed=transformed, is_use_op=is_use_op):
-                raise translated from e
-            raise
-
-        if isinstance(transformed, exp.Transaction):
-            self._in_transaction = True
-        elif isinstance(transformed, (exp.Commit, exp.Rollback)):
-            self._in_transaction = False
-
-        bound.commit(in_transaction=self._in_transaction)
-
-        if set_database := transformed.args.get("set_database"):
-            self._database = decode_ident(set_database)
-            self.database_set = True
-            if not transformed.args.get("set_schema"):
-                self._reset_schema()
-            synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
-
-        if set_schema := transformed.args.get("set_schema"):
-            self._schema = "INFORMATION_SCHEMA" if set_schema == "_FS_INFORMATION_SCHEMA" else decode_ident(set_schema)
-            self.schema_set = True
-            synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
-
-        elif (set_autocommit := transformed.args.get("set_autocommit")) is not None:
-            self.set_autocommit(set_autocommit)
-
-        elif create_db_name := transformed.args.get("create_db_name"):
-            logical_db = decode_ident(create_db_name)
-            self._init_database(logical_db)
-            synthetic_result = QueryResult.status(
-                f"Database {logical_db} successfully created.",
-                statement_type=statement_type,
-                transformed=transformed,
-            )
-
-        elif stage_name := transformed.args.get("create_stage_name"):
-            affected_count = _affected_count(result)
-            if affected_count > 0:
-                synthetic_result = QueryResult.status(
-                    f"Stage area {stage_name} successfully created.",
-                    statement_type=statement_type,
-                    transformed=transformed,
-                )
-            elif transformed.args.get("create_stage_if_not_exists"):
-                synthetic_result = QueryResult.status(
-                    f"{stage_name} already exists, statement succeeded.",
-                    statement_type=statement_type,
-                    transformed=transformed,
-                )
-            else:
-                raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"SQL compilation error:\nObject '{stage_name}' already exists.",
-                    errno=2002,
-                    sqlstate="42710",
-                )
-
-        elif format_name := transformed.args.get("create_file_format_name"):
-            assert affected_count is not None
-            if affected_count > 0:
-                synthetic_result = QueryResult.status(
-                    f"File format {format_name} successfully created.",
-                    statement_type=statement_type,
-                    transformed=transformed,
-                )
-            elif transformed.args.get("create_file_format_if_not_exists"):
-                synthetic_result = QueryResult.status(
-                    f"{format_name} already exists, statement succeeded.",
-                    statement_type=statement_type,
-                    transformed=transformed,
-                )
-            else:
-                raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"SQL compilation error:\nObject '{format_name}' already exists.",
-                    errno=2002,
-                    sqlstate="42710",
-                )
-
-        elif transformed.args.get("list_stage_name") or transformed.args.get("put_stage_data"):
-            result_sql = stage.complete_stage_lookup(transformed, _first_row(result), self.storage)
-
-        elif cmd == "INSERT":
-            affected_count = _affected_count(result)
-            synthetic_result = QueryResult.dml_counts(
-                [("number of rows inserted", affected_count)],
-                statement_type=statement_type,
-                transformed=transformed,
-            )
-
-        elif cmd == "UPDATE":
-            affected_count = _affected_count(result)
-            synthetic_result = QueryResult.dml_counts(
-                [("number of rows updated", affected_count), ("number of multi-joined rows updated", 0)],
-                statement_type=statement_type,
-                rowcount=affected_count,
-                transformed=transformed,
-            )
-
-        elif cmd == "DELETE":
-            affected_count = _affected_count(result)
-            synthetic_result = QueryResult.dml_counts(
-                [("number of rows deleted", affected_count)],
-                statement_type=statement_type,
-                transformed=transformed,
-            )
-
-        elif cmd in {"TRUNCATETABLE", "COMMIT", "ROLLBACK", "TRANSACTION"}:
-            synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
-
-        elif cmd in {"DESCRIBE TABLE", "DESCRIBE VIEW"}:
-            result_sql = self.catalog.describe_sql(bound, enc_db, enc_schema)
-
-        elif eid := transformed.find(exp.Identifier, bfs=False):
-            raw_ident = bound.target.table if bound.target is not None else eid.name
-            ident = decode_ident(raw_ident)
-            if cmd == "CREATE SCHEMA" and ident:
-                table = transformed.find(exp.Table)
-                assert table and table.db
-                database = decode_ident(table.catalog) if table.catalog else self._database
-                assert database
-                schema = decode_ident(table.db)
-                self._duck.set_schema(database, schema)
-                self._database = database
-                self.database_set = True
-                self._schema = schema
-                self.schema_set = True
-                synthetic_result = QueryResult.status(
-                    f"Schema {ident} successfully created.", statement_type=statement_type, transformed=transformed
-                )
-
-            elif cmd == "CREATE SEQUENCE" and ident:
-                synthetic_result = QueryResult.status(
-                    f"Sequence {ident} successfully created.", statement_type=statement_type, transformed=transformed
-                )
-
-            elif cmd == "CREATE TABLE" and ident:
-                synthetic_result = QueryResult.status(
-                    f"Table {ident} successfully created.", statement_type=statement_type, transformed=transformed
-                )
-
-            elif cmd.startswith("ALTER") and ident:
-                synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
-
-            elif cmd == "CREATE VIEW" and ident:
-                synthetic_result = QueryResult.status(
-                    f"View {ident} successfully created.", statement_type=statement_type, transformed=transformed
-                )
-
-            elif cmd.startswith("DROP") and ident:
-                synthetic_result = QueryResult.status(
-                    f"{ident} successfully dropped.", statement_type=statement_type, transformed=transformed
-                )
-
-                if cmd == "DROP DATABASE" and ident == self._database:
-                    self._database = None
-                    self._schema = None
-                    self.database_set = False
-                    self.schema_set = False
-
-                elif cmd == "DROP SCHEMA" and self.schema_set:
-                    table = transformed.find(exp.Table)
-                    assert table and table.db
-                    dropped_db = decode_ident(table.catalog) if table.catalog else self._database
-                    if dropped_db == self._database and decode_ident(table.db) == self._schema:
-                        self._reset_schema()
-        elif (
-            cmd == "CREATE"
-            and isinstance(transformed, exp.Command)
-            and isinstance(transformed.expression, str)
-            and transformed.expression.upper().startswith(" SECRET")
-        ):
-            match = re.search(r"SECRET\s+(\w+)\s*\(", transformed.expression, re.IGNORECASE)
-            secret_name = match[1].upper() if match else "UNKNOWN"
-            synthetic_result = QueryResult.status(
-                f"Secret {secret_name} successfully created.", statement_type=statement_type, transformed=transformed
-            )
-
-        if synthetic_result is not None:
-            return self._cache(synthetic_result)
-
-        if result_sql:
-            mat = self._duck.execute_relation(result_sql)
-            assert mat is not None
-            result, columns = mat
-
-        assert result is not None and columns is not None
-        if transformed.args.get("merge_counts"):
-            affected_count = int(sum(cast(pa.Scalar, c[0]).as_py() for c in result.columns))
-        rowcount = affected_count if affected_count is not None else result.num_rows
-        return self._cache(
-            QueryResult(
-                sfqid=str(uuid.uuid4()),
-                statement_type=statement_type,
-                columns=columns,
-                table=result,
-                rowcount=rowcount,
-                transformed=transformed,
-                is_put=bool(transformed.args.get("put_stage_data")),
-            )
         )
 
 
-def _affected_count(table: pa.Table | None) -> int:
-    assert table is not None
-    return cast(pa.Scalar, table.column(0)[0]).as_py()
-
-
-def _first_row(table: pa.Table | None) -> tuple | None:
-    if table is None or table.num_rows == 0:
-        return None
-    return tuple(cast(pa.Scalar, column[0]).as_py() for column in table.columns)
+def _affected_count(mat: tuple[pa.Table, tuple[Column, ...]] | None) -> int:
+    assert mat is not None
+    table, _ = mat
+    return int(cast(pa.Scalar, table.column(0)[0]).as_py())

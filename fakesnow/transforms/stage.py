@@ -1,39 +1,22 @@
 from __future__ import annotations
 
-import datetime
 import uuid
-from typing import TYPE_CHECKING, TypedDict
-from urllib.request import url2pathname
+from typing import TYPE_CHECKING
 
 import snowflake.connector.errors
-import sqlglot
 from duckdb import DuckDBPyConnection
-from sqlglot import Expr, exp
+from sqlglot import exp
 
-from fakesnow.expr import decode_ident, encode_ident, normalise_ident
-from fakesnow.params import MutableParams
-from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.transforms.options import parse_options
+from fakesnow.backend import decode_ident, encode_ident
+from fakesnow.storage import is_table_stage
+from fakesnow.types import Ident
 
 if TYPE_CHECKING:
     from fakesnow.session_catalog import SessionCatalog
 
 
-class PutStage(TypedDict):
-    stage_name: str
-    stage_path: str
-    source: str
-    directory: str
-    auto_compress: bool
-
-
 class TableStages:
-    """Resolve implicit table stages, including session-local temporary tables.
-
-    Temporary-table ownership is delegated to SessionCatalog. Storage for a temporary
-    table stage is keyed by session and generated temp_id, so it stays isolated between
-    sessions, follows logical renames, and vanishes when the table or its schema is dropped.
-    """
+    """Resolve implicit table stages, including session-local temporary tables."""
 
     def __init__(self, duck_conn: DuckDBPyConnection, catalog: SessionCatalog):
         self._duck_conn = duck_conn
@@ -59,10 +42,7 @@ class TableStages:
         return rows[0][0]
 
     def lookup_sql(self, catalog: str, schema: str, stage_name: str) -> str:
-        """SQL returning the storage name of the table stage, or no rows if the table does not exist.
-
-        A temporary table shadows a permanent table of the same name, but only in the schema it was created in.
-        """
+        """SQL returning the storage name of the table stage, or no rows if the table does not exist."""
         table_name = stage_name[1:]
         enc_catalog = encode_ident(catalog)
         enc_schema = encode_ident(schema)
@@ -86,186 +66,6 @@ class TableStages:
         """
 
 
-def create_stage(
-    expression: Expr,
-    current_database: str | None,
-    current_schema: str | None,
-    storage: StageStorage | None = None,
-) -> Expr:
-    """Transform CREATE STAGE to an INSERT statement for the fake stages table."""
-    if not (
-        isinstance(expression, exp.Create)
-        and (kind := expression.args.get("kind"))
-        and isinstance(kind, str)
-        and kind.upper() == "STAGE"
-        and (table := expression.find(exp.Table))
-    ):
-        return expression
-
-    ident = table.this
-    if not isinstance(ident, exp.Identifier):
-        raise snowflake.connector.errors.ProgrammingError(
-            msg=f"SQL compilation error:\nInvalid identifier type {ident.__class__.__name__} for stage name.",
-            errno=1003,
-            sqlstate="42000",
-        )
-
-    catalog = decode_ident(table.catalog) if table.catalog else current_database
-    schema = decode_ident(table.db) if table.db else current_schema
-    stage_name = decode_ident(ident.this)
-    now = datetime.datetime.now(datetime.UTC).isoformat()
-
-    is_temp = False
-    url = ""
-    properties = expression.args.get("properties") or []
-    for prop in properties:
-        if isinstance(prop, exp.TemporaryProperty):
-            is_temp = True
-        elif (
-            isinstance(prop, exp.Property)
-            and isinstance(prop.this, exp.Var)
-            and isinstance(prop.this.this, str)
-            and prop.this.this.upper() == "URL"
-        ):
-            value = prop.args.get("value")
-            if isinstance(value, exp.Literal):
-                url = value.this
-
-    # Determine cloud provider based on url
-    cloud = "AWS" if url.startswith("s3://") else None
-
-    stage_type = ("EXTERNAL" if url else "INTERNAL") + (" TEMPORARY" if is_temp else "")
-
-    replace = expression.args.get("replace")
-    if_not_exists = expression.args.get("exists")
-
-    # Quoted identifiers and the URL may contain any character, so embed them as escaped literals.
-    name_sql, catalog_sql, schema_sql, url_sql = (
-        exp.Literal.string(value).sql(dialect="duckdb") for value in (stage_name, catalog, schema, url)
-    )
-    guard = (
-        ""
-        if replace
-        else f"""
-        WHERE NOT EXISTS (
-            SELECT 1 FROM _fs_global._fs_information_schema._fs_stages
-            WHERE name = {name_sql} AND database_name = {catalog_sql} AND schema_name = {schema_sql}
-        )"""
-    )
-    insert_sql = f"""
-        INSERT {"OR REPLACE" if replace else ""} INTO _fs_global._fs_information_schema._fs_stages
-        (created_on, name, database_name, schema_name, url, has_credentials, has_encryption_key, owner,
-        comment, region, type, cloud, notification_channel, storage_integration, endpoint, owner_role_type,
-        directory_enabled)
-        SELECT
-            '{now}', {name_sql}, {catalog_sql}, {schema_sql}, {url_sql}, 'N', 'N', 'SYSADMIN',
-            '', NULL, '{stage_type}', {f"'{cloud}'" if cloud else "NULL"}, NULL, NULL, NULL, 'ROLE',
-            'N'
-        {guard}
-        """
-    transformed = sqlglot.parse_one(insert_sql, read="duckdb")
-    transformed.args["create_stage_name"] = stage_name
-    transformed.args["create_stage_if_not_exists"] = if_not_exists
-    if replace and storage is not None:
-        # A replaced stage starts empty. Its directory may not exist yet, but other cleanup failures
-        # must prevent the replacement from succeeding with stale files.
-        storage.delete_stage(f"{catalog}.{schema}.{stage_name}")
-    return transformed
-
-
-def list_stage(
-    expression: Expr, current_database: str | None, current_schema: str | None, table_stages: TableStages
-) -> Expr:
-    """Transform LIST to list file system operation.
-
-    See https://docs.snowflake.com/en/sql-reference/sql/list
-    """
-    if not isinstance(expression, exp.ListStage):
-        return expression
-
-    if expression.args.get("pattern") is not None:
-        raise NotImplementedError("LIST with PATTERN")
-
-    argument = expression.this.name
-    if argument.startswith("'"):
-        argument = sqlglot.parse_one(argument, read="snowflake").name
-    if not argument.startswith("@"):
-        raise snowflake.connector.errors.ProgrammingError(
-            msg="SQL compilation error:\nsyntax error in LIST stage reference.", errno=1003, sqlstate="42000"
-        )
-    var = argument[1:]
-    catalog, schema, stage_name = parts_from_var(var, current_database=current_database, current_schema=current_schema)
-
-    transformed = sqlglot.parse_one(stage_lookup_sql(catalog, schema, stage_name, table_stages), read="duckdb")
-    transformed.args["list_stage_name"] = f"{catalog}.{schema}.{stage_name}"
-    return transformed
-
-
-def put_stage(
-    expression: Expr,
-    current_database: str | None,
-    current_schema: str | None,
-    params: MutableParams | None,
-    table_stages: TableStages,
-) -> Expr:
-    """Transform PUT to a SELECT statement to locate the stage.
-
-    See https://docs.snowflake.com/en/sql-reference/sql/put
-    """
-    if not isinstance(expression, exp.Put):
-        return expression
-
-    assert isinstance(expression.this, exp.Literal), "PUT command requires a file path as a literal"
-    source = expression.this.this
-    # PUT sources are filesystem paths, including client refreshes like file://data[1].csv.gz.
-    # Preserve glob characters, # and relative paths rather than parsing them as URL components.
-    if source[:7].lower() == "file://":
-        source = source[7:]
-    authority, separator, rest = source.partition("/")
-    if authority.lower() == "localhost":
-        source = separator + rest
-    src_path = url2pathname(source)
-    target = expression.args["target"]
-
-    assert isinstance(target, exp.Var), f"{target} is not a exp.Var"
-    this = target.text("this")
-    if this == "?":
-        if not (isinstance(params, list) and len(params) == 1):
-            raise NotImplementedError("PUT requires a single parameter for the stage name")
-        this = params.pop(0)
-    if not this.startswith("@"):
-        msg = f"SQL compilation error:\n{this} does not start with @"
-        raise snowflake.connector.errors.ProgrammingError(
-            msg=msg,
-            errno=1003,
-            sqlstate="42000",
-        )
-    # strip leading @ and separate the case-sensitive path from the stage name
-    var, _, path = this[1:].partition("/")
-    catalog, schema, stage_name = parts_from_var(var, current_database=current_database, current_schema=current_schema)
-
-    options = parse_options(expression.args.get("properties") or [])
-    auto_compress = options.get("AUTO_COMPRESS", True)
-    if not isinstance(auto_compress, bool):
-        raise snowflake.connector.errors.ProgrammingError(
-            msg="Invalid value specified for property 'AUTO_COMPRESS'",
-            errno=1481,
-            sqlstate="42601",
-        )
-
-    transformed = sqlglot.parse_one(stage_lookup_sql(catalog, schema, stage_name, table_stages), read="duckdb")
-    transformed.args["put_stage_data"] = {
-        "stage_name": f"{catalog}.{schema}.{stage_name}",
-        "stage_path": path,
-        "source": src_path,
-        # Filled after the lookup resolves the table instance (including temporary shadowing).
-        "directory": "",
-        "auto_compress": auto_compress,
-    }
-
-    return transformed
-
-
 def not_found_error(fqname: str) -> snowflake.connector.errors.ProgrammingError:
     """Build a missing-stage error using Snowflake's table-stage identifier quoting."""
     namespace, _, stage_name = fqname.rpartition(".")
@@ -278,58 +78,24 @@ def not_found_error(fqname: str) -> snowflake.connector.errors.ProgrammingError:
     )
 
 
-def stage_lookup_sql(catalog: str, schema: str, stage_name: str, table_stages: TableStages) -> str:
-    """SQL returning the storage identity of the single resolved stage, or no rows."""
-    if is_table_stage(stage_name):
-        return table_stages.lookup_sql(catalog, schema, stage_name)
-    storage_name, catalog_sql, schema_sql, name_sql = (
-        exp.Literal.string(value).sql(dialect="duckdb")
-        for value in (f"{catalog}.{schema}.{stage_name}", catalog, schema, stage_name)
-    )
-    return f"""
-        SELECT {storage_name} AS storage_name
-        from _fs_global._fs_information_schema._fs_stages
-        where database_name = {catalog_sql} and schema_name = {schema_sql} and name = {name_sql}
-    """
-
-
-def complete_stage_lookup(expression: Expr, result: tuple | None, storage: StageStorage) -> str:
-    """Complete PUT/LIST using resolved storage without leaking lookup details to the cursor."""
-    list_stage_name = expression.args.get("list_stage_name")
-    put: PutStage | None = expression.args.get("put_stage_data")
-    stage_name = list_stage_name or (put["stage_name"] if put else None)
-    assert stage_name
-    if result is None:
-        raise not_found_error(stage_name)
-    storage_name = result[0]
-    if list_stage_name:
-        return storage.list_stage_files_sql(storage_name)
-    assert put
-    put["directory"] = storage.internal_dir(storage_name, put["stage_path"])
-    return "SELECT 'Statement executed successfully.' AS status"
-
-
 def _normalise_stage_part(part: str) -> str:
     if is_table_stage(part):
-        return f"%{normalise_ident(part[1:])}"
-    return normalise_ident(part)
+        return f"%{Ident.parse(part[1:]).value}"
+    return Ident.parse(part).value
 
 
 def parts_from_var(var: str, current_database: str | None, current_schema: str | None) -> tuple[str, str, str]:
     parts = var.split(".")
     if len(parts) == 3:
-        # Fully qualified name
-        database_name = normalise_ident(parts[0])
-        schema_name = normalise_ident(parts[1])
+        database_name = Ident.parse(parts[0]).value
+        schema_name = Ident.parse(parts[1]).value
         name = _normalise_stage_part(parts[2])
     elif len(parts) == 2:
-        # Schema + stage name
         assert current_database, "Current database must be set when stage name is not fully qualified"
         database_name = decode_ident(current_database)
-        schema_name = normalise_ident(parts[0])
+        schema_name = Ident.parse(parts[0]).value
         name = _normalise_stage_part(parts[1])
     elif len(parts) == 1:
-        # Stage name only
         assert current_database, "Current database must be set when stage name is not fully qualified"
         assert current_schema, "Current schema must be set when stage name is not fully qualified"
         database_name = decode_ident(current_database)

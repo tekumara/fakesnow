@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from string import Template
 from typing import cast
 
@@ -10,11 +9,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
-from fakesnow.expr import decode_ident, encode_ident, sql_decode
-from fakesnow.params import MutableParams, pop_qmark_param
-from fakesnow.variables import Variables
-
-SUCCESS_NOP = sqlglot.parse_one("SELECT 'Statement executed successfully.' as status")
+from fakesnow.backend import decode_ident, encode_ident, sql_decode
 
 # the version fakesnow reports as the snowflake server version, both from CURRENT_VERSION() and in
 # the login response. clients gate on the major version, eg: flyway won't run below snowflake 3.
@@ -278,39 +273,6 @@ def current_database_schema(expression: Expr) -> Expr:
         if isinstance(expression.parent, exp.Select):
             return exp.Alias(this=decoded, alias=exp.Identifier(this=fn, quoted=True))
         return decoded
-
-    return expression
-
-
-# TODO: move this into a Dialect as a transpilation
-def create_database(expression: Expr, db_path: Path | None = None) -> Expr:
-    """Transform create database to attach database.
-
-    Example:
-        >>> import sqlglot
-        >>> sqlglot.parse_one("CREATE database foo").transform(create_database).sql()
-        'ATTACH DATABASE ':memory:' as foo'
-    Args:
-        expression (Expr): the expression that will be transformed.
-
-    Returns:
-        Expr: The transformed expression, with the database name stored in the create_db_name arg.
-    """
-
-    if isinstance(expression, exp.Create) and str(expression.args.get("kind")).upper() == "DATABASE":
-        ident = expression.find(exp.Identifier)
-        assert ident, f"No identifier in {expression.sql}"
-        db_name = ident.this
-        db_file = f"{db_path / db_name}.db" if db_path else ":memory:"
-
-        if_not_exists = "IF NOT EXISTS " if expression.args.get("exists") else ""
-
-        as_name = f'"{db_name}"' if ident.quoted else db_name
-        return exp.Command(
-            this="ATTACH",
-            expression=exp.Literal(this=f"{if_not_exists}DATABASE '{db_file}' AS {as_name}", is_string=True),
-            create_db_name=db_name,
-        )
 
     return expression
 
@@ -609,36 +571,6 @@ def datediff_string_literal_timestamp_cast(expression: Expr) -> Expr:
     return new_datediff
 
 
-def extract_comment_on_columns(expression: Expr) -> Expr:
-    """Extract column comments, removing it from the Expression.
-
-    duckdb doesn't support comments. So we remove them from the expression and store them in the column_comment arg.
-    We also replace the transform the expression to NOP if the statement can't be executed by duckdb.
-
-    Args:
-        expression (Expr): the expression that will be transformed.
-
-    Returns:
-        Expr: The transformed expression, with any comment stored in the new 'table_comment' arg.
-    """
-
-    if isinstance(expression, exp.Alter) and (actions := expression.args.get("actions")):
-        new_actions: list[Expr] = []
-        col_comments: list[tuple[str, str]] = []
-        for a in actions:
-            if isinstance(a, exp.AlterColumn) and (comment := a.args.get("comment")):
-                col_comments.append((a.name, comment.this))
-            else:
-                new_actions.append(a)
-        if not new_actions:
-            expression = SUCCESS_NOP.copy()
-        else:
-            expression.set("actions", new_actions)
-        expression.args["col_comments"] = col_comments
-
-    return expression
-
-
 def flatten(expression: Expr) -> Expr:
     """Flatten an array or object.
 
@@ -707,60 +639,6 @@ def haversine(expression: Expr) -> Expr:
     if isinstance(expression, exp.Anonymous) and expression.name.upper() == "HAVERSINE":
         return exp.Anonymous(this="_fs_global.main._fs_haversine", expressions=expression.expressions)
     return expression
-
-
-def identifier(expression: Expr, params: MutableParams | None) -> Expr:
-    """Convert identifier function to an identifier or table.
-
-    See https://docs.snowflake.com/en/sql-reference/identifier-literal
-    """
-
-    if not isinstance(expression, exp.Table):
-        return expression
-
-    if (
-        isinstance(expression.this, exp.Anonymous)
-        and isinstance(expression.this.this, str)
-        and expression.this.this.upper() == "IDENTIFIER"
-    ):
-        arg = expression.this.expressions[0]
-    elif isinstance(expression.this, exp.DynamicIdentifier):
-        arg = expression.this.this
-    else:
-        return expression
-
-    # ? is parsed as exp.Placeholder
-    if isinstance(arg, exp.Placeholder):
-        val = str(pop_qmark_param(params, arg.root(), arg))
-    elif isinstance(arg, Expr):
-        val = arg.name
-    else:
-        val = str(arg)
-
-    # If the whole identifier is quoted, treat as a single quoted identifier inside a Table node
-    if val.startswith('"') and val.endswith('"'):
-        return exp.Table(this=exp.Identifier(this=val[1:-1], quoted=True))
-
-    # Split a dotted identifier string into parts, identifying and stripping quoted segments
-    parts = [(p[1:-1], True) if p.startswith('"') and p.endswith('"') else (p, False) for p in val.split(".")]
-    if len(parts) == 1:
-        return exp.Table(this=exp.Identifier(this=parts[0][0], quoted=parts[0][1]))
-    elif len(parts) == 2:
-        # db.table
-        return exp.Table(
-            this=exp.Identifier(this=parts[1][0], quoted=parts[1][1]),
-            db=exp.Identifier(this=parts[0][0], quoted=parts[0][1]),
-        )
-    elif len(parts) == 3:
-        # catalog.db.table
-        return exp.Table(
-            this=exp.Identifier(this=parts[2][0], quoted=parts[2][1]),
-            db=exp.Identifier(this=parts[1][0], quoted=parts[1][1]),
-            catalog=exp.Identifier(this=parts[0][0], quoted=parts[0][1]),
-        )
-    else:
-        # fallback: treat as a single identifier
-        return exp.Table(this=exp.Identifier(this=val, quoted=False))
 
 
 _SIMPLE_JSON_KEY = re.compile(r"^[A-Za-z0-9_]+$")
@@ -944,13 +822,6 @@ def random(expression: Expr) -> Expr:
         )
 
         rand.replace(new_rand)
-
-        # convert seed to double between 0 and 1 by dividing by max INTEGER (int32)
-        # (not max BIGINT (int64) because we don't have enough floating point precision to distinguish seeds)
-        # then attach to SELECT as the seed arg
-        # (we can't attach it to exp.Rand because it will be rendered in the sql)
-        if rand.this and isinstance(rand.this, exp.Literal):
-            expression.args["seed"] = f"{rand.this}/2147483647-0.5"
 
     return expression
 
@@ -1144,126 +1015,12 @@ def regex_substr(expression: Expr) -> Expr:
     return expression
 
 
-# TODO: move this into a Dialect as a transpilation
-def set_schema(expression: Expr, current_database: str | None) -> Expr:
-    """Transform USE SCHEMA/DATABASE to SET schema.
-
-    Example:
-        >>> import sqlglot
-        >>> sqlglot.parse_one("USE SCHEMA bar").transform(set_schema, current_database="foo").sql()
-        "SET schema = 'foo.bar'"
-        >>> sqlglot.parse_one("USE SCHEMA foo.bar").transform(set_schema).sql()
-        "SET schema = 'foo.bar'"
-        >>> sqlglot.parse_one("USE DATABASE marts").transform(set_schema).sql()
-        "SET schema = 'marts.main'"
-        >>> sqlglot.parse_one("USE ROLE analyst").transform(set_schema).sql()
-        "SELECT 'Statement executed successfully.' AS status"
-
-        See tests for more examples.
-    Args:
-        expression (Expr): the expression that will be transformed.
-
-    Returns:
-        Expr: A SET schema expression if the input is a USE
-            expression, otherwise expression is returned as-is.
-    """
-
-    if (
-        isinstance(expression, exp.Use)
-        and (kind := expression.args.get("kind"))
-        and isinstance(kind, exp.Var)
-        and kind.name
-    ):
-        if kind.name.upper() not in ["SCHEMA", "DATABASE"]:
-            # duckdb has no roles or warehouses, so USE ROLE/WAREHOUSE is a NOP
-            return SUCCESS_NOP
-
-        assert expression.this, f"No identifier for USE expression {expression}"
-
-        if kind.name.upper() == "DATABASE":
-            # duckdb's default schema is main
-            database = expression.this.name
-            return exp.Command(
-                this="SET", expression=exp.Literal.string(f"schema = '{database}.main'"), set_database=database
-            )
-        else:
-            # SCHEMA
-            if db := expression.this.args.get("db"):
-                db_name = db.name
-                set_database = db_name
-            else:
-                # isn't qualified with a database
-                db_name = current_database
-                set_database = None
-
-            # assertion always true because check_db_schema is called before this
-            assert db_name
-
-            schema = expression.this.name
-            if schema == "MAIN":
-                # DuckDB creates an internal lowercase 'main' schema in every database, which fakesnow
-                # hides from INFORMATION_SCHEMA/SHOW SCHEMAS; reject unquoted USE SCHEMA main rather
-                # than silently binding to it. Quoted "main" is PUA-encoded and unaffected.
-                raise snowflake.connector.errors.ProgrammingError(
-                    msg="SQL compilation error:\nObject does not exist, or operation cannot be performed.",
-                    errno=2043,
-                    sqlstate="02000",
-                )
-            return exp.Command(
-                this="SET",
-                expression=exp.Literal.string(f"schema = '{db_name}.{schema}'"),
-                set_database=set_database,
-                set_schema=schema,
-            )
-
-    return expression
-
-
 def split(expression: Expr) -> Expr:
     """
     Convert output of duckdb str_split from varchar[] to JSON array to match Snowflake.
     """
     if isinstance(expression, exp.Split):
         return exp.Anonymous(this="to_json", expressions=[expression])
-
-    return expression
-
-
-def tag(expression: Expr) -> Expr:
-    """Handle tags. Transfer tags into upserts of the tag table.
-
-    duckdb doesn't support tags. In lieu of a full implementation, for now we make it a NOP.
-
-    Example:
-        >>> import sqlglot
-        >>> sqlglot.parse_one("ALTER TABLE table1 SET TAG foo='bar'").transform(tag).sql()
-        "SELECT 'Statement executed successfully.'"
-    Args:
-        expression (Expr): the expression that will be transformed.
-
-    Returns:
-        Expr: The transformed expression.
-    """
-
-    if isinstance(expression, exp.Alter) and (actions := expression.args.get("actions")):
-        for a in actions:
-            if isinstance(a, exp.AlterSet) and a.args.get("tag"):
-                return SUCCESS_NOP
-    elif (
-        isinstance(expression, exp.Command)
-        and (cexp := expression.args.get("expression"))
-        and isinstance(cexp, str)
-        and "SET TAG" in cexp.upper()
-    ):
-        # alter table modify column set tag
-        return SUCCESS_NOP
-    elif (
-        isinstance(expression, (exp.Create, exp.Drop))
-        and (kind := expression.args.get("kind"))
-        and isinstance(kind, str)
-        and kind.upper() == "TAG"
-    ):
-        return SUCCESS_NOP
 
     return expression
 
@@ -1638,77 +1395,6 @@ def create_table_as(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
     return expression
 
 
-def create_user(expression: Expr) -> Expr:
-    """Transform CREATE USER to a query against the global database's information_schema._fs_users table.
-
-    https://docs.snowflake.com/en/sql-reference/sql/create-user
-    """
-    # XXX: this is a placeholder. We need to implement the full CREATE USER syntax, but
-    #      sqlglot doesnt yet support Create for snowflake.
-    if isinstance(expression, exp.Command) and expression.this == "CREATE":
-        sub_exp = expression.expression.strip()
-        if sub_exp.upper().startswith("USER"):
-            _, name, *ignored = sub_exp.split(" ")
-            if ignored:
-                raise NotImplementedError(f"`CREATE USER` with {ignored}")
-            return sqlglot.parse_one(
-                f"INSERT INTO _fs_global._fs_information_schema._fs_users (name) VALUES ('{name}')", read="duckdb"
-            )
-
-    return expression
-
-
-def alter_session(expression: Expr) -> Expr:
-    """Handle ALTER SESSION.
-
-    Supported parameters:
-    - QUOTED_IDENTIFIERS_IGNORE_CASE:
-        - SET ... = false      => NOP success
-        - UNSET ...            => NOP success
-        - SET ... = true       => Not implemented
-    - AUTOCOMMIT:
-        - SET ... = true/false => success (returns NOP success with side effect arg)
-    """
-
-    if (
-        isinstance(expression, exp.Alter)
-        and expression.kind == "SESSION"
-        and (alter_session := expression.find(exp.AlterSession))
-    ):
-        items = alter_session.args.get("expressions") or []
-
-        if items and isinstance(items[0], exp.SetItem):
-            action = items[0].this
-            name_expr = action.this if isinstance(action, exp.EQ) else action
-            rhs = action.expression if isinstance(action, exp.EQ) else None
-            if isinstance(name_expr, (exp.Identifier, exp.Var)):
-                name = name_expr.name.upper()
-
-                if name == "QUOTED_IDENTIFIERS_IGNORE_CASE" and (
-                    bool(alter_session.args.get("unset")) or (isinstance(rhs, exp.Boolean) and rhs.this is False)
-                ):
-                    return SUCCESS_NOP
-
-                elif name == "AUTOCOMMIT" and isinstance(rhs, exp.Boolean):
-                    new = SUCCESS_NOP.copy()
-                    new.args["set_autocommit"] = rhs.this
-                    return new
-
-        raise NotImplementedError(expression.sql(dialect="snowflake"))
-
-    return expression
-
-
-def update_variables(
-    expression: Expr,
-    variables: Variables,
-) -> Expr:
-    if Variables.is_variable_modifier(expression):
-        variables.update_variables(expression)
-        return SUCCESS_NOP  # Nothing further to do if its a SET/UNSET operation.
-    return expression
-
-
 def _is_sha256_length(length: Expr | None) -> bool:
     return isinstance(length, exp.Literal) and str(length.this) == "256"
 
@@ -1775,28 +1461,6 @@ def sha256(expression: Expr) -> Expr:
     elif isinstance(expression, exp.Anonymous) and expression.this.upper() == "SHA2_BINARY":
         return _rewrite_anonymous_sha(expression, "SHA2_BINARY", binary=True)
 
-    return expression
-
-
-def result_scan(expression: Expr) -> Expr:
-    """
-    Transform SELECT * FROM TABLE(RESULT_SCAN('sfqid')) to mark it for special handling.
-
-    This allows the cursor to fetch results from the results cache instead of executing
-    the query against DuckDB.
-    """
-    if (
-        isinstance(expression, exp.Select)
-        and (from_ := expression.args.get("from_"))
-        and isinstance(from_.this, exp.TableFromRows)
-        and isinstance(from_.this.this, exp.Anonymous)
-        and from_.this.this.name.upper() == "RESULT_SCAN"
-        and from_.this.this.expressions
-        and isinstance(from_.this.this.expressions[0], exp.Literal)
-    ):
-        sfqid = from_.this.this.expressions[0].this
-        # Attach the sfqid to the expression for the cursor to handle
-        expression.args["result_scan_sfqid"] = sfqid
     return expression
 
 

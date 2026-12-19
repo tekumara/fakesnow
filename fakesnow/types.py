@@ -255,8 +255,6 @@ class QueryResult:
     columns: tuple[Column, ...]
     table: pa.Table
     rowcount: int
-    # Populated during the incremental migration until Phase 5 removes AST-side-channel flags.
-    transformed: Any = None
     is_batch: bool = False
     is_put: bool = False
 
@@ -269,7 +267,6 @@ class QueryResult:
         sfqid: str | None = None,
         statement_type: StatementType = StatementType.UNKNOWN,
         rowcount: int | None = None,
-        transformed: Any = None,  # noqa: ANN401
         is_batch: bool = False,
         is_put: bool = False,
     ) -> QueryResult:
@@ -284,7 +281,6 @@ class QueryResult:
             columns=col_tuple,
             table=table,
             rowcount=table.num_rows if rowcount is None else rowcount,
-            transformed=transformed,
             is_batch=is_batch,
             is_put=is_put,
         )
@@ -296,7 +292,6 @@ class QueryResult:
         *,
         sfqid: str | None = None,
         statement_type: StatementType = StatementType.DDL,
-        transformed: Any = None,  # noqa: ANN401
     ) -> QueryResult:
         """Build a single-row status result."""
         return cls.from_rows(
@@ -305,7 +300,6 @@ class QueryResult:
             sfqid=sfqid,
             statement_type=statement_type,
             rowcount=1,
-            transformed=transformed,
         )
 
     @classmethod
@@ -316,7 +310,6 @@ class QueryResult:
         sfqid: str | None = None,
         statement_type: StatementType = StatementType.DML,
         rowcount: int | None = None,
-        transformed: Any = None,  # noqa: ANN401
         is_batch: bool = False,
     ) -> QueryResult:
         """Build a single-row DML affected-count result."""
@@ -329,7 +322,6 @@ class QueryResult:
             sfqid=sfqid,
             statement_type=statement_type,
             rowcount=total,
-            transformed=transformed,
             is_batch=is_batch,
         )
 

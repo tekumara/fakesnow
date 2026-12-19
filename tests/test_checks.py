@@ -1,7 +1,7 @@
 import pytest
 import sqlglot
 
-from fakesnow.checks import is_unqualified_table_expression
+from fakesnow.planner import is_unqualified_table_expression
 
 
 def test_check_unqualified_select() -> None:

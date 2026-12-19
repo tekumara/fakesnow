@@ -79,9 +79,7 @@ def copy_into(
         # and reports 0 files processed if none remain.
         urls = [url for url in urls if not catalog.has_loaded_file(target, url)]
     if not urls:
-        return QueryResult.status(
-            "Copy executed with 0 files processed.", statement_type=StatementType.COPY, transformed=expr
-        )
+        return QueryResult.status("Copy executed with 0 files processed.", statement_type=StatementType.COPY)
 
     parquet_info = None
     if isinstance(cparams.file_format, ReadParquet):
@@ -169,7 +167,6 @@ def copy_into(
             _COPY_RESULT_COLUMNS,
             rows,
             statement_type=StatementType.COPY,
-            transformed=expr,
         )
     except duckdb.HTTPException as e:
         raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=91016, sqlstate="22000") from None

@@ -296,13 +296,13 @@ class DuckDBSession:
         log_sql(sql, params)
         try:
             relation = self.raw.sql(sql, params=params)
+            if relation is None:
+                return None
+            return materialize_relation(relation)
         except Exception as exc:
             if translated := translate_duckdb_error(exc, transformed=transformed, is_use_op=is_use_op):
                 raise translated from exc
             raise
-        if relation is None:
-            return None
-        return materialize_relation(relation)
 
     def execute_meta(self, sql: str, params: Sequence[Any] | dict[Any, Any] | None = None) -> list[tuple[Any, ...]]:
         """Execute metadata SQL on a separate DuckDB cursor (outside caller's DML transaction)."""

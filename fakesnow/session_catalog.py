@@ -28,7 +28,7 @@ from fakesnow.catalog_store import (
     TempTable,
 )
 from fakesnow.expr import decode_ident
-from fakesnow.transforms.transforms import SUCCESS_NOP, describe_table, describe_table_sql
+from fakesnow.transforms.transforms import describe_table, describe_table_sql
 
 __all__ = [
     "BoundStatement",
@@ -48,6 +48,7 @@ class BoundStatement:
     expression: Expr
     target: ResolvedTable | None
     _commit: Callable[[bool], None]
+    no_op: bool = False
 
     def commit(self, *, in_transaction: bool) -> None:
         self._commit(in_transaction)
@@ -189,22 +190,22 @@ class SessionCatalog:
         resolved_target: ResolvedTable | None = None
         bound_expr = expression
 
-        def make_bound(expr_out: Expr, target: ResolvedTable | None) -> BoundStatement:
+        def make_bound(expr_out: Expr, target: ResolvedTable | None, *, no_op: bool = False) -> BoundStatement:
             return BoundStatement(
                 expression=expr_out,
                 target=target,
                 _commit=lambda in_tx: self._apply_effects(effects, in_transaction=in_tx),
+                no_op=no_op,
             )
 
         live = self._store.live_temp_tables()
         skip_ids: set[int] = set()
 
         # 1. Statement targets (must be classified distinctly from query sources).
-        if isinstance(expression, exp.Create) and not expression.args.get("merge_internal"):
+        if isinstance(expression, exp.Create):
             create_kind = str(expression.args.get("kind") or "").upper()
             is_temporary = bool(expression.find(exp.TemporaryProperty))
             if create_kind == "TABLE" or (create_kind == "VIEW" and is_temporary):
-                # A temporary view is named like a temporary table: DuckDB keeps both in its temp catalog.
                 resolved_target = self._prepare_create_table(
                     expression,
                     current_database,
@@ -218,11 +219,11 @@ class SessionCatalog:
             elif create_kind == "VIEW":
                 self._prepare_create_view(expression, skip_ids)
         elif isinstance(expression, exp.Comment) and str(expression.args.get("kind") or "").upper() == "TABLE":
-            replaced_expr, resolved_target = self._prepare_comment_on_table(
+            is_noop, resolved_target = self._prepare_comment_on_table(
                 expression, current_database, current_schema, live, effects
             )
-            if replaced_expr is not None:
-                return make_bound(replaced_expr, resolved_target)
+            if is_noop:
+                return make_bound(expression, resolved_target, no_op=True)
         elif isinstance(expression, exp.Drop) and (drop_kind := str(expression.args.get("kind") or "").upper()) in (
             "TABLE",
             "VIEW",
@@ -237,11 +238,11 @@ class SessionCatalog:
                 skip_ids,
             )
         elif isinstance(expression, exp.Alter) and str(expression.args.get("kind") or "").upper() == "TABLE":
-            replaced_expr, resolved_target = self._prepare_alter(
+            is_noop, resolved_target = self._prepare_alter(
                 expression, current_database, current_schema, live, effects, skip_ids
             )
-            if replaced_expr is not None:
-                return make_bound(replaced_expr, resolved_target)
+            if is_noop:
+                return make_bound(expression, resolved_target, no_op=True)
         elif isinstance(expression, exp.TruncateTable):
             self._prepare_truncate(expression, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Describe) and str(expression.args.get("kind") or "").upper() in (
@@ -253,7 +254,7 @@ class SessionCatalog:
             resolved_target = self._prepare_copy(expression, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Insert):
             self._prepare_dml_target(expression, current_database, current_schema, live, skip_ids, allow_alias=False)
-        elif isinstance(expression, (exp.Update, exp.Delete)):
+        elif isinstance(expression, (exp.Update, exp.Delete, exp.Merge)):
             self._prepare_dml_target(expression, current_database, current_schema, live, skip_ids, allow_alias=True)
 
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
@@ -402,11 +403,11 @@ class SessionCatalog:
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
         effects: _PendingEffects,
-    ) -> tuple[Expr | None, ResolvedTable | None]:
+    ) -> tuple[bool, ResolvedTable | None]:
         target = expression.this
         comment_expr = expression.args.get("expression")
         if not isinstance(target, exp.Table) or not isinstance(comment_expr, (exp.Literal, exp.RawString, exp.Var)):
-            return None, None
+            return False, None
 
         return self._prepare_table_comment(
             target,
@@ -428,17 +429,17 @@ class SessionCatalog:
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
         effects: _PendingEffects,
-    ) -> tuple[Expr | None, ResolvedTable | None]:
+    ) -> tuple[bool, ResolvedTable | None]:
         # DDL operates only in $current when unqualified (never falls back to $public).
         resolved = self._resolve_table(target, current_database, current_schema, live, allow_public_fallback=False)
         if resolved is None:
-            return None, None
+            return False, None
 
         if isinstance(resolved, PermanentTable) and not self._store.permanent_relation_exists(
             resolved.database, resolved.schema, resolved.table
         ):
             if if_exists:
-                return SUCCESS_NOP.copy(), None
+                return True, None
             raise snowflake.connector.errors.ProgrammingError(
                 msg=(
                     "SQL compilation error:\n"
@@ -454,7 +455,7 @@ class SessionCatalog:
             comment=comment,
             touch_last_altered=isinstance(resolved, TempTable),
         )
-        return SUCCESS_NOP.copy(), resolved
+        return True, resolved
 
     def _prepare_drop(
         self,
@@ -506,11 +507,11 @@ class SessionCatalog:
         live: dict[LogicalName, TempTable],
         effects: _PendingEffects,
         skip_ids: set[int],
-    ) -> tuple[Expr | None, ResolvedTable | None]:
-        """Prepare ALTER TABLE, returning (replacement_expr, target) for catalog-only operations."""
+    ) -> tuple[bool, ResolvedTable | None]:
+        """Prepare ALTER TABLE, returning (is_noop, target) for catalog-only operations."""
         target = expression.this
         if not isinstance(target, exp.Table):
-            return None, None
+            return False, None
         skip_ids.add(id(target))
 
         if (
@@ -530,7 +531,7 @@ class SessionCatalog:
 
         resolved = self._resolve_table(target, current_database, current_schema, live, allow_public_fallback=False)
         if resolved is None:
-            return None, None
+            return False, None
 
         actions = expression.args.get("actions") or []
         if isinstance(resolved, PermanentTable):
@@ -540,21 +541,20 @@ class SessionCatalog:
                 and isinstance(actions[0].this, exp.Table)
                 and (new_name := _ident_name(actions[0].this.this))
             ):
-                # DuckDB's ALTER TABLE RENAME keeps permanent tables in the same database and schema.
                 new_target = PermanentTable(resolved.database, resolved.schema, new_name)
                 if new_target.logical_name != resolved.logical_name:
                     effects.rename_perm = _PendingRenamePerm(old=resolved, new=new_target)
-                return None, new_target
+                return False, new_target
 
             if text_lengths := _extract_text_lengths(expression):
                 effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
-            return None, resolved
+            return False, resolved
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
             new_tbl = actions[0].this
             new_name = _ident_name(new_tbl.this)
             if not new_name:
-                return None, resolved
+                return False, resolved
             new_db = _ident_name(new_tbl.args.get("catalog")) or resolved.database
             new_schema = _ident_name(new_tbl.args.get("db")) or resolved.schema
             new_schema_oid = self._store.schema_oid(new_db, new_schema)
@@ -584,13 +584,13 @@ class SessionCatalog:
                 kind=resolved.kind,
             )
             effects.rename_temp = renamed
-            return SUCCESS_NOP.copy(), renamed
+            return True, renamed
 
         _rewrite_to_temp(target, resolved.physical_name, alias=None)
         effects.altered_temp = resolved
         if text_lengths := _extract_text_lengths(expression):
             effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
-        return None, resolved
+        return False, resolved
 
     def _prepare_truncate(
         self,
@@ -652,7 +652,7 @@ class SessionCatalog:
 
     def _prepare_dml_target(
         self,
-        expression: exp.Insert | exp.Update | exp.Delete,
+        expression: exp.Insert | exp.Update | exp.Delete | exp.Merge,
         current_database: str | None,
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
@@ -677,19 +677,13 @@ class SessionCatalog:
         live: dict[LogicalName, TempTable],
         skip_ids: set[int],
     ) -> None:
-        is_merge_internal = bool(expression.args.get("merge_internal"))
-
         # 1. Scope-based query sources (SELECT, JOIN, subqueries, CTE bodies).
         for scope in traverse_scope(expression):
-            self._rewrite_scope_sources(
-                scope, expression, current_database, current_schema, live, skip_ids, is_merge_internal
-            )
+            self._rewrite_scope_sources(scope, expression, current_database, current_schema, live, skip_ids)
 
-        # 2. Non-SELECT table sources not exposed by traverse_scope (DELETE USING, LIKE, CLONE).
+        # 2. Non-SELECT table sources not exposed by traverse_scope (DELETE USING, MERGE USING, LIKE, CLONE).
         for table in list(expression.find_all(exp.Table)):
             if id(table) in skip_ids or not isinstance(table.this, exp.Identifier):
-                continue
-            if is_merge_internal and _ident_name(table.this) == "MERGE_CANDIDATES":
                 continue
             parent = table.parent
             if isinstance(parent, (exp.Clone, exp.LikeProperty)):
@@ -709,15 +703,11 @@ class SessionCatalog:
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
         skip_ids: set[int],
-        is_merge_internal: bool,
     ) -> None:
         tables = [
             source
             for source in scope.sources.values()
-            if isinstance(source, exp.Table)
-            and id(source) not in skip_ids
-            and isinstance(source.this, exp.Identifier)
-            and not (is_merge_internal and _ident_name(source.this) == "MERGE_CANDIDATES")
+            if isinstance(source, exp.Table) and id(source) not in skip_ids and isinstance(source.this, exp.Identifier)
         ]
         if not tables:
             return
