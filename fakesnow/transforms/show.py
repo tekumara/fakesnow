@@ -34,18 +34,19 @@ SELECT
     column_name as "column_name",
     CASE
         WHEN data_type = 'NUMBER' THEN
-            '{"type":"FIXED","precision":' || numeric_precision || ',"scale":' || numeric_scale || ',"nullable":true}'
+            '{"type":"FIXED","precision":' || numeric_precision || ',"scale":' ||
+            numeric_scale || ',"nullable":' || nullable || '}'
         WHEN data_type = 'TEXT' THEN
             '{"type":"TEXT","length":' || coalesce(character_maximum_length,16777216) || ',"byteLength":' ||
-            coalesce(character_octet_length, 67108864) || ',"nullable":true,"fixed":false}'
+            coalesce(character_octet_length, 67108864) || ',"nullable":' || nullable || ',"fixed":false}'
         WHEN data_type in ('TIMESTAMP_NTZ','TIMESTAMP_TZ','TIME') THEN
-            '{"type":"' || data_type || '","precision":0,"scale":9,"nullable":true}'
-        WHEN data_type = 'FLOAT' THEN '{"type":"REAL","nullable":true}'
+            '{"type":"' || data_type || '","precision":0,"scale":9,"nullable":' || nullable || '}'
+        WHEN data_type = 'FLOAT' THEN '{"type":"REAL","nullable":' || nullable || '}'
         WHEN data_type = 'BINARY' THEN
-            '{"type":"BINARY","length":8388608,"byteLength":8388608,"nullable":true,"fixed":true}'
-        ELSE '{"type":"' || data_type || '","nullable":true}'
+            '{"type":"BINARY","length":8388608,"byteLength":8388608,"nullable":' || nullable || ',"fixed":true}'
+        ELSE '{"type":"' || data_type || '","nullable":' || nullable || '}'
     END as "data_type",
-    CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'false' END as "null?",
+    CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'NOT_NULL' END as "null?",
     COALESCE(column_default, '') as "default",
     'COLUMN' as "kind",
     '' as "expression",
@@ -53,7 +54,10 @@ SELECT
     table_catalog as "database_name",
     '' as "autoincrement",
     NULL as "schema_evolution_record"
-FROM _fs_global._fs_information_schema._fs_columns
+FROM (
+    SELECT *, CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable
+    FROM _fs_global._fs_information_schema._fs_columns
+)
 ORDER BY table_catalog, table_schema, table_name, ordinal_position
 """
 
@@ -233,6 +237,8 @@ def show_keys(
 
         pkey_name = f"LOWER({sql_decode('''CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')''')})"
 
+        declared = "_fs_global._fs_information_schema._fs_constraints"
+
         if kind == "FOREIGN":
             statement = f"""
                 SELECT
@@ -256,12 +262,12 @@ def show_keys(
                     'NOT DEFERRABLE' as deferrability,
                     'false' as rely,
                     null as "comment"
-                FROM duckdb_constraints
+                FROM {declared}
                 WHERE constraint_type = 'PRIMARY KEY'
                   {database_filter}
-                  AND table_name NOT LIKE '_fs_%'
                 """
         else:
+            declared_type = "PRIMARY KEY" if kind == "PRIMARY" else "UNIQUE"
             statement = f"""
                 SELECT
                     to_timestamp(0)::timestamptz as created_on,
@@ -273,10 +279,9 @@ def show_keys(
                     {pkey_name} AS constraint_name,
                     'false' as rely,
                     null as "comment"
-                FROM duckdb_constraints
-                WHERE constraint_type = '{kind} KEY'
+                FROM {declared}
+                WHERE constraint_type = '{declared_type}'
                   {database_filter}
-                  AND table_name NOT LIKE '_fs_%'
                 """
 
         if scope_kind:
@@ -528,7 +533,7 @@ def show_sequences(expression: Expr, current_database: str | None, current_schem
     table = expression.find(exp.Table)
 
     if scope_kind == "DATABASE":
-        catalog = (table and table.name) or current_database
+        catalog = (table.name if table else None) or current_database
         schema = None
     elif scope_kind == "SCHEMA" and table:
         catalog = table.db or current_database
@@ -584,10 +589,15 @@ def show_schemas(expression: Expr, current_database: str | None) -> Expr:
         else:
             database = current_database
 
-        query = "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas"
-
+        where: list[str] = []
         if database:
-            query += f" WHERE database_name = '{decode_ident(database)}'"
+            where.append(f"database_name = '{decode_ident(database)}'")
+        if (like := expression.args.get("like")) and isinstance(like, Expr):
+            where.append(f"name ilike {like.sql()}")
+
+        query = "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas"
+        if where:
+            query += f" WHERE {' AND '.join(where)}"
         return sqlglot.parse_one(query, read="duckdb")
 
     return expression
@@ -602,7 +612,7 @@ def show_stages(expression: Expr, current_database: str | None, current_schema: 
     table = expression.find(exp.Table)
 
     if scope_kind == "DATABASE":
-        catalog = (table and table.name) or current_database
+        catalog = (table.name if table else None) or current_database
         schema = None
     elif scope_kind == "SCHEMA" and table:
         catalog = table.db or current_database
@@ -641,11 +651,11 @@ SQL_CREATE_VIEW_SHOW_OBJECTS = f"""
 create view if not exists _fs_global._fs_information_schema._fs_show_objects as
 select
     to_timestamp(0)::timestamptz as created_on,
-    {sql_decode("table_name")} as name,
-    {sql_decode("table_catalog")} as database_name,
-    {sql_decode("table_schema")} as schema_name,
-    case when table_type='BASE TABLE' then 'TABLE' else table_type end as 'kind',
-    '' as comment,
+    {sql_decode("tables.table_name")} as name,
+    {sql_decode("tables.table_catalog")} as database_name,
+    {sql_decode("tables.table_schema")} as schema_name,
+    case when tables.table_type='BASE TABLE' then 'TABLE' else tables.table_type end as 'kind',
+    coalesce(ddb_tables.comment, '') as comment,
     '' as cluster_by,
     -- TODO: implement rows and bytes as rows * 1024
     0 as rows,
@@ -656,9 +666,13 @@ select
     'N' as is_hybrid,
     'N' as is_dynamic,
     'N' as is_iceberg
-from information_schema.tables
-where not (table_schema == '_fs_information_schema')
-  and table_catalog != 'temp'
+from information_schema.tables tables
+left join duckdb_tables ddb_tables
+  on ddb_tables.database_name = tables.table_catalog
+ and ddb_tables.schema_name = tables.table_schema
+ and ddb_tables.table_name = tables.table_name
+where not (tables.table_schema == '_fs_information_schema')
+  and tables.table_catalog != 'temp'
 """
 
 # see https://docs.snowflake.com/en/sql-reference/sql/show-tables
@@ -668,9 +682,9 @@ select
     to_timestamp(0)::timestamptz as created_on,
     {sql_decode("table_name")} as name,
     'TABLE' as kind,
-    {sql_decode("table_catalog")} as database_name,
-    {sql_decode("table_schema")} as schema_name,
-    '' as comment,
+    {sql_decode("database_name")} as database_name,
+    {sql_decode("schema_name")} as schema_name,
+    coalesce(comment, '') as comment,
     '' as cluster_by,
     -- TODO: implement rows and bytes as rows * 1024
     0 as rows,
@@ -691,9 +705,9 @@ select
     'N' as is_iceberg,
     'N' as is_dynamic,
     'N' as is_immutable
-from information_schema.tables
-where not (table_schema == '_fs_information_schema')
-and table_type = 'BASE TABLE'
+from duckdb_tables
+where not (schema_name == '_fs_information_schema')
+and not temporary
 """
 
 # see https://docs.snowflake.com/en/sql-reference/sql/show-views
@@ -731,7 +745,7 @@ def show_tables_etc(expression: Expr, current_database: str | None, current_sche
     table = expression.find(exp.Table)
 
     if scope_kind == "DATABASE":
-        catalog = (table and table.name) or current_database
+        catalog = (table.name if table else None) or current_database
         schema = None
     elif scope_kind == "SCHEMA" and table:
         catalog = table.db or current_database

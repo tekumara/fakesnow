@@ -7,15 +7,9 @@ tasks:
       # gcc python3-dev needed to build psutil
       apt-get update && apt-get install -y curl git make gcc python3-dev
       curl -LsSf https://astral.sh/uv/install.sh | sh
-  install-node:
-    dependencies:
-      - install-packages
-    command: |
-      curl -sL https://deb.nodesource.com/setup_lts.x | bash -
-      apt-get install -y nodejs
   install:
     dependencies:
-      - install-node
+      - install-packages
     input_paths:
       - Makefile
       - Makefile-common.mk

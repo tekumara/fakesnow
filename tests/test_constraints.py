@@ -1,0 +1,179 @@
+import pytest
+import snowflake.connector
+
+# Snowflake records constraints on standard tables but only enforces NOT NULL, see
+# https://docs.snowflake.com/en/sql-reference/constraints-overview
+
+
+def test_unique_key_is_not_enforced_on_standard_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create or replace table example (id int, name varchar, unique (name))")
+    cur.execute("insert into example values (1, 'a')")
+    cur.execute("insert into example values (2, 'a')")
+
+    assert cur.execute("select count(*) from example").fetchone() == (2,)
+
+
+def test_primary_key_is_not_enforced_on_standard_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create or replace table example (id int primary key, name varchar)")
+    cur.execute("insert into example values (1, 'a')")
+    cur.execute("insert into example values (1, 'b')")
+
+    assert cur.execute("select count(*) from example").fetchone() == (2,)
+
+
+def test_foreign_key_is_not_enforced_on_standard_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create or replace table parent (id int primary key)")
+    cur.execute("create or replace table child (id int, parent_id int, foreign key (parent_id) references parent(id))")
+    cur.execute("insert into child values (1, 99)")
+
+    assert cur.execute("select count(*) from child").fetchone() == (1,)
+
+
+def test_unique_key_is_not_enforced_on_temporary_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create or replace temporary table example (id int, name varchar, unique (name))")
+    cur.execute("insert into example values (1, 'a')")
+    cur.execute("insert into example values (2, 'a')")
+
+    assert cur.execute("select count(*) from example").fetchone() == (2,)
+
+
+def test_show_keys_reports_declared_keys_after_duplicates_are_inserted(
+    dcur: snowflake.connector.cursor.DictCursor,
+):
+    dcur.execute('create or replace table "orders" ("order_id" int primary key, "code" varchar unique)')
+    dcur.execute('insert into "orders" values (1, %s), (1, %s)', ("a", "a"))
+
+    dcur.execute('show primary keys in table "orders"')
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [("orders", "order_id")]
+
+    dcur.execute('show unique keys in table "orders"')
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [("orders", "code")]
+
+
+def test_primary_key_columns_are_not_null(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (id int primary key, name varchar)")
+
+    with pytest.raises(snowflake.connector.errors.IntegrityError) as excinfo:
+        dcur.execute("insert into example values (null, 'a')")
+
+    assert excinfo.value.errno == 100072
+
+
+def test_keys_added_with_alter_are_not_enforced(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (id int, name varchar)")
+    dcur.execute("alter table example add constraint example_uk unique (name)")
+    dcur.execute("alter table example add primary key (id)")
+    dcur.execute("insert into example values (1, 'a'), (1, 'a')")
+
+    dcur.execute("select count(*) as cnt from example")
+    assert dcur.fetchone() == {"CNT": 2}
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("ID", "Y", "N"),
+        ("NAME", "N", "Y"),
+    ]
+
+
+def test_primary_key_added_with_alter_does_not_enforce_not_null(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (id int, name varchar)")
+    dcur.execute("alter table example add primary key (id)")
+    dcur.execute("insert into example values (null, 'a')")
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["null?"], row["primary key"]) for row in dcur.fetchall()] == [
+        ("ID", "Y", "Y"),
+        ("NAME", "Y", "N"),
+    ]
+
+
+def test_hybrid_tables_report_their_declared_keys(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace hybrid table example (id int primary key, code varchar unique)")
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("ID", "Y", "N"),
+        ("CODE", "N", "Y"),
+    ]
+
+    dcur.execute("show primary keys in table example")
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [("EXAMPLE", "ID")]
+
+    dcur.execute("show unique keys in table example")
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [("EXAMPLE", "CODE")]
+
+
+def test_keys_follow_a_renamed_column(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (id int primary key, code varchar unique)")
+    dcur.execute("alter table example rename column id to new_id")
+
+    dcur.execute("show primary keys in table example")
+    assert [row["column_name"] for row in dcur.fetchall()] == ["NEW_ID"]
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["primary key"]) for row in dcur.fetchall()] == [("NEW_ID", "Y"), ("CODE", "N")]
+
+
+def test_keys_are_dropped_with_their_column(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (id int primary key, code varchar unique)")
+    dcur.execute("alter table example drop column code")
+    dcur.execute("alter table example add column code varchar")
+
+    dcur.execute("show unique keys in table example")
+    assert dcur.fetchall() == []
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("ID", "Y", "N"),
+        ("CODE", "N", "N"),
+    ]
+
+
+def test_hybrid_tables_still_enforce_keys_added_with_alter(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace hybrid table example (id int primary key, name varchar)")
+    dcur.execute("alter table example add constraint example_uk unique (name)")
+    dcur.execute("insert into example values (1, 'a')")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("insert into example values (2, 'a')")
+
+    assert excinfo.value.errno == 200006
+
+
+def test_describe_reports_declared_keys_for_a_quoted_table_name(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute('create or replace table "lower_case" ("id" int primary key, "code" varchar unique)')
+    dcur.execute('describe table "lower_case"')
+
+    assert [(row["name"], row["primary key"], row["unique key"]) for row in dcur.fetchall()] == [
+        ("id", "Y", "N"),
+        ("code", "N", "Y"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "create or replace table example (a int, b int, c int, unique (a, b), unique (c))",
+        "create or replace table example (c varchar unique, a int, b int, unique (a, b))",
+    ],
+)
+def test_dropping_a_column_keeps_other_keys(dcur: snowflake.connector.cursor.DictCursor, ddl: str):
+    dcur.execute(ddl)
+    dcur.execute("alter table example drop column c")
+
+    dcur.execute("show unique keys in table example")
+    assert [(row["table_name"], row["column_name"]) for row in dcur.fetchall()] == [
+        ("EXAMPLE", "A"),
+        ("EXAMPLE", "B"),
+    ]
+
+
+def test_dropping_a_column_from_composite_key_drops_the_entire_key(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create or replace table example (a int, b int, unique (a, b))")
+    dcur.execute("alter table example drop column a")
+
+    dcur.execute("show unique keys in table example")
+    assert dcur.fetchall() == []
+
+    dcur.execute("describe table example")
+    assert [(row["name"], row["unique key"]) for row in dcur.fetchall()] == [("B", "N")]

@@ -1,5 +1,3 @@
-# pyright: reportOptionalMemberAccess=false
-
 import datetime
 
 import pytest

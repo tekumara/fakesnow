@@ -46,21 +46,11 @@ try:  # Connector 5.x
 except ModuleNotFoundError as e:  # Connector 4.x
     if e.name not in {"snowflake.connector._internal", "snowflake.connector._internal.binding_converters"}:
         raise
-    _Converter = importlib.import_module("snowflake.connector.converter").SnowflakeConverter
+    _Converter = importlib.import_module("snowflake.connector.converter").SnowflakeConverter  # ty: ignore[missing-attribute]
 
 
 SCHEMA_UNSET = "schema_unset"
 SQL_SUCCESS = "SELECT 'Statement executed successfully.' as 'status'"
-SQL_CREATED_DATABASE = Template("SELECT 'Database ${name} successfully created.' as 'status'")
-SQL_CREATED_SEQUENCE = Template("SELECT 'Sequence ${name} successfully created.' as 'status'")
-SQL_CREATED_SCHEMA = Template("SELECT 'Schema ${name} successfully created.' as 'status'")
-SQL_CREATED_SECRET = Template("SELECT 'Secret ${name} successfully created.' as 'status'")
-SQL_CREATED_TABLE = Template("SELECT 'Table ${name} successfully created.' as 'status'")
-SQL_CREATED_VIEW = Template("SELECT 'View ${name} successfully created.' as 'status'")
-SQL_CREATED_STAGE = Template("SELECT 'Stage area ${name} successfully created.' as status")
-SQL_OBJECT_EXISTS = Template("SELECT '${name} already exists, statement succeeded.' as status")
-SQL_CREATED_FILE_FORMAT = Template("SELECT 'File format ${name} successfully created.' as status")
-SQL_DROPPED = Template("SELECT '${name} successfully dropped.' as 'status'")
 SQL_INSERTED_ROWS = Template("SELECT ${count} as 'number of rows inserted'")
 SQL_UPDATED_ROWS = Template("SELECT ${count} as 'number of rows updated', 0 as 'number of multi-joined rows updated'")
 SQL_DELETED_ROWS = Template("SELECT ${count} as 'number of rows deleted'")
@@ -70,6 +60,10 @@ SQL_COPY_ROWS = Template(
     "NULL as first_error, NULL as first_error_line, NULL as first_error_character, "
     "NULL as first_error_column_name"
 )
+
+
+def _status_sql(message: str) -> str:
+    return f"SELECT {exp.Literal.string(message).sql(dialect='duckdb')} AS status"
 
 
 # The result columns snowflake reports when asked to describe a statement without running it.
@@ -250,7 +244,7 @@ class FakeSnowflakeCursor:
                 # part reads the source rows. duckdb rejects params for the parts without any.
                 self._execute(transformed, params if transformed.find(exp.Placeholder) else None)
 
-            if not kwargs.get("server") and (put_stage_data := transformed.args.get("put_stage_data")):  # pyright: ignore[reportPossiblyUnboundVariable]
+            if not kwargs.get("server") and (put_stage_data := transformed.args.get("put_stage_data")):
                 self._put_file(put_stage_data)
 
             return self
@@ -618,6 +612,19 @@ class FakeSnowflakeCursor:
             # snowflake reports this as an error rather than failing, message content may differ.
             msg = cast(str, e.args[0]).split("\n")[0]
             raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=100035, sqlstate="22007") from e
+        except duckdb.ConstraintException as e:
+            # message content may differ from Snowflake
+            msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
+            if "NOT NULL constraint failed" in msg:
+                # the connector raises IntegrityError for this vendor code, see VENDOR_CODE_TO_EXCEPTION
+                raise snowflake.connector.errors.IntegrityError(msg=msg, errno=100072, sqlstate="22000") from e
+            if "violates primary key constraint" in msg:
+                errno = 200001
+            elif "violates unique constraint" in msg:
+                errno = 200006
+            else:
+                errno = 100000
+            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate="22000") from e
 
         if isinstance(transformed, exp.Transaction):
             self._conn._in_transaction = True
@@ -643,14 +650,14 @@ class FakeSnowflakeCursor:
 
         elif create_db_name := transformed.args.get("create_db_name"):
             self._conn._init_database(create_db_name)
-            result_sql = SQL_CREATED_DATABASE.substitute(name=expr.decode_ident(create_db_name))
+            result_sql = _status_sql(f"Database {expr.decode_ident(create_db_name)} successfully created.")
 
         elif stage_name := transformed.args.get("create_stage_name"):
             affected_count = _affected_count(result)
             if affected_count > 0:
-                result_sql = SQL_CREATED_STAGE.substitute(name=stage_name)
+                result_sql = _status_sql(f"Stage area {stage_name} successfully created.")
             elif transformed.args.get("create_stage_if_not_exists"):
-                result_sql = SQL_OBJECT_EXISTS.substitute(name=stage_name)
+                result_sql = _status_sql(f"{stage_name} already exists, statement succeeded.")
             else:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"SQL compilation error:\nObject '{stage_name}' already exists.",
@@ -661,9 +668,9 @@ class FakeSnowflakeCursor:
         elif format_name := transformed.args.get("create_file_format_name"):
             assert affected_count is not None
             if affected_count > 0:
-                result_sql = SQL_CREATED_FILE_FORMAT.substitute(name=format_name)
+                result_sql = _status_sql(f"File format {format_name} successfully created.")
             elif transformed.args.get("create_file_format_if_not_exists"):
-                result_sql = SQL_OBJECT_EXISTS.substitute(name=format_name)
+                result_sql = _status_sql(f"{format_name} already exists, statement succeeded.")
             else:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=f"SQL compilation error:\nObject '{format_name}' already exists.",
@@ -708,22 +715,22 @@ class FakeSnowflakeCursor:
                 self._conn.database_set = True
                 self._conn._schema = schema
                 self._conn.schema_set = True
-                result_sql = SQL_CREATED_SCHEMA.substitute(name=ident)
+                result_sql = _status_sql(f"Schema {ident} successfully created.")
 
             elif cmd == "CREATE SEQUENCE" and ident:
-                result_sql = SQL_CREATED_SEQUENCE.substitute(name=ident)
+                result_sql = _status_sql(f"Sequence {ident} successfully created.")
 
             elif cmd == "CREATE TABLE" and ident:
-                result_sql = SQL_CREATED_TABLE.substitute(name=ident)
+                result_sql = _status_sql(f"Table {ident} successfully created.")
 
             elif cmd.startswith("ALTER") and ident:
                 result_sql = SQL_SUCCESS
 
             elif cmd == "CREATE VIEW" and ident:
-                result_sql = SQL_CREATED_VIEW.substitute(name=ident)
+                result_sql = _status_sql(f"View {ident} successfully created.")
 
             elif cmd.startswith("DROP") and ident:
-                result_sql = SQL_DROPPED.substitute(name=ident)
+                result_sql = _status_sql(f"{ident} successfully dropped.")
 
                 # if dropping the current database/schema then reset conn metadata
                 if cmd == "DROP DATABASE" and raw_ident == self._conn._database:
@@ -747,7 +754,7 @@ class FakeSnowflakeCursor:
         ):
             match = re.search(r"SECRET\s+(\w+)\s*\(", transformed.expression, re.IGNORECASE)
             secret_name = match[1].upper() if match else "UNKNOWN"
-            result_sql = SQL_CREATED_SECRET.substitute(name=secret_name)
+            result_sql = _status_sql(f"Secret {secret_name} successfully created.")
 
         if result_sql:
             logger.log_sql(result_sql)
@@ -763,6 +770,54 @@ class FakeSnowflakeCursor:
         rowcount = affected_count if affected_count is not None else result.num_rows
         self._store_result(CachedQueryResult(result, rowcount, columns, transformed))
 
+    def _try_batch_insert(self, command: str, seqparams: Sequence[Any], **kwargs: Any) -> bool:
+        """Fast-path simple parameterized INSERT ... VALUES (?, ...) batches via Arrow."""
+        if (
+            not isinstance(seqparams, Sequence)
+            or len(seqparams) <= 1
+            or self._conn.nop_regexes
+            or (not kwargs.get("server") and self._conn._paramstyle != "qmark")
+        ):
+            return False
+
+        try:
+            expression = parse_one(command)
+        except snowflake.connector.errors.ProgrammingError:
+            return False
+
+        if not (
+            isinstance(expression, exp.Insert)
+            and isinstance(expression.expression, exp.Values)
+            and len(expression.expression.expressions) == 1
+            and isinstance(row_tuple := expression.expression.expressions[0], exp.Tuple)
+            and (num_cols := len(row_tuple.expressions))
+            and all(isinstance(e, exp.Placeholder) and e.this is None for e in row_tuple.expressions)
+            and sum(1 for _ in expression.find_all(exp.Placeholder)) == num_cols
+        ):
+            return False
+
+        if any(not isinstance(row, (tuple, list)) or len(row) != num_cols for row in seqparams):
+            return False
+
+        try:
+            columns = [pyarrow.array([row[i] for row in seqparams]) for i in range(num_cols)]
+        except (pyarrow.ArrowException, OverflowError, TypeError, ValueError):
+            return False
+        if any(pyarrow.types.is_nested(c.type) or pyarrow.types.is_decimal256(c.type) for c in columns):
+            return False
+
+        batch_name = f"_FS_BATCH_{uuid.uuid4().hex.upper()}"
+        expression.set("expression", exp.select(exp.Star()).from_(exp.table_(batch_name, db="main", catalog="temp")))
+
+        self._duck_conn.register(
+            batch_name, pyarrow.Table.from_arrays(columns, names=[f"_c{i}" for i in range(num_cols)])
+        )
+        try:
+            self.execute(expression.sql(dialect="snowflake"), **kwargs)
+        finally:
+            self._duck_conn.unregister(batch_name)
+        return True
+
     def executemany(
         self,
         command: str,
@@ -772,6 +827,9 @@ class FakeSnowflakeCursor:
         if isinstance(seqparams, dict):
             # see https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-api
             raise NotImplementedError("executemany dict params")
+
+        if self._try_batch_insert(command, seqparams, **kwargs):
+            return self
 
         # Snowflake combines INSERT bindings into one statement. Other embedded DML runs
         # separately: rowcount is the total, but the query ID belongs to the last execution.
@@ -850,14 +908,14 @@ class FakeSnowflakeCursor:
         if self._arrow_table is None:
             # mimic snowflake python connector error type
             raise TypeError("No open result set")
-        tslice = self._arrow_table.slice(offset=self._arrow_table_fetch_index or 0, length=size).to_pylist()
+        tslice = self._arrow_table.slice(offset=self._arrow_table_fetch_index or 0, length=size)
 
         if self._arrow_table_fetch_index is None:
             self._arrow_table_fetch_index = size
         else:
             self._arrow_table_fetch_index += size
 
-        return tslice if self._use_dict_result else [tuple(d.values()) for d in tslice]
+        return tslice.to_pylist() if self._use_dict_result else list(_iter_arrow_tuples(tslice))
 
     def get_result_batches(self) -> list[ResultBatch] | None:
         if self._arrow_table is None:
@@ -911,7 +969,7 @@ class FakeResultBatch(ResultBatch):
         if self._use_dict_result:
             return iter(self._batch.to_pylist())
 
-        return iter(tuple(d.values()) for d in self._batch.to_pylist())
+        return _iter_arrow_tuples(self._batch)
 
     @property
     def rowcount(self) -> int:
@@ -946,3 +1004,8 @@ def _first_row(table: pyarrow.Table | None) -> tuple | None:
     if table is None or table.num_rows == 0:
         return None
     return tuple(column[0].as_py() for column in table.columns)
+
+
+def _iter_arrow_tuples(table: pyarrow.Table | pyarrow.RecordBatch) -> Iterator[tuple]:
+    # Read columns positionally; table.to_pylist() builds dicts and drops duplicate column names.
+    return zip(*(column.to_pylist() for column in table.columns), strict=True)

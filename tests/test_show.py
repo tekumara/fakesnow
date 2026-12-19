@@ -1,5 +1,4 @@
 # ruff: noqa: E501
-# pyright: reportOptionalMemberAccess=false
 
 import datetime
 from typing import cast
@@ -104,6 +103,37 @@ def test_show_columns(dcur: snowflake.connector.cursor.SnowflakeCursor):
         "autoincrement",
         "schema_evolution_record",
     ]
+
+
+def test_show_columns_not_null(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table t_nullability (req int not null, opt varchar(10))")
+    dcur.execute("show columns in table t_nullability")
+    rows = {row["column_name"]: row for row in dcur.fetchall()}
+
+    assert rows["REQ"]["null?"] == "NOT_NULL"
+    assert rows["REQ"]["data_type"] == '{"type":"FIXED","precision":38,"scale":0,"nullable":false}'
+    assert rows["OPT"]["null?"] == "true"
+    assert rows["OPT"]["data_type"] == '{"type":"TEXT","length":10,"byteLength":40,"nullable":true,"fixed":false}'
+
+
+def test_show_tables_comment(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table t_comment (a int) comment = 'initial comment'")
+    dcur.execute("show tables like 't_comment'")
+    assert dcur.fetchall()[0]["comment"] == "initial comment"
+
+    dcur.execute("comment on table t_comment is 'updated comment'")
+    dcur.execute("show tables like 't_comment'")
+    assert dcur.fetchall()[0]["comment"] == "updated comment"
+
+
+def test_show_objects_comment(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table t_comment (a int) comment = 'initial comment'")
+    dcur.execute("show objects like 't_comment'")
+    assert dcur.fetchall()[0]["comment"] == "initial comment"
+
+    dcur.execute("comment on table t_comment is 'updated comment'")
+    dcur.execute("show objects like 't_comment'")
+    assert dcur.fetchall()[0]["comment"] == "updated comment"
 
 
 def test_show_databases(dcur: snowflake.connector.cursor.SnowflakeCursor):
@@ -391,6 +421,56 @@ def test_show_schemas(dcur: snowflake.connector.cursor.SnowflakeCursor):
         },
     ]
     assert [r.name for r in (dcur.description or ())] == ["created_on", "name", "kind", "database_name", "schema_name"]
+
+
+def test_show_schemas_like(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create schema ss_a")
+    dcur.execute("create schema ss_b")
+    dcur.execute("create schema ss_aa")
+
+    dcur.execute("show schemas like 'SS_A'")
+    assert [r["name"] for r in dcur.fetchall()] == ["SS_A"]
+
+    dcur.execute("show schemas like ''")
+    assert dcur.fetchall() == []
+
+
+def test_show_schemas_like_is_case_insensitive(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create schema ss_a")
+
+    dcur.execute("show schemas like 'ss_a'")
+    assert [r["name"] for r in dcur.fetchall()] == ["SS_A"]
+
+
+def test_show_schemas_like_wildcard(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create schema ss_a")
+    dcur.execute("create schema ss_b")
+    dcur.execute("create schema ssxa")
+
+    dcur.execute("show schemas like 'ss_%'")
+    assert sorted(r["name"] for r in dcur.fetchall()) == ["SSXA", "SS_A", "SS_B"]
+
+    dcur.execute("show schemas like 'SS_A'")
+    assert sorted(r["name"] for r in dcur.fetchall()) == ["SSXA", "SS_A"]
+
+
+def test_show_schemas_like_in_database(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create schema ss_a")
+    dcur.execute("create database db2")
+    dcur.execute("create schema db2.ss_a")
+    dcur.execute("create schema db2.ss_b")
+
+    dcur.execute("show schemas like 'SS_A' in database db2")
+    assert [(r["database_name"], r["name"]) for r in dcur.fetchall()] == [("DB2", "SS_A")]
+
+
+def test_show_schemas_like_without_current_database(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create schema ss_a")
+    dcur.execute("create schema ss_b")
+
+    with snowflake.connector.connect() as conn, conn.cursor(snowflake.connector.cursor.DictCursor) as cur:
+        cur.execute("show schemas like 'SS_A'")
+        assert [(r["database_name"], r["name"]) for r in cur.fetchall()] == [("DB1", "SS_A")]
 
 
 def test_show_tables(dcur: snowflake.connector.cursor.SnowflakeCursor):

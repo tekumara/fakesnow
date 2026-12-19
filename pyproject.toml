@@ -1,17 +1,17 @@
 [project]
 name = "fakesnow"
 description = "Fake Snowflake Connector for Python. Run, mock and test Snowflake DB locally."
-version = "0.14.0"
+version = "0.14.1"
 readme = "README.md"
 license = { file = "LICENSE" }
 classifiers = ["License :: OSI Approved :: MIT License"]
-keywords = ["snowflake", "snowflakedb", "fake", "local", "mock", "testing"]
+keywords = ["snowflake", "snowflakedb", "emulator", "fake", "local", "mock", "testing"]
 requires-python = ">=3.11"
 dependencies = [
     "duckdb~=2.0.1",
     "pyarrow",
     "snowflake-connector-python",
-    "sqlglot~=30.35.0",
+    "sqlglot~=30.41.0",
 ]
 
 [project.urls]
@@ -32,8 +32,7 @@ dev = [
     # to fix https://github.com/pandas-dev/pandas/issues/56995
     "pandas-stubs",
     "pre-commit~=4.7",
-    "pyarrow-stubs==20.0.0.20260819",
-    "pyright==1.1.414",
+    "pyarrow-stubs==20.0.0.20261214",
     "pytest~=9.2",
     "ruff~=0.17.6",
     "snowflake-connector-python[pandas]",
@@ -41,6 +40,7 @@ dev = [
     "sqlalchemy",
     "testcontainers>=4.15.0",
     "twine~=7.0",
+    "ty~=1.4.0",
 ]
 # for debugging, see https://duckdb.org/docs/guides/python/jupyter.html
 notebook = ["duckdb-engine", "ipykernel", "jupysql"]
@@ -57,18 +57,8 @@ build-backend = "setuptools.build_meta"
 where = ["."]
 include = ["fakesnow*"]
 
-[tool.pyright]
-venvPath = "."
-venv = ".venv"
-exclude = ["**/__pycache__", "**/.*", "build"]
-strictListInference = true
-strictDictionaryInference = true
-strictParameterNoneValue = true
-reportTypedDictNotRequiredAccess = false
-reportIncompatibleVariableOverride = true
-reportIncompatibleMethodOverride = true
-reportMatchNotExhaustive = true
-reportUnnecessaryTypeIgnoreComment = true
+[tool.ty.terminal]
+error-on-warning = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

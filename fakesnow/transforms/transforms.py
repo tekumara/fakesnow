@@ -360,11 +360,8 @@ LEFT JOIN (
         {sql_decode("col")} AS col,
         bool_or(constraint_type = 'PRIMARY KEY') AS pk,
         bool_or(constraint_type = 'UNIQUE') AS uq
-    FROM duckdb_constraints(), UNNEST(constraint_column_names) AS u(col)
-    WHERE database_name = ${{constraint_catalog}}
-      AND schema_name = ${{constraint_schema}}
-      AND table_name = ${{constraint_table}}
-      AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+    FROM ${{constraint_source}}, UNNEST(constraint_column_names) AS u(col)
+    WHERE ${{constraint_where}}
     GROUP BY col
 ) c ON c.col = column_name
 WHERE table_catalog = ${{catalog}} AND table_schema = ${{schema}} AND table_name = ${{table}}
@@ -379,17 +376,21 @@ def describe_table_sql(
     table: str,
     *,
     source: str = "_fs_information_schema._fs_columns",
-    constraint_target: tuple[str, str, str] | None = None,
+    constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
+    constraint_where: str | None = None,
 ) -> str:
-    c_catalog, c_schema, c_table = constraint_target or (catalog or "", schema or "", table)
+    if constraint_where is None:
+        c_cat = exp.Literal.string(catalog or "").sql(dialect="duckdb")
+        c_sch = exp.Literal.string(schema or "").sql(dialect="duckdb")
+        c_tbl = exp.Literal.string(table).sql(dialect="duckdb")
+        constraint_where = f"database_name = {c_cat} AND schema_name = {c_sch} AND table_name = {c_tbl}"
     return SQL_DESCRIBE_TABLE.substitute(
         source=source,
+        constraint_source=constraint_source,
+        constraint_where=constraint_where,
         catalog=exp.Literal.string(decode_ident(catalog or "")).sql(dialect="duckdb"),
         schema=exp.Literal.string(decode_ident(schema or "")).sql(dialect="duckdb"),
         table=exp.Literal.string(decode_ident(table)).sql(dialect="duckdb"),
-        constraint_catalog=exp.Literal.string(c_catalog).sql(dialect="duckdb"),
-        constraint_schema=exp.Literal.string(c_schema).sql(dialect="duckdb"),
-        constraint_table=exp.Literal.string(c_table).sql(dialect="duckdb"),
     )
 
 
@@ -1119,13 +1120,9 @@ def regex_substr(expression: Expr) -> Expr:
         # number of characters from the beginning of the string where the function starts searching for matches
         position = expression.args["position"] or exp.Literal(this="1", is_string=False)
 
-        # which occurrence of the pattern to match
+        # which occurrence of the pattern to match (1-based in both Snowflake and DuckDB)
         occurrence = expression.args["occurrence"]
-        occurrence = int(occurrence.this) if occurrence else 1
-
-        # the duckdb dialect increments bracket (ie: index) expressions by 1 because duckdb is 1-indexed,
-        # so we need to compensate by subtracting 1
-        occurrence = exp.Literal(this=str(occurrence - 1), is_string=False)
+        occurrence = exp.Literal.number(int(occurrence.this)) if occurrence else exp.Literal.number(1)
 
         has_e_param = False
         if parameters := expression.args["parameters"]:
@@ -1159,6 +1156,8 @@ def regex_substr(expression: Expr) -> Expr:
             ),
             # select index of occurrence
             expressions=[occurrence],
+            # mark as 1-based so DuckDB emits it unchanged and 0-based dialects shift it down by 1
+            offset=1,
         )
 
     return expression
@@ -1895,30 +1894,33 @@ def _numeric_agg_col_name(expression: Expr, arg: Expr) -> str | None:
     return f"{function_name}({arg.sql(dialect='snowflake').upper()})"
 
 
+def _wrap_to_numeric(arg: Expr) -> Expr:
+    if isinstance(arg, (exp.Cast, exp.TryCast)):
+        return arg
+    return exp.Anonymous(this="_fs_global.main._fs_to_numeric", expressions=[arg])
+
+
 def numeric_agg_implicit_cast(expression: Expr) -> Expr:
-    """Wrap arguments to numeric aggregate functions with TRY_CAST(... AS DOUBLE).
+    """Wrap arguments to numeric aggregate functions with _fs_to_numeric(...).
 
     Snowflake implicitly casts VARCHAR to numeric when used in aggregate functions
     like SUM(), AVG(), MEDIAN(), etc. DuckDB is strict and rejects these. This
-    transform adds an explicit TRY_CAST to match Snowflake's behavior while
-    preserving Snowflake-style column names for rewritten select projections.
-
-    Only applies when the argument is not already a Cast/TryCast expression.
+    transform wraps the argument in the typed _fs_to_numeric macro so VARCHAR values
+    are cast to DOUBLE while numeric types (such as DECIMAL and BIGINT) retain their
+    original type and precision.
 
     Example:
         >>> import sqlglot
         >>> sqlglot.parse_one("SELECT SUM(amount) FROM t").transform(numeric_agg_implicit_cast).sql()
-        'SELECT SUM(TRY_CAST(amount AS DOUBLE)) AS "SUM(AMOUNT)" FROM t'
+        'SELECT SUM(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "SUM(AMOUNT)" FROM t'
     """
     if isinstance(expression, _NUMERIC_ONLY_AGGS):
         arg = expression.this
         col_name = None if isinstance(expression.parent, exp.Alias) else _numeric_agg_col_name(expression, arg)
-        # Don't double-cast if already cast
-        if not isinstance(arg, (exp.Cast, exp.TryCast)):
-            expression.set(
-                "this",
-                exp.TryCast(this=arg, to=exp.DataType(this=exp.DataType.Type.DOUBLE)),
-            )
+        if isinstance(arg, exp.Distinct):
+            arg.set("expressions", [_wrap_to_numeric(expr) for expr in arg.expressions])
+        else:
+            expression.set("this", _wrap_to_numeric(arg))
         if col_name and isinstance(expression.parent, exp.Select):
             return exp.alias_(expression, col_name, quoted=True)
     return expression

@@ -24,6 +24,18 @@ create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
 )
 """
 
+# Snowflake records PRIMARY KEY and UNIQUE constraints on standard tables without enforcing them, so
+# fakesnow keeps declared constraints here instead of handing them to duckdb, which would enforce them
+SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_CONSTRAINTS = """
+create table if not exists _fs_global._fs_information_schema._fs_constraints (
+    database_name varchar,
+    schema_name varchar,
+    table_name varchar,
+    constraint_type varchar,
+    constraint_column_names varchar[]
+)
+"""
+
 # replicates the output structure of https://docs.snowflake.com/en/sql-reference/sql/show-users
 SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_USERS_TABLE = """
 create table if not exists _fs_global._fs_information_schema._fs_users (
@@ -370,6 +382,7 @@ def fs_global_creation_sql() -> str:
     return f"""
         {SQL_CREATE_GLOBAL_FS_INFORMATION_SCHEMA};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_EXT};
+        {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_CONSTRAINTS};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_COLUMNS_VIEW};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_USERS_TABLE};
         {SQL_CREATE_GLOBAL_INFORMATION_SCHEMA_STAGES_TABLE};

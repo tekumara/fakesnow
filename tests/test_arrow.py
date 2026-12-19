@@ -17,8 +17,8 @@ def rowtype(types: list[str]) -> list[ColumnInfo]:
 
 def test_with_sf_schema() -> None:
     # see https://arrow.apache.org/docs/python/api/datatypes.html
-    def f(t: pa.DataType, rowtype: list[ColumnInfo]) -> dict:
-        return to_sf_schema(pa.schema([pa.field(str(t), t)]), rowtype).field(0).metadata  # pyright: ignore reportReturnType
+    def f(t: pa.DataType, rowtype: list[ColumnInfo]) -> dict[bytes, bytes] | None:
+        return to_sf_schema(pa.schema([pa.field(str(t), t)]), rowtype).field(0).metadata
 
     assert f(pa.string(), rowtype(["VARCHAR"])) == {
         b"logicalType": b"TEXT",
