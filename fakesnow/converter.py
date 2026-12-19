@@ -43,10 +43,6 @@ def from_binary(s: str) -> bytes:
     return binascii.unhexlify(s)
 
 
-def from_boolean(s: str) -> bool:
-    return s.lower() == "true"
-
-
 def from_date(s: str) -> date:
     milliseconds = int(s)
     seconds = milliseconds / 1000

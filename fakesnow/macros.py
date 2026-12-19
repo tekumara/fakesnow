@@ -28,20 +28,18 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_flatten(input) AS TABLE
     ) AS e(k, v);
 """
 
-# use json_group_object instead of json_object because it allows filtering pairs before construction
-# see https://github.com/duckdb/duckdb/issues/19357
+# build a JSON object from parallel key/value lists using pure scalar list/map functions
+# so aliases referencing OBJECT_CONSTRUCT work directly in WHERE without aggregate restrictions.
 FS_OBJECT_CONSTRUCT = """
 CREATE OR REPLACE MACRO _fs_global.main._fs_object_construct(keys, vals, keep_nulls) AS (
-    WITH kv AS (
-        SELECT
-            key,
-            list_extract(vals, idx) AS value
-        FROM UNNEST(keys) WITH ORDINALITY AS u(key, idx)
-        ORDER BY idx
+    to_json(
+        map_from_entries(
+            list_filter(
+                list_zip(keys, vals),
+                lambda x: x[1] IS NOT NULL AND (keep_nulls OR x[2] IS NOT NULL)
+            )
+        )
     )
-    SELECT COALESCE(json_group_object(key, value), '{}'::JSON) AS obj
-    FROM kv
-    WHERE key IS NOT NULL AND (keep_nulls OR value IS NOT NULL)
 );
 """
 

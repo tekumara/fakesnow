@@ -49,17 +49,10 @@ except ModuleNotFoundError as e:  # Connector 4.x
     _Converter = importlib.import_module("snowflake.connector.converter").SnowflakeConverter  # ty: ignore[missing-attribute]
 
 
-SCHEMA_UNSET = "schema_unset"
 SQL_SUCCESS = "SELECT 'Statement executed successfully.' as 'status'"
 SQL_INSERTED_ROWS = Template("SELECT ${count} as 'number of rows inserted'")
 SQL_UPDATED_ROWS = Template("SELECT ${count} as 'number of rows updated', 0 as 'number of multi-joined rows updated'")
 SQL_DELETED_ROWS = Template("SELECT ${count} as 'number of rows deleted'")
-SQL_COPY_ROWS = Template(
-    "SELECT '${file}' as file, 'LOADED' as status, ${count} as rows_parsed, "
-    "${count} as rows_loaded, 1 as error_limit, 0 as errors_seen, "
-    "NULL as first_error, NULL as first_error_line, NULL as first_error_character, "
-    "NULL as first_error_column_name"
-)
 
 
 def _status_sql(message: str) -> str:
@@ -407,7 +400,6 @@ class FakeSnowflakeCursor:
             .transform(transforms.sha256, copy=False)
             .transform(transforms.create_clone, copy=False)
             .transform(transforms.alias_in_join, copy=False)
-            .transform(transforms.alias_in_where, copy=False)
             .transform(transforms.alter_table_strip_cluster_by, copy=False)
             .transform(transforms.numeric_agg_implicit_cast, copy=False)
             .transform(lambda e: transforms.create_stage(e, self._conn.database, self._conn.schema), copy=False)
