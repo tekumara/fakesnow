@@ -27,26 +27,28 @@ class _Snowflake(Snowflake):
 
 
 # Snowflake rejects these as unquoted names, and so does DuckDB unless sqlglot quotes them.
-SNOWFLAKE_RESERVED_NAMES = {
-    "all",
-    "any",
-    "by",
-    "check",
-    "column",
-    "create",
-    "group",
-    "ilike",
-    "in",
-    "is",
-    "null",
-    "order",
-    "qualify",
-    "some",
-    "table",
-    "tablesample",
-    "to",
-    "unique",
-}
+SNOWFLAKE_RESERVED_NAMES = frozenset(
+    {
+        "all",
+        "any",
+        "by",
+        "check",
+        "column",
+        "create",
+        "group",
+        "ilike",
+        "in",
+        "is",
+        "null",
+        "order",
+        "qualify",
+        "some",
+        "table",
+        "tablesample",
+        "to",
+        "unique",
+    }
+)
 
 
 class FakesnowDuckDB(DuckDB):
@@ -55,19 +57,12 @@ class FakesnowDuckDB(DuckDB):
     class Generator(DuckDB.Generator):
         RESERVED_KEYWORDS = DuckDB.Generator.RESERVED_KEYWORDS - SNOWFLAKE_RESERVED_NAMES
 
-
-def duckdb_dialect(expression: Expr) -> type[DuckDB]:
-    """The dialect to generate a Snowflake statement's DuckDB SQL with.
-
-    A statement with IDENTIFIER() keeps sqlglot's DuckDB dialect, which quotes these words, as IDENTIFIER()'s text
-    is a name, never SQL, by the time it's generated, eg: after MERGE splits the statement.
-    """
-    if any(
-        isinstance(e, exp.DynamicIdentifier) or (isinstance(e, exp.Anonymous) and e.name.upper() == "IDENTIFIER")
-        for e in expression.walk()
-    ):
-        return DuckDB
-    return FakesnowDuckDB
+        def dynamicidentifier_sql(self, expression: exp.DynamicIdentifier) -> str:
+            this = expression.this
+            if this and this.is_string and "expressions" not in expression.args:
+                # IDENTIFIER() holds a name, not SQL, so quote reserved words inside it like DuckDB does.
+                return sqlglot.maybe_parse(this.name).sql(DuckDB)
+            return super().dynamicidentifier_sql(expression)
 
 
 def parse(command: str) -> list[Expr | None]:

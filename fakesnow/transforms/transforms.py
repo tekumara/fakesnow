@@ -10,6 +10,7 @@ import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES
 from fakesnow.expr import decode_ident, encode_ident, sql_decode
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.variables import Variables
@@ -759,22 +760,24 @@ def identifier(expression: Expr, params: MutableParams | None) -> Expr:
         return exp.Table(this=exp.Identifier(this=val[1:-1], quoted=True))
 
     # Split a dotted identifier string into parts, identifying and stripping quoted segments
-    parts = [(p[1:-1], True) if p.startswith('"') and p.endswith('"') else (p, False) for p in val.split(".")]
+    parts: list[exp.Identifier] = []
+    for p in val.split("."):
+        if p.startswith('"') and p.endswith('"'):
+            parts.append(exp.Identifier(this=p[1:-1], quoted=True))
+        elif p.lower() in SNOWFLAKE_RESERVED_NAMES:
+            # Quote reserved names so FakesnowDuckDB leaves only real SQL keywords unquoted;
+            # uppercase first because upper_case_unquoted_identifiers treats quoted lowercase as case-sensitive.
+            parts.append(exp.Identifier(this=p.upper(), quoted=True))
+        else:
+            parts.append(exp.Identifier(this=p, quoted=False))
     if len(parts) == 1:
-        return exp.Table(this=exp.Identifier(this=parts[0][0], quoted=parts[0][1]))
+        return exp.Table(this=parts[0])
     elif len(parts) == 2:
         # db.table
-        return exp.Table(
-            this=exp.Identifier(this=parts[1][0], quoted=parts[1][1]),
-            db=exp.Identifier(this=parts[0][0], quoted=parts[0][1]),
-        )
+        return exp.Table(this=parts[1], db=parts[0])
     elif len(parts) == 3:
         # catalog.db.table
-        return exp.Table(
-            this=exp.Identifier(this=parts[2][0], quoted=parts[2][1]),
-            db=exp.Identifier(this=parts[1][0], quoted=parts[1][1]),
-            catalog=exp.Identifier(this=parts[0][0], quoted=parts[0][1]),
-        )
+        return exp.Table(this=parts[2], db=parts[1], catalog=parts[0])
     else:
         # fallback: treat as a single identifier
         return exp.Table(this=exp.Identifier(this=val, quoted=False))

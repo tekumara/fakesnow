@@ -785,11 +785,24 @@ def test_unquoted_table_name_reserved_by_snowflake(cur: snowflake.connector.curs
     assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
 
 
-def test_identifier_qualified_column_name_reserved_by_snowflake(cur: snowflake.connector.cursor.SnowflakeCursor):
+def test_identifier_reserved_table_qualifier(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute('create table "GROUP" (x int)')
     cur.execute('insert into "GROUP" values (7)')
     cur.execute("""select identifier('group.x') from "GROUP" """)
     assert cur.fetchall() == [(7,)]
+
+
+def test_identifier_reserved_table_name(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table identifier('group') (x int)")
+    cur.execute("insert into identifier('group') values (7)")
+    cur.execute("select x from identifier('group')")
+    assert cur.fetchall() == [(7,)]
+
+
+def test_identifier_table_rejects_reserved_column_name(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("create table identifier('example') (qualify int)")
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
 
 
 def test_timestamp_ltz_with_precision(cur: snowflake.connector.cursor.SnowflakeCursor):
