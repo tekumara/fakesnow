@@ -1,4 +1,4 @@
-"""AST lowering for Snowflake semi-structured expressions with cross-pass interactions."""
+"""AST lowering for Snowflake semi-structured expressions with cross-pass or DuckDB target-IR interactions."""
 
 from __future__ import annotations
 

@@ -4,9 +4,12 @@ Boundary with ``fakesnow.dialect.FakesnowDuckDB.Generator``:
 - Transforms belong here when they must run *before* SQL generation: cross-pass
   AST rewrites whose output a later pass inspects, rewrites observed by the
   planner or ``Catalog.prepare()``, transforms requiring session context (e.g.
-  ``current_schema``), or structural/multi-statement expansions.
+  ``current_schema``), structural/multi-statement expansions, or rewrites of
+  Snowflake-source nodes whose AST type ``DuckDB.Generator`` also synthesizes
+  internally as a DuckDB target primitive (e.g. ``exp.Array``/LIST builders,
+  ``exp.Cast(..., TIMESTAMP)``, ``exp.DateTrunc``).
 - Stateless, local 1-to-1 Snowflake -> DuckDB syntax, type, and leaf-function
-  translations belong in ``FakesnowDuckDB.Generator`` instead.
+  translations without such collisions belong in ``FakesnowDuckDB.Generator``.
 """
 
 from __future__ import annotations
@@ -22,12 +25,10 @@ from fakesnow.lowering.expand import (
     expand_statements,
 )
 from fakesnow.lowering.functions import (
-    NUMERIC_ONLY_AGGS,
     alias_date_trunc_projections,
     alias_in_join,
     create_clone,
     date_trunc_date,
-    numeric_agg_implicit_cast,
     to_date,
     to_timestamp,
 )
@@ -83,7 +84,7 @@ _PASS1_BASE: DispatchTable = {
     exp.Select: alias_date_trunc_projections,
 }
 
-# Pass 2: Core lowering (bracket indexing, flatten value & json casts, to_timestamp, arrays, date_trunc, joins, aggs).
+# Pass 2: Core lowering (bracket indexing, flatten value & json casts, to_timestamp, arrays, date_trunc, joins).
 _PASS2_CORE: DispatchTable = {
     exp.Bracket: indices_to_json_extract,
     exp.Cast: _pass2_cast,
@@ -97,7 +98,6 @@ _PASS2_CORE: DispatchTable = {
     exp.DateTrunc: date_trunc_date,
     exp.TimestampTrunc: date_trunc_date,
     exp.Select: alias_in_join,
-    **dict.fromkeys(NUMERIC_ONLY_AGGS, numeric_agg_implicit_cast),
 }
 
 
@@ -125,7 +125,6 @@ __all__ = [
     "json_extract_cased_as_varchar",
     "json_extract_cast_as_varchar",
     "lower_ast",
-    "numeric_agg_implicit_cast",
     "to_date",
     "to_timestamp",
     "trim_cast_varchar",

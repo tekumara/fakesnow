@@ -1,20 +1,8 @@
-"""AST lowering for Snowflake expressions that interact across passes or with catalog binding."""
+"""AST lowering for Snowflake expressions with cross-pass, catalog, or DuckDB target-IR interactions."""
 
 from __future__ import annotations
 
 from sqlglot import Expr, exp
-
-# Numeric-only aggregate functions that fail on VARCHAR in DuckDB -> Snowflake SQL name.
-NUMERIC_ONLY_AGGS: dict[type[Expr], str] = {
-    exp.Sum: "SUM",
-    exp.Avg: "AVG",
-    exp.Variance: "VARIANCE",
-    exp.Stddev: "STDDEV",
-    exp.StddevSamp: "STDDEV_SAMP",
-    exp.StddevPop: "STDDEV_POP",
-    exp.VariancePop: "VARIANCE_POP",
-    exp.Median: "MEDIAN",
-}
 
 
 def alias_in_join(expression: Expr) -> Expr:
@@ -122,31 +110,4 @@ def to_timestamp(expression: Expr) -> Expr:
         exp.DataType.Type.TIMESTAMPNTZ,
     ):
         return exp.Anonymous(this="_fs_global.main._fs_to_timestamp", expressions=[expression.this, default_scale])
-    return expression
-
-
-def _wrap_to_numeric(arg: Expr) -> Expr:
-    if isinstance(arg, (exp.Cast, exp.TryCast, exp.ToNumber)):
-        return arg
-    return exp.Anonymous(this="_fs_global.main._fs_to_numeric", expressions=[arg])
-
-
-def numeric_agg_implicit_cast(expression: Expr) -> Expr:
-    """Wrap numeric-only aggregate arguments with _fs_to_numeric(...)."""
-    if (fn_name := NUMERIC_ONLY_AGGS.get(type(expression))) is None:
-        return expression
-    arg = expression.this
-    if isinstance(expression, exp.Stddev):
-        start, end = expression.meta.get("start"), expression.meta.get("end")
-        if isinstance(start, int) and isinstance(end, int) and end - start + 1 == 11:
-            fn_name = "STDDEV_SAMP"
-    col_name = (
-        None if isinstance(expression.parent, exp.Alias) else f"{fn_name}({arg.sql(dialect='snowflake').upper()})"
-    )
-    if isinstance(arg, exp.Distinct):
-        arg.set("expressions", [_wrap_to_numeric(expr) for expr in arg.expressions])
-    else:
-        expression.set("this", _wrap_to_numeric(arg))
-    if col_name and isinstance(expression.parent, exp.Select):
-        return exp.alias_(expression, col_name, quoted=True)
     return expression

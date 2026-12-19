@@ -13,7 +13,6 @@ from fakesnow.lowering import (
     information_schema_fs,
     json_extract_cased_as_varchar,
     json_extract_cast_as_varchar,
-    numeric_agg_implicit_cast,
     to_date,
     to_timestamp,
     trim_cast_varchar,
@@ -600,57 +599,59 @@ def test_sha256_binary() -> None:
 def test_numeric_agg_implicit_cast() -> None:
     # Cast SUM(amount) with column name preserved
     assert (
-        sqlglot.parse_one("SELECT SUM(amount) FROM t").transform(numeric_agg_implicit_cast).sql()
+        _gen("SELECT SUM(amount) FROM t")
         == 'SELECT SUM(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "SUM(AMOUNT)" FROM t'
     )
 
     # Wrap inner expression of DISTINCT rather than DISTINCT itself
     assert (
-        sqlglot.parse_one("SELECT SUM(DISTINCT amount) FROM t").transform(numeric_agg_implicit_cast).sql()
+        _gen("SELECT SUM(DISTINCT amount) FROM t")
         == 'SELECT SUM(DISTINCT _FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "SUM(DISTINCT AMOUNT)" FROM t'
     )
 
     # Cast AVG(price) with column name preserved
     assert (
-        sqlglot.parse_one("SELECT AVG(price) FROM t").transform(numeric_agg_implicit_cast).sql()
-        == 'SELECT AVG(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(price)) AS "AVG(PRICE)" FROM t'
+        _gen("SELECT AVG(price) FROM t") == 'SELECT AVG(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(price)) AS "AVG(PRICE)" FROM t'
     )
 
     # COUNT(name) should NOT be wrapped (not a numeric-only aggregate)
-    assert (
-        sqlglot.parse_one("SELECT COUNT(name) FROM t").transform(numeric_agg_implicit_cast).sql()
-        == "SELECT COUNT(name) FROM t"
-    )
+    assert _gen("SELECT COUNT(name) FROM t") == "SELECT COUNT(name) FROM t"
 
     # MAX(name) should NOT be wrapped
-    assert (
-        sqlglot.parse_one("SELECT MAX(name) FROM t").transform(numeric_agg_implicit_cast).sql()
-        == "SELECT MAX(name) FROM t"
-    )
+    assert _gen("SELECT MAX(name) FROM t") == "SELECT MAX(name) FROM t"
 
     # Already-cast args should NOT be double-wrapped
     assert (
-        sqlglot.parse_one("SELECT SUM(CAST(amount AS DOUBLE)) FROM t").transform(numeric_agg_implicit_cast).sql()
+        _gen("SELECT SUM(CAST(amount AS DOUBLE)) FROM t")
         == 'SELECT SUM(CAST(amount AS DOUBLE)) AS "SUM(CAST(AMOUNT AS DOUBLE))" FROM t'
+    )
+    assert (
+        _gen("SELECT SUM(TO_NUMBER(amount)) FROM t")
+        == 'SELECT SUM(CAST(amount AS DECIMAL(38, 0))) AS "SUM(TO_NUMBER(AMOUNT))" FROM t'
     )
 
     # Existing aliases should win
     assert (
-        sqlglot.parse_one("SELECT SUM(amount) AS total FROM t").transform(numeric_agg_implicit_cast).sql()
+        _gen("SELECT SUM(amount) AS total FROM t")
         == "SELECT SUM(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS total FROM t"
     )
 
+    # Non-projection contexts (e.g. window, HAVING) must not emit an inline alias
+    assert (
+        _gen("SELECT SUM(amount) OVER (PARTITION BY k) AS s FROM t")
+        == "SELECT SUM(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) OVER (PARTITION BY k) AS s FROM t"
+    )
+
     # Multiple aggregates in one query
-    result = sqlglot.parse_one("SELECT SUM(a), COUNT(b), AVG(c) FROM t").transform(numeric_agg_implicit_cast).sql()
+    result = _gen("SELECT SUM(a), COUNT(b), AVG(c) FROM t")
     assert 'SUM(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(a)) AS "SUM(A)"' in result
     assert "COUNT(b)" in result  # unchanged
     assert 'AVG(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(c)) AS "AVG(C)"' in result
 
-    # Preserve function names that sqlglot normalizes internally
+    # Preserve function names that sqlglot normalizes internally (including STDDEV vs STDDEV_SAMP)
     assert (
-        sqlglot.parse_one("SELECT STDDEV_SAMP(amount), VARIANCE_POP(amount) FROM t")
-        .transform(numeric_agg_implicit_cast)
-        .sql()
-        == 'SELECT STDDEV_SAMP(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "STDDEV_SAMP(AMOUNT)", '
-        'VARIANCE_POP(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "VARIANCE_POP(AMOUNT)" FROM t'
+        _gen("SELECT STDDEV(amount), STDDEV_SAMP(amount), VARIANCE_POP(amount) FROM t")
+        == 'SELECT STDDEV(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "STDDEV(AMOUNT)", '
+        'STDDEV(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "STDDEV_SAMP(AMOUNT)", '
+        'VAR_POP(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "VARIANCE_POP(AMOUNT)" FROM t'
     )

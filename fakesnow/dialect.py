@@ -4,11 +4,14 @@ Boundary with ``fakesnow.lowering``:
 - Default here (``FakesnowDuckDB.Generator``) for stateless, local 1-to-1
   Snowflake -> DuckDB translations (types, leaf functions, syntax/precedence
   tweaks, identifier PUA encoding) whose output is not inspected by later AST
-  passes or catalog binding.
-- Put transforms in ``fakesnow.lowering`` only when a later AST pass, the
-  planner, or ``Catalog.prepare()`` needs to see the rewritten AST, when the
-  transform needs session context (e.g. ``current_schema``), or when it
-  restructures/expands statements.
+  passes or catalog binding, and whose source AST node type is not synthesized
+  internally by ``DuckDB.Generator`` as a DuckDB target primitive.
+- Put transforms in ``fakesnow.lowering`` when a later AST pass, the planner,
+  or ``Catalog.prepare()`` needs to see the rewritten AST, when the transform
+  needs session context (e.g. ``current_schema``), when it restructures/expands
+  statements, or when ``DuckDB.Generator`` synthesizes the same AST node type
+  internally (e.g. ``exp.Array``/LIST builders, ``exp.Cast(..., TIMESTAMP)``,
+  ``exp.DateTrunc``) so only Snowflake-source nodes are rewritten.
 """
 
 from __future__ import annotations
@@ -103,6 +106,23 @@ _DUCKDB_DATEADD = DuckDB.Generator.TRANSFORMS[exp.DateAdd]
 _DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
 _DUCKDB_LATERAL = DuckDB.Generator.TRANSFORMS[exp.Lateral]
 _DUCKDB_JSON_EXTRACT = DuckDB.Generator.TRANSFORMS[exp.JSONExtract]
+
+# Numeric-only aggregate functions that fail on VARCHAR in DuckDB -> Snowflake SQL name.
+_NUMERIC_ONLY_AGGS: dict[type[Expr], str] = {
+    exp.Sum: "SUM",
+    exp.Avg: "AVG",
+    exp.Variance: "VARIANCE",
+    exp.Stddev: "STDDEV",
+    exp.StddevSamp: "STDDEV_SAMP",
+    exp.StddevPop: "STDDEV_POP",
+    exp.VariancePop: "VARIANCE_POP",
+    exp.Median: "MEDIAN",
+}
+_DUCKDB_NUMERIC_AGGS: dict[type[Expr], Callable[..., str]] = {
+    cls: DuckDB.Generator.TRANSFORMS.get(cls)
+    or getattr(DuckDB.Generator, f"{cls.key}_sql", DuckDB.Generator.function_fallback_sql)
+    for cls in _NUMERIC_ONLY_AGGS
+}
 
 
 def _star_arg(expression: Expr) -> Expr | None:
@@ -222,6 +242,36 @@ def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str
     return sql
 
 
+def _wrap_to_numeric(arg: Expr) -> Expr:
+    if isinstance(arg, (exp.Cast, exp.TryCast, exp.ToNumber)):
+        return arg
+    return exp.Anonymous(this="_fs_global.main._fs_to_numeric", expressions=[arg])
+
+
+def _numeric_agg_sql(gen: DuckDB.Generator, expression: Expr) -> str:
+    fn_name = _NUMERIC_ONLY_AGGS[type(expression)]
+    arg = expression.this
+    if isinstance(expression, exp.Stddev):
+        start, end = expression.meta.get("start"), expression.meta.get("end")
+        if isinstance(start, int) and isinstance(end, int) and end - start + 1 == 11:
+            fn_name = "STDDEV_SAMP"
+    col_name = (
+        f"{fn_name}({arg.sql(dialect='snowflake').upper()})"
+        if isinstance(expression.parent, exp.Select) and expression.arg_key == "expressions"
+        else None
+    )
+    copied = expression.copy()
+    copied_arg = copied.this
+    if isinstance(copied_arg, exp.Distinct):
+        copied_arg.set("expressions", [_wrap_to_numeric(expr) for expr in copied_arg.expressions])
+    else:
+        copied.set("this", _wrap_to_numeric(copied_arg))
+    sql = _DUCKDB_NUMERIC_AGGS[type(expression)](gen, copied)
+    if col_name:
+        return f"{sql} AS {gen.sql(exp.Identifier(this=col_name, quoted=True))}"
+    return sql
+
+
 class FakesnowDuckDB(DuckDB):
     """Fakesnow's DuckDB codegen dialect (leaf SQL lowering, runtime macros, PUA identifier encoding)."""
 
@@ -241,6 +291,7 @@ class FakesnowDuckDB(DuckDB):
             exp.JSONObject: _json_object_sql,
             exp.Lateral: lambda self, e: _flatten_sql(self, e) or _DUCKDB_LATERAL(self, e),
             exp.JSONExtract: _json_extract_sql,
+            **dict.fromkeys(_NUMERIC_ONLY_AGGS, _numeric_agg_sql),
         }
 
         def identifier_sql(self, expression: exp.Identifier) -> str:
