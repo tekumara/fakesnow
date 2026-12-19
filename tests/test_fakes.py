@@ -54,6 +54,9 @@ def test_alter_table(dcur: snowflake.connector.cursor.SnowflakeCursor):
     assert dcur.execute("alter table table1 drop clustering key").fetchall() == [
         {"status": "Statement executed successfully."}
     ]
+    assert dcur.execute("alter table table1 alter id comment 'column comment'").fetchall() == [
+        {"status": "Statement executed successfully."}
+    ]
 
 
 def test_array_size(cur: snowflake.connector.cursor.SnowflakeCursor):

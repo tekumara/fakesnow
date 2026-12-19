@@ -67,25 +67,21 @@ def copy_into(
         return QueryResult.status("Copy executed with 0 files processed.", statement_type=StatementType.COPY)
 
     parquet_info = None
-    if isinstance(cparams.file_format, ReadParquet):
-        from_ = expr.args["files"][0]
-        if not isinstance(from_, exp.Subquery):
-            if cparams.match_by_column_name != MatchByColumnName.NONE:
-                target_cols = [col[0] for col in _describe_table(target, duck_conn)]
-                parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls}
-                parquet_info = ParquetLoadInfo(parquet_columns, target_columns=target_cols)
-            else:
-                # Parquet without MATCH_BY_COLUMN_NAME or subquery requires a single VARIANT column
-                columns = _describe_table(target, duck_conn)
-                is_single_variant = len(columns) == 1 and columns[0][1] == "JSON"
-                if not is_single_variant:
-                    raise snowflake.connector.errors.ProgrammingError(
-                        msg="SQL compilation error:\nPARQUET file format can produce one and only one column of type variant, object, or array. Load data into separate columns using the MATCH_BY_COLUMN_NAME copy option or copy with transformation.",  # noqa: E501
-                        errno=2019,
-                        sqlstate="0A000",
-                    )
-                parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls}
-                parquet_info = ParquetLoadInfo(parquet_columns, is_single_variant=True)
+    if isinstance(cparams.file_format, ReadParquet) and not isinstance(expr.args["files"][0], exp.Subquery):
+        columns = _describe_table(target, duck_conn)
+        if cparams.match_by_column_name != MatchByColumnName.NONE:
+            target_cols: list[str] | None = [col[0] for col in columns]
+        else:
+            # Parquet without MATCH_BY_COLUMN_NAME or subquery requires a single VARIANT column
+            if not (len(columns) == 1 and columns[0][1] == "JSON"):
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="SQL compilation error:\nPARQUET file format can produce one and only one column of type variant, object, or array. Load data into separate columns using the MATCH_BY_COLUMN_NAME copy option or copy with transformation.",  # noqa: E501
+                    errno=2019,
+                    sqlstate="0A000",
+                )
+            target_cols = None
+        parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls}
+        parquet_info = ParquetLoadInfo(parquet_columns, target_columns=target_cols)
 
     inserts = _inserts(expr, cparams, urls, storage, parquet_info)
 
@@ -184,13 +180,12 @@ def _params(
     on_error = "ABORT_STATEMENT"
     match_by_column_name = MatchByColumnName.NONE
 
-    cparams = CopyParams()
     for param in cast(list[exp.CopyParameter], expr.args.get("params", [])):
         assert isinstance(param.this, exp.Var), f"{param.this.__class__} is not a Var"
         var = param.this.name.upper()
         if var == "FILE_FORMAT":
             if file_format:
-                raise ValueError(cparams)
+                raise ValueError("Duplicate FILE_FORMAT parameter")
 
             options = parse_options(param.expressions)
             if format_name := options.pop("FORMAT_NAME", None):
@@ -328,100 +323,54 @@ def _inserts(
     parquet_info: ParquetLoadInfo | None = None,
 ) -> list[Expr]:
     """Generate INSERT statements for COPY INTO."""
-    # INTO expression
     target = expr.this
-
     from_ = expr.args["files"][0]
-    if isinstance(from_, exp.Subquery):
-        select = from_.this
-        assert isinstance(select, exp.Select), f"{select.__class__} is not a Select"
-        columns = _strip_json_extract(select).expressions
-        # Subquery already specifies columns explicitly, don't use BY NAME
-        return [
-            exp.Insert(
-                this=target,
-                expression=exp.Select(expressions=columns).from_(
-                    exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
-                ),
-                by_name=False,
-            )
-            for url in urls
+    by_name = bool(parquet_info and parquet_info.target_columns)
+
+    def _select_exprs(url: str) -> list[Expr]:
+        if isinstance(from_, exp.Subquery):
+            select = from_.this
+            assert isinstance(select, exp.Select), f"{select.__class__} is not a Select"
+            return _strip_json_extract(select).expressions
+
+        if parquet_info is not None:
+            parquet_cols = parquet_info.parquet_columns[url]
+            if parquet_info.target_columns:
+                if params.match_by_column_name == MatchByColumnName.CASE_SENSITIVE:
+                    matched = {c: c for c in parquet_info.target_columns if c in parquet_cols}
+                else:
+                    lookup = {c.upper(): c for c in parquet_cols}
+                    matched = {tc: lookup[tc] for tc in parquet_info.target_columns if tc in lookup}
+                return [
+                    exp.Alias(
+                        this=(
+                            exp.Column(this=exp.Identifier(this=matched[tc], quoted=True))
+                            if tc in matched
+                            else exp.Null()
+                        ),
+                        alias=exp.Identifier(this=encode_ident(tc), quoted=True),
+                    )
+                    for tc in parquet_info.target_columns
+                ]
+            # Single VARIANT column: convert entire parquet row to JSON
+            json_args: list[Expr] = [
+                arg
+                for col in parquet_cols
+                for arg in (exp.Literal.string(col), exp.Column(this=exp.Identifier(this=col, quoted=True)))
+            ]
+            return [exp.Anonymous(this="json_object", expressions=json_args)]
+
+        return [exp.Column(this=exp.Identifier(this=f"column{i}")) for i in range(len(target.expressions))] or [
+            exp.Column(this=exp.Star())
         ]
 
-    if parquet_info and parquet_info.is_single_variant:
-        # Single VARIANT column: convert entire parquet row to JSON
-        inserts = []
-        for url in urls:
-            parquet_col_names = parquet_info.parquet_columns[url]
-
-            # Build json_object call: json_object('col1', col1, 'col2', col2, ...)
-            json_args: list[Expr] = []
-            for col in parquet_col_names:
-                json_args.append(exp.Literal.string(col))
-                json_args.append(exp.Column(this=exp.Identifier(this=col, quoted=True)))
-
-            select_expr = exp.Anonymous(this="json_object", expressions=json_args)
-
-            inserts.append(
-                exp.Insert(
-                    this=target,
-                    expression=exp.Select(expressions=[select_expr]).from_(
-                        exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
-                    ),
-                    by_name=False,
-                )
-            )
-        return inserts
-
-    if parquet_info and parquet_info.target_columns:
-        # MATCH_BY_COLUMN_NAME: match parquet columns to table columns
-        target_columns = parquet_info.target_columns
-        inserts = []
-        for url in urls:
-            matched_columns = _match_parquet_columns(
-                parquet_info.parquet_columns[url], target_columns, params.match_by_column_name
-            )
-            # Create SELECT with matched columns (matching cols) and NULLs (unmatched table cols)
-            select_exprs: list[Expr] = []
-            for target_col in target_columns:
-                if target_col in matched_columns:
-                    parquet_col = matched_columns[target_col]
-                    select_exprs.append(
-                        exp.Alias(
-                            this=exp.Column(this=exp.Identifier(this=parquet_col, quoted=True)),
-                            alias=exp.Identifier(this=encode_ident(target_col), quoted=True),
-                        )
-                    )
-                else:
-                    select_exprs.append(
-                        exp.Alias(
-                            this=exp.Null(),
-                            alias=exp.Identifier(this=encode_ident(target_col), quoted=True),
-                        )
-                    )
-
-            inserts.append(
-                exp.Insert(
-                    this=target,
-                    expression=exp.Select(expressions=select_exprs).from_(
-                        exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
-                    ),
-                    by_name=True,
-                )
-            )
-        return inserts
-
-    # Default: no MATCH_BY_COLUMN_NAME
-    columns = [exp.Column(this=exp.Identifier(this=f"column{i}")) for i in range(len(target.expressions))] or [
-        exp.Column(this=exp.Star())
-    ]
     return [
         exp.Insert(
             this=target,
-            expression=exp.Select(expressions=columns).from_(
+            expression=exp.Select(expressions=_select_exprs(url)).from_(
                 exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
             ),
-            by_name=False,
+            by_name=by_name,
         )
         for url in urls
     ]
@@ -442,31 +391,10 @@ class MatchByColumnName(Enum):
 
 @dataclass
 class ParquetLoadInfo:
-    """Pre-resolved column info for non-subquery parquet loads."""
+    """Pre-resolved column info for non-subquery parquet loads (target_columns=None means single VARIANT)."""
 
     parquet_columns: dict[str, list[str]]  # url -> column names
     target_columns: list[str] | None = None  # set when MATCH_BY_COLUMN_NAME is active
-    is_single_variant: bool = False  # set when dest is a single VARIANT column
-
-
-def _match_parquet_columns(
-    parquet_col_names: list[str],
-    target_columns: list[str],
-    match_mode: MatchByColumnName,
-) -> dict[str, str]:
-    """Match parquet columns to target table columns.
-
-    Returns:
-        Dict mapping target column name (uppercase) to parquet column name.
-        Empty dict if match_mode is NONE.
-    """
-    if match_mode == MatchByColumnName.NONE:
-        return {}
-    if match_mode == MatchByColumnName.CASE_SENSITIVE:
-        return {col: col for col in target_columns if col in parquet_col_names}
-    # CASE_INSENSITIVE
-    parquet_lookup = {name.upper(): name for name in parquet_col_names}
-    return {tc: parquet_lookup[tc] for tc in target_columns if tc in parquet_lookup}
 
 
 def _strip_json_extract(expr: exp.Select) -> exp.Select:

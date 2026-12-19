@@ -85,10 +85,10 @@ class FakeSnowflakeConnection:
         self.session.close()
 
     def commit(self) -> None:
-        self.session.commit()
+        self.session.execute("COMMIT")
 
     def rollback(self) -> None:
-        self.session.rollback()
+        self.session.execute("ROLLBACK")
 
     def cursor(self, cursor_class: type[SnowflakeCursor] = SnowflakeCursor) -> FakeSnowflakeCursor:
         return FakeSnowflakeCursor(
@@ -141,7 +141,7 @@ class FakeSnowflakeCursor:
         self._fetch_index = 0
         self._rowcount_override: int | None = None
         self._sqlstate: str | None = None
-        self._arraysize = 1
+        self.arraysize = 1
         self._converter = _Converter()
         self._prefetch_hook: Callable[[], None] | None = None
 
@@ -156,19 +156,30 @@ class FakeSnowflakeCursor:
     ) -> None:
         pass
 
-    @property
-    def arraysize(self) -> int:
-        return self._arraysize
-
-    @arraysize.setter
-    def arraysize(self, value: int) -> None:
-        self._arraysize = value
-
     def close(self) -> bool:
         self._result = None
         self._fetch_index = 0
         self._rowcount_override = None
         return True
+
+    def _reset(self) -> None:
+        self._sqlstate = None
+        self._prefetch_hook = None
+        self._result = None
+        self._fetch_index = 0
+        self._rowcount_override = None
+
+    def _execute_single(self, run: Callable[[], QueryResult | UploadSpec]) -> FakeSnowflakeCursor:
+        self._reset()
+        try:
+            outcome = run()
+            if isinstance(outcome, UploadSpec):
+                outcome = self._session.complete_local_put(outcome)
+            self._result = outcome
+            return self
+        except snowflake.connector.errors.ProgrammingError as e:
+            self._sqlstate = e.sqlstate
+            raise
 
     def describe(self, command: str, *args: Any, **kwargs: Any) -> list[ResultMetadata]:
         params = args[0] if args else kwargs.get("params")
@@ -193,38 +204,11 @@ class FakeSnowflakeCursor:
         *args: Any,
         **kwargs: Any,
     ) -> FakeSnowflakeCursor:
-        self._sqlstate = None
-        self._prefetch_hook = None
-        self._result = None
-        self._fetch_index = 0
-        self._rowcount_override = None
-
         command, params = self._rewrite_with_params(command, params)
-        try:
-            outcome = self._session.execute(command, params)
-            if isinstance(outcome, UploadSpec):
-                outcome = self._session.complete_local_put(outcome)
-            self._result = outcome
-            return self
-        except snowflake.connector.errors.ProgrammingError as e:
-            self._sqlstate = e.sqlstate
-            raise
+        return self._execute_single(lambda: self._session.execute(command, params))
 
     def execute_parsed(self, expression: Expr) -> FakeSnowflakeCursor:
-        self._sqlstate = None
-        self._prefetch_hook = None
-        self._result = None
-        self._fetch_index = 0
-        self._rowcount_override = None
-        try:
-            outcome = self._session.execute_parsed(expression)
-            if isinstance(outcome, UploadSpec):
-                outcome = self._session.complete_local_put(outcome)
-            self._result = outcome
-            return self
-        except snowflake.connector.errors.ProgrammingError as e:
-            self._sqlstate = e.sqlstate
-            raise
+        return self._execute_single(lambda: self._session.execute_parsed(expression))
 
     def execute_async(
         self,
@@ -244,22 +228,13 @@ class FakeSnowflakeCursor:
         if isinstance(seqparams, dict):
             raise NotImplementedError("executemany dict params")
 
-        self._sqlstate = None
-        self._prefetch_hook = None
-        self._result = None
-        self._fetch_index = 0
-        self._rowcount_override = None
-
+        self._reset()
         try:
-            if self._paramstyle in ("pyformat", "format"):
-                statements = (self._rewrite_with_params(command, p) for p in seqparams)
-                result, affected_count = self._session.execute_statements(statements, aggregate_all_dml=False)
-            elif self._paramstyle == "qmark":
+            if self._paramstyle == "qmark":
                 result, affected_count = self._session.execute_batch(command, seqparams, aggregate_all_dml=False)
             else:
-                result, affected_count = self._session.execute_statements(
-                    ((command, p) for p in seqparams), aggregate_all_dml=False
-                )
+                statements = (self._rewrite_with_params(command, p) for p in seqparams)
+                result, affected_count = self._session.execute_statements(statements, aggregate_all_dml=False)
             self._result = result
             self._rowcount_override = affected_count
             return self
@@ -303,7 +278,7 @@ class FakeSnowflakeCursor:
         return result[0] if result else None
 
     def fetchmany(self, size: int | None = None) -> list[tuple] | list[dict]:
-        size = size or self._arraysize
+        size = size or self.arraysize
         if self._prefetch_hook is not None:
             self._prefetch_hook()
         if self._result is None:
@@ -417,16 +392,10 @@ def sql_type(dtype: np.dtype | pd.api.extensions.ExtensionDtype, *, use_logical_
         return sql_type(dtype.categories.dtype, use_logical_type=use_logical_type)
     elif use_logical_type and pd.api.types.is_datetime64_any_dtype(dtype):
         return "TIMESTAMP_LTZ" if isinstance(dtype, pd.DatetimeTZDtype) else "TIMESTAMP_NTZ"
-    elif use_logical_type and _is_time(dtype):
+    elif use_logical_type and isinstance(dtype, pd.ArrowDtype) and pa.types.is_time(dtype.pyarrow_dtype):
         return "TIME"
 
     raise NotImplementedError(f"sql_type {dtype=} {use_logical_type=}")
-
-
-def _is_time(dtype: np.dtype | pd.api.extensions.ExtensionDtype) -> bool:
-    import pandas as pd
-
-    return isinstance(dtype, pd.ArrowDtype) and pa.types.is_time(dtype.pyarrow_dtype)
 
 
 def write_pandas(
@@ -447,6 +416,8 @@ def write_pandas(
     use_logical_type: bool | None = None,
     **kwargs: Any,
 ) -> WritePandasResult:
+    import pandas as pd
+
     def _sf_ident(ident: str) -> str:
         return f'"{ident}"' if quote_identifiers else ident
 
@@ -463,26 +434,13 @@ def write_pandas(
     elif overwrite:
         conn.cursor().execute(f"TRUNCATE TABLE {name}")
 
-    count = _insert_df(conn, df, name, _sf_ident)
-    mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
-    return (True, len(mock_copy_results), count, mock_copy_results)
-
-
-def _insert_df(
-    conn: FakeSnowflakeConnection,
-    df: pd.DataFrame,
-    table_name: str,
-    fmt_ident: Callable[[str], str],
-) -> int:
-    import pandas as pd
-
     df = df.copy()
     for col in df.select_dtypes(include=["float16"]).columns:
         df[col] = df[col].map(lambda value: struct.pack("<e", value) if pd.notna(value) else None)
-
-    object_cols = df.select_dtypes(include=["object"]).columns
-    for col in object_cols:
+    for col in df.select_dtypes(include=["object"]).columns:
         df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
-    escaped_cols = ",".join(fmt_ident(str(col)) for col in df.columns.to_list())
-    return conn.session.insert_dataframe(table_name, escaped_cols, df)
+    escaped_cols = ",".join(_sf_ident(str(col)) for col in df.columns.to_list())
+    count = conn.session.insert_dataframe(name, escaped_cols, df)
+    mock_copy_results = [("fakesnow/file0.txt", "LOADED", count, count, 1, 0, None, None, None, None)]
+    return (True, len(mock_copy_results), count, mock_copy_results)

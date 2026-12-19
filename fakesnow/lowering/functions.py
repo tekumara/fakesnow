@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from typing import cast
 
 from sqlglot import Expr, exp
 
@@ -18,17 +17,17 @@ _TIMESTAMP_WITH_OFFSET_TYPES = (
     exp.DataType.Type.TIMESTAMPLTZ,
 )
 
-# Numeric-only aggregate functions that fail on VARCHAR in DuckDB.
-NUMERIC_ONLY_AGGS: tuple[type[Expr], ...] = (
-    exp.Sum,
-    exp.Avg,
-    exp.Variance,
-    exp.Stddev,
-    exp.StddevSamp,
-    exp.StddevPop,
-    exp.VariancePop,
-    exp.Median,
-)
+# Numeric-only aggregate functions that fail on VARCHAR in DuckDB -> Snowflake SQL name.
+NUMERIC_ONLY_AGGS: dict[type[Expr], str] = {
+    exp.Sum: "SUM",
+    exp.Avg: "AVG",
+    exp.Variance: "VARIANCE",
+    exp.Stddev: "STDDEV",
+    exp.StddevSamp: "STDDEV_SAMP",
+    exp.StddevPop: "STDDEV_POP",
+    exp.VariancePop: "VARIANCE_POP",
+    exp.Median: "MEDIAN",
+}
 
 
 def alias_in_join(expression: Expr) -> Expr:
@@ -126,9 +125,6 @@ def alias_date_trunc_projections(expression: Expr) -> Expr:
 
 def date_trunc_date(expression: Expr) -> Expr:
     """Lower DATE_TRUNC / TRUNC to _fs_date_trunc so DATE inputs return DATE."""
-    if isinstance(expression, exp.Select):
-        return alias_date_trunc_projections(expression)
-
     if not isinstance(expression, (exp.DateTrunc, exp.TimestampTrunc)):
         return expression
 
@@ -276,31 +272,10 @@ def to_date(expression: Expr) -> Expr:
 
 
 def get_to_number_args(e: exp.ToNumber) -> tuple[Expr | None, Expr | None, Expr | None]:
-    arg_format = e.args.get("format")
-    arg_precision = e.args.get("precision")
-    arg_scale = e.args.get("scale")
-
-    _format = None
-    _precision = None
-    _scale = None
-
-    if arg_format:
-        if arg_format.is_string:
-            _format = arg_format
-            if arg_precision:
-                _precision = arg_precision
-                if arg_scale:
-                    _scale = arg_scale
-        else:
-            _precision = arg_format
-            if arg_precision:
-                _scale = arg_precision
-    elif arg_precision:
-        _precision = arg_precision
-        if arg_scale:
-            _scale = arg_scale
-
-    return _format, _precision, _scale
+    arg_format, arg_precision, arg_scale = e.args.get("format"), e.args.get("precision"), e.args.get("scale")
+    if arg_format and not arg_format.is_string:
+        return None, arg_format, arg_precision
+    return arg_format, arg_precision, arg_scale if arg_precision else None
 
 
 def to_decimal(expression: Expr) -> Expr:
@@ -387,53 +362,37 @@ def values_columns(expression: Expr) -> Expr:
     return expression
 
 
-def _is_sha256_length(length: Expr | None) -> bool:
-    return isinstance(length, exp.Literal) and str(length.this) == "256"
-
-
-def _sha256_expr(argument: Expr) -> Expr:
-    return exp.Anonymous(this="SHA256", expressions=[argument.copy()])
-
-
-def _sha256_binary_expr(argument: Expr) -> Expr:
-    return exp.Unhex(this=_sha256_expr(argument))
-
-
-def _rewrite_sha_call(
-    argument: Expr,
-    length: Expr | None,
-    fallback_name: str,
-    *,
-    binary: bool = False,
-) -> Expr:
-    length = length or exp.Literal.number(256)
-    if _is_sha256_length(length):
-        return _sha256_binary_expr(argument) if binary else _sha256_expr(argument)
-    return exp.Anonymous(this=fallback_name, expressions=[argument.copy(), length.copy()])
-
-
-def _rewrite_anonymous_sha(expression: exp.Anonymous, name: str, *, binary: bool = False) -> Expr:
-    if expression.this.upper() != name or not expression.expressions:
-        return expression
-    if len(expression.expressions) == 1 or (
-        len(expression.expressions) == 2 and _is_sha256_length(expression.expressions[1])
-    ):
-        argument = expression.expressions[0]
-        return _sha256_binary_expr(argument) if binary else _sha256_expr(argument)
-    return expression
-
-
 def sha256(expression: Expr) -> Expr:
     """Convert SHA2 / SHA2_HEX to SHA256() and SHA2_BINARY to UNHEX(SHA256())."""
-    if isinstance(expression, exp.SHA2):
-        return _rewrite_sha_call(expression.this, expression.args.get("length"), "SHA2")
-    if isinstance(expression, exp.SHA2Digest):
-        return _rewrite_sha_call(expression.this, expression.args.get("length"), "SHA2_BINARY", binary=True)
-    if isinstance(expression, exp.Anonymous) and expression.this.upper() == "SHA2_HEX":
-        return _rewrite_anonymous_sha(expression, "SHA2_HEX")
-    if isinstance(expression, exp.Anonymous) and expression.this.upper() == "SHA2_BINARY":
-        return _rewrite_anonymous_sha(expression, "SHA2_BINARY", binary=True)
-    return expression
+    if isinstance(expression, (exp.SHA2, exp.SHA2Digest)):
+        binary = isinstance(expression, exp.SHA2Digest)
+        length = expression.args.get("length") or exp.Literal.number(256)
+        if not (isinstance(length, exp.Literal) and str(length.this) == "256"):
+            return exp.Anonymous(
+                this="SHA2_BINARY" if binary else "SHA2",
+                expressions=[expression.this.copy(), length.copy()],
+            )
+        arg = expression.this
+    elif (
+        isinstance(expression, exp.Anonymous)
+        and (name := expression.this.upper()) in ("SHA2_HEX", "SHA2_BINARY")
+        and expression.expressions
+        and (
+            len(expression.expressions) == 1
+            or (
+                len(expression.expressions) == 2
+                and isinstance(expression.expressions[1], exp.Literal)
+                and str(expression.expressions[1].this) == "256"
+            )
+        )
+    ):
+        binary = name == "SHA2_BINARY"
+        arg = expression.expressions[0]
+    else:
+        return expression
+
+    hashed: Expr = exp.Anonymous(this="SHA256", expressions=[arg.copy()])
+    return exp.Unhex(this=hashed) if binary else hashed
 
 
 def sequence_nextval(expression: Expr) -> Expr:
@@ -451,32 +410,6 @@ def sequence_nextval(expression: Expr) -> Expr:
     return expression
 
 
-def _numeric_agg_col_name(expression: Expr, arg: Expr) -> str | None:
-    function_name: str | None = None
-    if isinstance(expression, exp.Sum):
-        function_name = "SUM"
-    elif isinstance(expression, exp.Avg):
-        function_name = "AVG"
-    elif isinstance(expression, exp.Variance):
-        function_name = "VARIANCE"
-    elif isinstance(expression, exp.StddevSamp):
-        function_name = "STDDEV_SAMP"
-    elif isinstance(expression, exp.StddevPop):
-        function_name = "STDDEV_POP"
-    elif isinstance(expression, exp.Stddev):
-        start = cast(int | None, expression.meta.get("start"))
-        end = cast(int | None, expression.meta.get("end"))
-        function_name = "STDDEV_SAMP" if start is not None and end is not None and end - start + 1 == 11 else "STDDEV"
-    elif isinstance(expression, exp.VariancePop):
-        function_name = "VARIANCE_POP"
-    elif isinstance(expression, exp.Median):
-        function_name = "MEDIAN"
-
-    if function_name is None:
-        return None
-    return f"{function_name}({arg.sql(dialect='snowflake').upper()})"
-
-
 def _wrap_to_numeric(arg: Expr) -> Expr:
     if isinstance(arg, (exp.Cast, exp.TryCast)):
         return arg
@@ -485,15 +418,22 @@ def _wrap_to_numeric(arg: Expr) -> Expr:
 
 def numeric_agg_implicit_cast(expression: Expr) -> Expr:
     """Wrap numeric-only aggregate arguments with _fs_to_numeric(...)."""
-    if isinstance(expression, NUMERIC_ONLY_AGGS):
-        arg = expression.this
-        col_name = None if isinstance(expression.parent, exp.Alias) else _numeric_agg_col_name(expression, arg)
-        if isinstance(arg, exp.Distinct):
-            arg.set("expressions", [_wrap_to_numeric(expr) for expr in arg.expressions])
-        else:
-            expression.set("this", _wrap_to_numeric(arg))
-        if col_name and isinstance(expression.parent, exp.Select):
-            return exp.alias_(expression, col_name, quoted=True)
+    if (fn_name := NUMERIC_ONLY_AGGS.get(type(expression))) is None:
+        return expression
+    arg = expression.this
+    if isinstance(expression, exp.Stddev):
+        start, end = expression.meta.get("start"), expression.meta.get("end")
+        if isinstance(start, int) and isinstance(end, int) and end - start + 1 == 11:
+            fn_name = "STDDEV_SAMP"
+    col_name = (
+        None if isinstance(expression.parent, exp.Alias) else f"{fn_name}({arg.sql(dialect='snowflake').upper()})"
+    )
+    if isinstance(arg, exp.Distinct):
+        arg.set("expressions", [_wrap_to_numeric(expr) for expr in arg.expressions])
+    else:
+        expression.set("this", _wrap_to_numeric(arg))
+    if col_name and isinstance(expression.parent, exp.Select):
+        return exp.alias_(expression, col_name, quoted=True)
     return expression
 
 

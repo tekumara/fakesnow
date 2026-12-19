@@ -238,71 +238,65 @@ class ConnectorApi:
         )
 
     async def query_request(self, request: Request) -> JSONResponse:
-        try:
-            sess = self._to_session(_to_token(request))
-            async with sess.query_lock:
-                return await self._query_request(request, sess)
-        except ServerError as e:
-            return e.response()
+        sess = self._to_session(_to_token(request))
+        async with sess.query_lock:
+            eng_session = sess.session
+            body_json = await _read_json_body(request)
+            sql_text = body_json["sqlText"]
 
-    async def _query_request(self, request: Request, sess: ServerSession) -> JSONResponse:
-        eng_session = sess.session
-        body_json = await _read_json_body(request)
-        sql_text = body_json["sqlText"]
+            params: Any = None
+            batch: list[tuple[Any, ...]] | None = None
 
-        params: Any = None
-        batch: list[tuple[Any, ...]] | None = None
+            if bindings := body_json.get("bindings"):
+                if not all(k.isdigit() for k in bindings):
+                    params = {name: from_binding(b) for name, b in bindings.items()}
+                elif any(isinstance(b["value"], list) for b in bindings.values()):
+                    columns = [
+                        [from_binding({**b, "value": v}) for v in b["value"]]
+                        for b in (bindings[str(pos)] for pos in range(1, len(bindings) + 1))
+                    ]
+                    batch = list(zip(*columns, strict=True))
+                else:
+                    params = tuple(from_binding(bindings[str(pos)]) for pos in range(1, len(bindings) + 1))
+                logger.debug(f"Bindings: {batch if batch is not None else params}")
 
-        if bindings := body_json.get("bindings"):
-            if not all(k.isdigit() for k in bindings):
-                params = {name: from_binding(b) for name, b in bindings.items()}
-            elif any(isinstance(b["value"], list) for b in bindings.values()):
-                columns = [
-                    [from_binding({**b, "value": v}) for v in b["value"]]
-                    for b in (bindings[str(pos)] for pos in range(1, len(bindings) + 1))
-                ]
-                batch = list(zip(*columns, strict=True))
-            else:
-                params = tuple(from_binding(bindings[str(pos)]) for pos in range(1, len(bindings) + 1))
-            logger.debug(f"Bindings: {batch if batch is not None else params}")
+            try:
+                if body_json.get("describeOnly"):
+                    described = await run_in_threadpool(eng_session.describe, sql_text)
+                    if described.columns is not None:
+                        return self._describe_only_response(sess, described)
 
-        try:
-            if body_json.get("describeOnly"):
-                described = await run_in_threadpool(eng_session.describe, sql_text)
-                if described.columns is not None:
-                    return self._describe_only_response(sess, described)
+                if batch is None:
+                    outcome = await run_in_threadpool(eng_session.execute, sql_text, params)
+                    if isinstance(outcome, UploadSpec):
+                        return self._upload_response(request, sess.storage, outcome)
+                    return self._query_result_response(sess, outcome)
 
-            if batch is None:
-                outcome = await run_in_threadpool(eng_session.execute, sql_text, params)
-                if isinstance(outcome, UploadSpec):
-                    return self._upload_response(request, sess.storage, outcome)
-                return self._query_result_response(sess, outcome)
+                batch_result, _ = await run_in_threadpool(
+                    eng_session.execute_batch, sql_text, batch, aggregate_all_dml=True
+                )
+                if batch_result is None:
+                    batch_result = QueryResult.from_rows((), (), statement_type=StatementType.UNKNOWN, rowcount=0)
+                return self._query_result_response(sess, batch_result)
 
-            batch_result, _ = await run_in_threadpool(
-                eng_session.execute_batch, sql_text, batch, aggregate_all_dml=True
-            )
-            if batch_result is None:
-                batch_result = QueryResult.from_rows((), (), statement_type=StatementType.UNKNOWN, rowcount=0)
-            return self._query_result_response(sess, batch_result)
-
-        except snowflake.connector.errors.DatabaseError as e:
-            logger.info(f"{sql_text=} {type(e).__name__} {e}")
-            code = f"{e.errno or 0:06d}"
-            return JSONResponse(
-                {
-                    "data": {
-                        "errorCode": code,
-                        "sqlState": e.sqlstate,
-                    },
-                    "code": code,
-                    "message": e.raw_msg,
-                    "success": False,
-                }
-            )
-        except Exception as e:
-            msg = f"{sql_text=} {params=} Unhandled exception"
-            logger.error(msg, exc_info=e)
-            raise ServerError(status_code=500, code="261000", message=msg) from None
+            except snowflake.connector.errors.DatabaseError as e:
+                logger.info(f"{sql_text=} {type(e).__name__} {e}")
+                code = f"{e.errno or 0:06d}"
+                return JSONResponse(
+                    {
+                        "data": {
+                            "errorCode": code,
+                            "sqlState": e.sqlstate,
+                        },
+                        "code": code,
+                        "message": e.raw_msg,
+                        "success": False,
+                    }
+                )
+            except Exception as e:
+                msg = f"{sql_text=} {params=} Unhandled exception"
+                logger.error(msg, exc_info=e)
+                raise ServerError(status_code=500, code="261000", message=msg) from None
 
     @staticmethod
     def _query_result_response(sess: ServerSession, cached: QueryResult) -> JSONResponse:
@@ -342,15 +336,12 @@ class ConnectorApi:
         )
 
     def query_result(self, request: Request) -> JSONResponse:
-        try:
-            sess = self._to_session(_to_token(request))
-            sfqid = request.path_params["sfqid"]
-            cached = sess.session.get_result(sfqid)
-            if cached is None or cached.is_put:
-                raise ServerError(status_code=404, code="000709", message=f"Statement {sfqid} not found")
-            return self._query_result_response(sess, cached)
-        except ServerError as e:
-            return e.response()
+        sess = self._to_session(_to_token(request))
+        sfqid = request.path_params["sfqid"]
+        cached = sess.session.get_result(sfqid)
+        if cached is None or cached.is_put:
+            raise ServerError(status_code=404, code="000709", message=f"Statement {sfqid} not found")
+        return self._query_result_response(sess, cached)
 
     @staticmethod
     def _upload_response(request: Request, storage: StageStorage, spec: UploadSpec) -> JSONResponse:
@@ -453,30 +444,23 @@ class ConnectorApi:
         )
 
     async def session(self, request: Request) -> JSONResponse:
-        try:
-            token = _to_token(request)
-            sess = self._to_session(token)
+        token = _to_token(request)
+        sess = self._to_session(token)
 
-            if bool(request.query_params.get("delete")):
-                del self.sessions[token]
-                async with sess.query_lock:
-                    sess.session.close()
-                    if sess.owned_fs is not None:
-                        self._buckets.pop(sess.owned_fs.storage.bucket_id, None)
-                        sess.owned_fs.close()
+        if bool(request.query_params.get("delete")):
+            del self.sessions[token]
+            async with sess.query_lock:
+                sess.session.close()
+                if sess.owned_fs is not None:
+                    self._buckets.pop(sess.owned_fs.storage.bucket_id, None)
+                    sess.owned_fs.close()
 
-            return JSONResponse({"data": None, "code": None, "message": None, "success": True})
-        except ServerError as e:
-            return e.response()
+        return JSONResponse({"data": None, "code": None, "message": None, "success": True})
 
     def monitoring_query(self, request: Request) -> JSONResponse:
-        try:
-            sess = self._to_session(_to_token(request))
-        except ServerError as e:
-            return e.response()
-
+        sess = self._to_session(_to_token(request))
         sfqid = request.path_params["sfqid"]
-        if not sess.session.has_result(sfqid):
+        if sess.session.get_result(sfqid) is None:
             return JSONResponse({"data": {"queries": []}, "success": True})
 
         return JSONResponse({"data": {"queries": [{"status": "SUCCESS"}]}, "success": True})

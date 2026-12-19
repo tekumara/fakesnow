@@ -184,51 +184,33 @@ class SqlApi:
         self, statement: Statement, body: dict[str, Any], bindings: dict[str, Any] | None, nullable: bool, limit: int
     ) -> None:
         worker = asyncio.create_task(run_in_threadpool(self._execute, statement, body, bindings, nullable))
-        timed_out = False
         try:
-            if limit:
-                try:
-                    response = await asyncio.wait_for(asyncio.shield(worker), timeout=limit)
-                except TimeoutError:
-                    timed_out = True
-                    statement.timed_out = True
-                    statement.interrupt()
-                    response = await worker
-            else:
+            try:
+                response = await asyncio.wait_for(asyncio.shield(worker), timeout=limit or None)
+            except TimeoutError:
+                statement.timed_out = True
+                statement.interrupt()
                 response = await worker
-            if timed_out:
-                statement.response = statement.status("000630", "Statement reached its timeout.", "57014")
-                statement.status_code = 422
-            elif statement.cancelled:
-                statement.response = statement.status("000604", "Statement was canceled.", "57014")
-                statement.status_code = 422
-            else:
-                statement.response = response
-                statement.status_code = 200
+            statement.response = response
+            statement.status_code = 200
         except snowflake.connector.errors.Error as error:
-            if statement.cancelled:
-                statement.response = statement.status(
-                    "000630" if timed_out else "000604",
-                    "Statement reached its timeout." if timed_out else "Statement was canceled.",
-                    "57014",
-                )
-            else:
-                statement.response = statement.status(
-                    f"{error.errno or 0:06d}", error.msg or str(error), error.sqlstate or "XX000"
-                )
+            statement.response = statement.status(
+                f"{error.errno or 0:06d}", error.msg or str(error), error.sqlstate or "XX000"
+            )
             statement.status_code = 422
         except Exception:
-            if statement.cancelled:
-                statement.response = statement.status(
-                    "000630" if timed_out else "000604",
-                    "Statement reached its timeout." if timed_out else "Statement was canceled.",
-                    "57014",
-                )
-                statement.status_code = 422
-            else:
+            if not statement.cancelled:
                 logger.exception("Unhandled SQL API statement error")
                 statement.response = statement.status("261000", "Internal error executing statement.", "XX000")
                 statement.status_code = 500
+        if statement.cancelled:
+            code, msg = (
+                ("000630", "Statement reached its timeout.")
+                if statement.timed_out
+                else ("000604", "Statement was canceled.")
+            )
+            statement.response = statement.status(code, msg, "57014")
+            statement.status_code = 422
 
     def _execute(
         self, statement: Statement, body: dict[str, Any], bindings: dict[str, Any] | None, nullable: bool

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from string import Template
 from typing import Any, Literal
 
 import snowflake.connector.errors
@@ -86,13 +85,6 @@ def _parse_show_scope(
         return current_database, (current_schema if default_schema else None), None
 
     raise NotImplementedError(f"SHOW {expression.name} with scope {scope_kind}: {expression.sql(dialect='snowflake')}")
-
-
-def _like_pattern(expression: exp.Show) -> str | None:
-    like = expression.args.get("like")
-    if isinstance(like, (exp.Literal, exp.RawString)):
-        return str(like.this)
-    return None
 
 
 def _build_where(filters: list[tuple[str, Any]], *, like: tuple[str, str] | None = None) -> tuple[str, list[Any]]:
@@ -242,6 +234,7 @@ def _show_keys(
     )
     pkey_name = f"LOWER({sql_decode('''CONCAT(database_name, '_', schema_name, '_', table_name, '_pkey')''')})"
     declared = "_fs_global._fs_information_schema._fs_constraints"
+    declared_type = "UNIQUE" if kind == "UNIQUE" else "PRIMARY KEY"
     if kind == "FOREIGN":
         select_sql = f"""
             SELECT
@@ -264,10 +257,8 @@ def _show_keys(
                 'false' as rely,
                 null as "comment"
             FROM {declared}
-            WHERE constraint_type = 'PRIMARY KEY'
         """
     else:
-        declared_type = "PRIMARY KEY" if kind == "PRIMARY" else "UNIQUE"
         select_sql = f"""
             SELECT
                 to_timestamp(0)::timestamptz as created_on,
@@ -280,23 +271,17 @@ def _show_keys(
                 'false' as rely,
                 null as "comment"
             FROM {declared}
-            WHERE constraint_type = '{declared_type}'
         """
 
-    extra: list[str] = []
-    params: list[Any] = []
-    if catalog:
-        extra.append("database_name = ?")
-        params.append(encode_ident(catalog))
-    if schema:
-        extra.append("schema_name = ?")
-        params.append(encode_ident(schema))
-    if table:
-        extra.append("table_name = ?")
-        params.append(encode_ident(table))
-    if extra:
-        select_sql = f"{select_sql} AND {' AND '.join(extra)}"
-    return ShowQuery(sql=select_sql, params=tuple(params))
+    where_sql, params = _build_where(
+        [
+            ("constraint_type", declared_type),
+            ("database_name", encode_ident(catalog) if catalog else None),
+            ("schema_name", encode_ident(schema) if schema else None),
+            ("table_name", encode_ident(table) if table else None),
+        ]
+    )
+    return ShowQuery(sql=f"{select_sql}{where_sql}", params=tuple(params))
 
 
 def _encode_table_identifiers(table: exp.Table) -> exp.Table:
@@ -357,6 +342,33 @@ def _show_indexes(
     return ShowQuery(sql=sql)
 
 
+_STATIC_SHOW_SQL: dict[str, str] = {
+    "DATABASES": "SELECT * FROM _fs_global._fs_information_schema._fs_show_databases",
+    "FUNCTIONS": "SELECT * FROM _fs_global._fs_information_schema._fs_show_functions",
+    "PROCEDURES": "SELECT * FROM _fs_global._fs_information_schema._fs_show_procedures",
+    "USERS": "SELECT * FROM _fs_global._fs_information_schema._fs_users",
+    "WAREHOUSES": _SQL_SHOW_WAREHOUSES,
+}
+
+_KEY_SHOW_KINDS: dict[str, Literal["PRIMARY", "UNIQUE", "FOREIGN"]] = {
+    "PRIMARY KEYS": "PRIMARY",
+    "UNIQUE KEYS": "UNIQUE",
+    "IMPORTED KEYS": "FOREIGN",
+}
+
+# (view_name, default_schema, table_is_schema, allow_table, supports_like_and_terse)
+_SCOPED_SHOW: dict[str, tuple[str, bool, bool, bool, bool]] = {
+    "SCHEMAS": ("_fs_show_schemas", False, False, False, False),
+    "COLUMNS": ("_fs_show_columns", True, False, True, False),
+    "STAGES": ("_fs_stages", True, True, False, False),
+    "SEQUENCES": ("_fs_show_sequences", True, False, False, False),
+    "OBJECTS": ("_fs_show_objects", True, False, False, True),
+    "TABLES": ("_fs_show_tables", True, False, False, True),
+    "VIEWS": ("_fs_show_views", True, False, False, True),
+    "FILE FORMATS": ("_fs_show_file_formats", True, True, False, True),
+}
+
+
 def build_show_query(
     expression: Expr,
     current_database: str | None,
@@ -365,90 +377,50 @@ def build_show_query(
 ) -> ShowQuery:
     """Compile any Snowflake SHOW statement into a DuckDB ShowQuery."""
     if isinstance(expression, exp.Command):
-        text = str(expression.expression).upper().lstrip()
-        if text.startswith("USER FUNCTIONS"):
-            return ShowQuery(sql="SELECT * FROM _fs_global._fs_information_schema._fs_show_functions")
+        if str(expression.expression).upper().lstrip().startswith("USER FUNCTIONS"):
+            return ShowQuery(sql=_STATIC_SHOW_SQL["FUNCTIONS"])
         return _show_parameters(expression)
 
     assert isinstance(expression, exp.Show)
     show = expression.name.upper()
 
-    if show == "DATABASES":
-        return ShowQuery(sql="SELECT * FROM _fs_global._fs_information_schema._fs_show_databases")
-    if show == "FUNCTIONS":
-        return ShowQuery(sql="SELECT * FROM _fs_global._fs_information_schema._fs_show_functions")
-    if show == "PROCEDURES":
-        return ShowQuery(sql="SELECT * FROM _fs_global._fs_information_schema._fs_show_procedures")
-    if show == "USERS":
-        return ShowQuery(sql="SELECT * FROM _fs_global._fs_information_schema._fs_users")
-    if show == "WAREHOUSES":
-        return ShowQuery(sql=_SQL_SHOW_WAREHOUSES)
+    if sql := _STATIC_SHOW_SQL.get(show):
+        return ShowQuery(sql=sql)
     if show == "INDEXES":
         return _show_indexes(expression, current_database, store)
-    if show == "PRIMARY KEYS":
-        return _show_keys(expression, current_database, current_schema, kind="PRIMARY")
-    if show == "UNIQUE KEYS":
-        return _show_keys(expression, current_database, current_schema, kind="UNIQUE")
-    if show == "IMPORTED KEYS":
-        return _show_keys(expression, current_database, current_schema, kind="FOREIGN")
+    if key_kind := _KEY_SHOW_KINDS.get(show):
+        return _show_keys(expression, current_database, current_schema, kind=key_kind)
 
-    if show == "SCHEMAS":
-        catalog, _, _ = _parse_show_scope(expression, current_database, current_schema, default_schema=False)
-        like = _like_pattern(expression)
-        where_sql, params = _build_where(
-            [("database_name", catalog)],
-            like=("name", like) if like is not None else None,
-        )
-        return ShowQuery(
-            sql=f"SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas{where_sql}",
-            params=tuple(params),
-        )
-
-    if show == "COLUMNS":
-        catalog, schema, table = _parse_show_scope(expression, current_database, current_schema, allow_table=True)
-        where_sql, params = _build_where([("database_name", catalog), ("schema_name", schema), ("table_name", table)])
-        return ShowQuery(
-            sql=f"SELECT * FROM _fs_global._fs_information_schema._fs_show_columns{where_sql}",
-            params=tuple(params),
-        )
-
-    if show == "STAGES":
-        catalog, schema, _ = _parse_show_scope(expression, current_database, current_schema, table_is_schema=True)
-        where_sql, params = _build_where([("database_name", catalog), ("schema_name", schema)])
-        return ShowQuery(
-            sql=f"SELECT * FROM _fs_global._fs_information_schema._fs_stages{where_sql}",
-            params=tuple(params),
-        )
-
-    if show == "SEQUENCES":
-        catalog, schema, _ = _parse_show_scope(expression, current_database, current_schema)
-        where_sql, params = _build_where([("database_name", catalog), ("schema_name", schema)])
-        return ShowQuery(
-            sql=f"SELECT * FROM _fs_global._fs_information_schema._fs_show_sequences{where_sql}",
-            params=tuple(params),
-        )
-
-    if show in {"OBJECTS", "TABLES", "VIEWS", "FILE FORMATS"}:
-        catalog, schema, _ = _parse_show_scope(
+    if spec := _SCOPED_SHOW.get(show):
+        view_name, default_schema, table_is_schema, allow_table, has_terse_limit = spec
+        catalog, schema, table = _parse_show_scope(
             expression,
             current_database,
             current_schema,
-            table_is_schema=(show == "FILE FORMATS"),
+            default_schema=default_schema,
+            table_is_schema=table_is_schema,
+            allow_table=allow_table,
         )
-        if expression.args.get("terse") and show == "VIEWS":
-            columns_clause = "created_on, name, 'VIEW' as kind, database_name, schema_name"
-        elif expression.args.get("terse"):
-            columns_clause = "created_on, name, kind, database_name, schema_name"
+        like_node = expression.args.get("like")
+        like = (
+            ("name", str(like_node.this))
+            if (has_terse_limit or show == "SCHEMAS") and isinstance(like_node, (exp.Literal, exp.RawString))
+            else None
+        )
+        where_sql, params = _build_where(
+            [("database_name", catalog), ("schema_name", schema), ("table_name", table)],
+            like=like,
+        )
+        if has_terse_limit and expression.args.get("terse"):
+            columns_clause = (
+                "created_on, name, 'VIEW' as kind, database_name, schema_name"
+                if show == "VIEWS"
+                else "created_on, name, kind, database_name, schema_name"
+            )
         else:
             columns_clause = "*"
-        like = _like_pattern(expression)
-        where_sql, params = _build_where(
-            [("database_name", catalog), ("schema_name", schema)],
-            like=("name", like) if like is not None else None,
-        )
-        limit_node = expression.args.get("limit")
+        limit_node = expression.args.get("limit") if has_terse_limit else None
         limit_sql = f" {limit_node.sql(dialect='duckdb')}" if isinstance(limit_node, Expr) else ""
-        view_name = f"_fs_show_{show.lower().replace(' ', '_')}"
         return ShowQuery(
             sql=f"SELECT {columns_clause} FROM _fs_global._fs_information_schema.{view_name}{where_sql}{limit_sql}",
             params=tuple(params),
@@ -457,8 +429,25 @@ def build_show_query(
     raise NotImplementedError(expression.sql(dialect="snowflake"))
 
 
-_SQL_DESCRIBE_TABLE = Template(
-    f"""
+def describe_table_sql(
+    catalog: str | None,
+    schema: str | None,
+    table: str,
+    *,
+    source: str = "_fs_information_schema._fs_columns",
+    constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
+    constraint_where: str | None = None,
+) -> str:
+    """Build Snowflake-compatible DESCRIBE TABLE/VIEW SQL."""
+    if constraint_where is None:
+        c_cat = exp.Literal.string(catalog or "").sql(dialect="duckdb")
+        c_sch = exp.Literal.string(schema or "").sql(dialect="duckdb")
+        c_tbl = exp.Literal.string(table).sql(dialect="duckdb")
+        constraint_where = f"database_name = {c_cat} AND schema_name = {c_sch} AND table_name = {c_tbl}"
+    cat_lit = exp.Literal.string(decode_ident(catalog or "")).sql(dialect="duckdb")
+    sch_lit = exp.Literal.string(decode_ident(schema or "")).sql(dialect="duckdb")
+    tbl_lit = exp.Literal.string(decode_ident(table)).sql(dialect="duckdb")
+    return f"""
 SELECT
     column_name AS "name",
     CASE WHEN data_type = 'NUMBER' THEN 'NUMBER(' || numeric_precision || ',' || numeric_scale || ')'
@@ -478,23 +467,24 @@ SELECT
     NULL::VARCHAR AS "comment",
     NULL::VARCHAR AS "policy name",
     NULL::JSON AS "privacy domain",
-FROM ${{source}}
+FROM {source}
 LEFT JOIN (
     SELECT
         {sql_decode("col")} AS col,
         bool_or(constraint_type = 'PRIMARY KEY') AS pk,
         bool_or(constraint_type = 'UNIQUE') AS uq
-    FROM ${{constraint_source}}, UNNEST(constraint_column_names) AS u(col)
-    WHERE ${{constraint_where}}
+    FROM {constraint_source}, UNNEST(constraint_column_names) AS u(col)
+    WHERE {constraint_where}
     GROUP BY col
 ) c ON c.col = column_name
-WHERE table_catalog = ${{catalog}} AND table_schema = ${{schema}} AND table_name = ${{table}}
+WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} AND table_name = {tbl_lit}
 ORDER BY ordinal_position
 """
-)
 
-_SQL_DESCRIBE_INFO_SCHEMA = Template(
-    """
+
+def describe_info_schema_sql(schema: str, view_name: str) -> str:
+    """Build DESCRIBE SQL for an INFORMATION_SCHEMA view."""
+    return f"""
 SELECT
     column_name AS "name",
     column_type as "type",
@@ -508,36 +498,5 @@ SELECT
     NULL::VARCHAR AS "comment",
     NULL::VARCHAR AS "policy name",
     NULL::JSON AS "privacy domain",
-FROM (DESCRIBE ${view})
+FROM (DESCRIBE {schema}.{view_name})
 """
-)
-
-
-def describe_table_sql(
-    catalog: str | None,
-    schema: str | None,
-    table: str,
-    *,
-    source: str = "_fs_information_schema._fs_columns",
-    constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
-    constraint_where: str | None = None,
-) -> str:
-    """Build Snowflake-compatible DESCRIBE TABLE/VIEW SQL."""
-    if constraint_where is None:
-        c_cat = exp.Literal.string(catalog or "").sql(dialect="duckdb")
-        c_sch = exp.Literal.string(schema or "").sql(dialect="duckdb")
-        c_tbl = exp.Literal.string(table).sql(dialect="duckdb")
-        constraint_where = f"database_name = {c_cat} AND schema_name = {c_sch} AND table_name = {c_tbl}"
-    return _SQL_DESCRIBE_TABLE.substitute(
-        source=source,
-        constraint_source=constraint_source,
-        constraint_where=constraint_where,
-        catalog=exp.Literal.string(decode_ident(catalog or "")).sql(dialect="duckdb"),
-        schema=exp.Literal.string(decode_ident(schema or "")).sql(dialect="duckdb"),
-        table=exp.Literal.string(decode_ident(table)).sql(dialect="duckdb"),
-    )
-
-
-def describe_info_schema_sql(schema: str, view_name: str) -> str:
-    """Build DESCRIBE SQL for an INFORMATION_SCHEMA view."""
-    return _SQL_DESCRIBE_INFO_SCHEMA.substitute(view=f"{schema}.{view_name}")

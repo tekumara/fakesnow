@@ -43,16 +43,16 @@ def columns_to_connector_rowtype(columns: Iterable[Column]) -> list[ColumnInfo]:
     return [
         {
             "name": col.name,
-            "database": col.database,
-            "schema": col.schema,
-            "table": col.table,
-            "nullable": col.nullable,
+            "database": "",
+            "schema": "",
+            "table": "",
+            "nullable": True,
             "type": col.type.kind.value,
             "byteLength": col.type.byte_length,
             "length": col.type.length,
             "scale": col.type.scale,
             "precision": col.type.precision,
-            "collation": col.collation,
+            "collation": None,
         }
         for col in columns
     ]
@@ -65,7 +65,7 @@ def columns_to_sql_api_rowtype(columns: Iterable[Column]) -> list[dict[str, Any]
         entry: dict[str, Any] = {
             "name": col.name,
             "type": col.type.kind.value,
-            "nullable": col.nullable,
+            "nullable": True,
         }
         if col.type.length is not None:
             entry["length"] = col.type.length
@@ -87,7 +87,7 @@ def columns_to_result_metadata(columns: Iterable[Column]) -> list[ResultMetadata
             col.type.length,
             col.type.precision,
             col.type.scale,
-            col.nullable,
+            True,
         )
         for col in columns
     ]
@@ -98,15 +98,7 @@ def to_sf_schema(schema: pa.Schema, columns: Sequence[Column]) -> pa.Schema:
     assert len(schema) == len(columns), f"schema and columns must be same length but {len(schema)=} {len(columns)=}"
 
     def sf_field(field: pa.Field, col: Column) -> pa.Field:
-        if isinstance(field.type, pa.TimestampType):
-            fields = [
-                pa.field("epoch", pa.int64(), nullable=False),
-                pa.field("fraction", pa.int32(), nullable=False),
-            ]
-            if field.type.tz:
-                fields.append(pa.field("timezone", nullable=False, type=pa.int32()))
-            field = field.with_type(pa.struct(fields))
-        elif isinstance(field.type, pa.Time64Type) or pa.types.is_uint64(field.type):
+        if pa.types.is_uint64(field.type):
             field = field.with_type(pa.int64())
 
         return field.with_metadata(
@@ -159,27 +151,17 @@ def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray) -> pa.Array:
     fraction = pc.round(pc.multiply(pc.subsecond(ts), 1_000_000_000)).cast(pa.int32())  # type: ignore
     mask = ts.is_null()
 
+    arrays: list[Any] = [epoch, fraction]
+    fields = [
+        pa.field("epoch", nullable=False, type=pa.int64()),
+        pa.field("fraction", nullable=False, type=pa.int32()),
+    ]
     if ts.type.tz:
         assert ts.type.tz == "UTC", f"Timezone {ts.type.tz} not yet supported"
-        timezone_arr = pa.array([1440] * len(ts), type=pa.int32())
-        return pa.StructArray.from_arrays(
-            arrays=[epoch, fraction, timezone_arr],
-            fields=[
-                pa.field("epoch", nullable=False, type=pa.int64()),
-                pa.field("fraction", nullable=False, type=pa.int32()),
-                pa.field("timezone", nullable=False, type=pa.int32()),
-            ],
-            mask=mask,
-        )
+        arrays.append(pa.array([1440] * len(ts), type=pa.int32()))
+        fields.append(pa.field("timezone", nullable=False, type=pa.int32()))
 
-    return pa.StructArray.from_arrays(
-        arrays=[epoch, fraction],
-        fields=[
-            pa.field("epoch", nullable=False, type=pa.int64()),
-            pa.field("fraction", nullable=False, type=pa.int32()),
-        ],
-        mask=mask,
-    )
+    return pa.StructArray.from_arrays(arrays=arrays, fields=fields, mask=mask)
 
 
 def to_json_rows(
@@ -237,27 +219,14 @@ def from_binding(
     if type_ == "BOOLEAN":
         return value.lower() == "true"
     if type_ == "DATE":
-        return _from_date(value)
+        return datetime.datetime.fromtimestamp(int(value) / 1000, datetime.UTC).date()
     if type_ == "TIME":
-        return _from_time(value)
+        return _from_datetime(value).time()
     if type_ in ("TIMESTAMP_NTZ", "TIMESTAMP_LTZ"):
         return _from_datetime(value)
     if type_ == "TIMESTAMP_TZ":
         return _from_datetime_tz(value)
     return value
-
-
-def _from_date(s: str) -> date:
-    return datetime.datetime.fromtimestamp(int(s) / 1000, datetime.UTC).date()
-
-
-def _from_time(s: str) -> time:
-    microseconds = int(s) / 1000
-    return (
-        datetime.datetime.fromtimestamp(microseconds / 1_000_000, datetime.UTC)
-        .replace(microsecond=int(microseconds % 1_000_000))
-        .time()
-    )
 
 
 def _from_datetime(s: str) -> datetime.datetime:

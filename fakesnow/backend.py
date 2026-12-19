@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import duckdb
 import pyarrow as pa
@@ -16,9 +17,6 @@ from duckdb import DuckDBPyConnection, DuckDBPyRelation
 from sqlglot import Expr, exp
 
 from fakesnow.types import Column, SnowflakeType
-
-if TYPE_CHECKING:
-    import pandas as pd
 
 GLOBAL_DATABASE_NAME = "_fs_global"
 
@@ -55,8 +53,10 @@ def log_sql(sql: str, params: Sequence[Any] | dict[Any, Any] | None = None) -> N
 
 
 # Internal DuckDB SQL macros registered in _fs_global.main on instance startup.
+_MACROS_SQL = f"""
+CREATE OR REPLACE MACRO _fs_global.main._fs_date_trunc(part, input DATE) AS CAST(date_trunc(part, input) AS DATE),
+    (part, input) AS date_trunc(part, input);
 
-_FS_FLATTEN = """
 CREATE OR REPLACE MACRO _fs_global.main._fs_flatten(input) AS TABLE
     SELECT
         hash(TO_JSON(input))::UBIGINT AS SEQ,
@@ -79,9 +79,14 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_flatten(input) AS TABLE
             END, recursive := true
         )
     ) AS e(k, v);
-"""
 
-_FS_OBJECT_CONSTRUCT = """
+CREATE OR REPLACE MACRO _fs_global.main._fs_haversine(lat1, lon1, lat2, lon2) AS (
+    2 * 6371 * ASIN(SQRT(
+        POWER(SIN(RADIANS(lat2 - lat1) / 2), 2) +
+        COS(RADIANS(lat1)) * COS(RADIANS(lat2)) * POWER(SIN(RADIANS(lon2 - lon1) / 2), 2)
+    ))
+);
+
 CREATE OR REPLACE MACRO _fs_global.main._fs_object_construct(keys, vals, keep_nulls) AS (
     to_json(
         map_from_entries(
@@ -92,9 +97,7 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_object_construct(keys, vals, keep_nu
         )
     )
 );
-"""
 
-_FS_OBJECT_CONSTRUCT_STAR = f"""
 CREATE OR REPLACE MACRO _fs_global.main._fs_object_construct_star(row_value) AS (
     SELECT COALESCE(json_group_object({sql_decode("key")}, value::JSON), '{{}}'::JSON)
     FROM (
@@ -105,9 +108,15 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_object_construct_star(row_value) AS 
         INTO NAME key VALUE value
     )
 );
-"""
 
-_FS_TO_TIMESTAMP = """
+-- Snowflake implicitly casts VARCHAR and VARIANT arguments in numeric aggregates (SUM, AVG, etc.).
+-- Overload on VARCHAR so numeric inputs (including DECIMAL) keep their exact type and precision.
+-- DuckDB binds JSON/VARIANT to the VARCHAR overload as JSON text (e.g. '"123"' or 'true'),
+-- so fall back to TRY_CAST(TRY_CAST(input AS JSON) AS DOUBLE) when direct casting fails.
+CREATE OR REPLACE MACRO _fs_global.main._fs_to_numeric(input VARCHAR) AS
+    COALESCE(TRY_CAST(input AS DOUBLE), TRY_CAST(TRY_CAST(input AS JSON) AS DOUBLE)),
+    (input) AS input;
+
 CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamp(val, scale) AS (
     CASE
         WHEN try_cast(val AS BIGINT) IS NOT NULL
@@ -122,9 +131,7 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamp(val, scale) AS (
         ELSE CAST(val AS TIMESTAMP)
     END
 );
-"""
 
-_FS_TZ_OFFSET = """
 CREATE OR REPLACE MACRO _fs_global.main._fs_tz_offset(ts, zone, sep) AS (
     SELECT CASE
         WHEN m = 0 THEN 'Z'
@@ -133,45 +140,6 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_tz_offset(ts, zone, sep) AS (
     FROM (SELECT date_diff('minute', timezone('UTC', ts), timezone(zone, ts)) AS m)
 );
 """
-
-_FS_HAVERSINE = """
-CREATE OR REPLACE MACRO _fs_global.main._fs_haversine(lat1, lon1, lat2, lon2) AS (
-    2 * 6371 * ASIN(SQRT(
-        POWER(SIN(RADIANS(lat2 - lat1) / 2), 2) +
-        COS(RADIANS(lat1)) * COS(RADIANS(lat2)) * POWER(SIN(RADIANS(lon2 - lon1) / 2), 2)
-    ))
-);
-"""
-
-_FS_DATE_TRUNC = """
-CREATE OR REPLACE MACRO _fs_global.main._fs_date_trunc(part, input DATE) AS CAST(date_trunc(part, input) AS DATE),
-    (part, input) AS date_trunc(part, input);
-"""
-
-# Snowflake implicitly casts VARCHAR and VARIANT arguments in numeric aggregates (SUM, AVG, etc.).
-# Overload on VARCHAR so numeric inputs (including DECIMAL) keep their exact type and precision.
-# DuckDB binds JSON/VARIANT to the VARCHAR overload as JSON text (e.g. '"123"' or 'true'),
-# so fall back to TRY_CAST(TRY_CAST(input AS JSON) AS DOUBLE) when direct casting fails.
-_FS_TO_NUMERIC = """
-CREATE OR REPLACE MACRO _fs_global.main._fs_to_numeric(input VARCHAR) AS
-    COALESCE(TRY_CAST(input AS DOUBLE), TRY_CAST(TRY_CAST(input AS JSON) AS DOUBLE)),
-    (input) AS input;
-"""
-
-
-def macros_creation_sql() -> str:
-    return "\n".join(
-        [
-            _FS_DATE_TRUNC,
-            _FS_FLATTEN,
-            _FS_HAVERSINE,
-            _FS_OBJECT_CONSTRUCT,
-            _FS_OBJECT_CONSTRUCT_STAR,
-            _FS_TO_NUMERIC,
-            _FS_TO_TIMESTAMP,
-            _FS_TZ_OFFSET,
-        ]
-    )
 
 
 def materialize_relation(relation: DuckDBPyRelation) -> tuple[pa.Table, tuple[Column, ...]]:
@@ -269,6 +237,17 @@ def translate_duckdb_error(
     return None
 
 
+@contextmanager
+def translate_errors(*, transformed: Expr | None = None, is_use_op: bool = False) -> Generator[None]:
+    """Translate DuckDB exceptions raised inside the block into Snowflake connector exceptions."""
+    try:
+        yield
+    except Exception as exc:
+        if translated := translate_duckdb_error(exc, transformed=transformed, is_use_op=is_use_op):
+            raise translated from exc
+        raise
+
+
 def _duck_schema_name(logical_schema: str) -> str:
     return "_FS_INFORMATION_SCHEMA" if logical_schema == "INFORMATION_SCHEMA" else encode_ident(logical_schema)
 
@@ -277,7 +256,7 @@ class DuckDBInstance:
     """Owns the shared root DuckDB connection, global metadata database, and internal macros."""
 
     def __init__(self, init_sql: Sequence[str] = ()) -> None:
-        self._lock = threading.Lock()
+        self.lock = threading.Lock()
         self.conn = duckdb.connect(
             database=":memory:",
             config={
@@ -288,15 +267,11 @@ class DuckDBInstance:
         self.conn.execute(f"ATTACH IF NOT EXISTS ':memory:' AS {GLOBAL_DATABASE_NAME}")
         for sql in init_sql:
             self.conn.execute(sql)
-        self.conn.execute(macros_creation_sql())
+        self.conn.execute(_MACROS_SQL)
         self.conn.execute("SET GLOBAL TimeZone = 'UTC'")
 
     def open_session(self) -> DuckDBSession:
         return DuckDBSession(self.conn.cursor())
-
-    @property
-    def lock(self) -> threading.Lock:
-        return self._lock
 
     def close(self) -> None:
         self.conn.close()
@@ -318,18 +293,9 @@ class DuckDBSession:
     ) -> tuple[pa.Table, tuple[Column, ...]] | None:
         """Execute SQL, returning materialized Arrow + Columns, or None for no-result statements."""
         log_sql(sql, params)
-        try:
+        with translate_errors(transformed=transformed, is_use_op=is_use_op):
             relation = self.raw.sql(sql, params=params)
-            if relation is None:
-                return None
-            return materialize_relation(relation)
-        except Exception as exc:
-            if translated := translate_duckdb_error(exc, transformed=transformed, is_use_op=is_use_op):
-                raise translated from exc
-            raise
-
-    def execute_raw(self, sql: str, params: Sequence[Any] | None = None) -> list[tuple[Any, ...]]:
-        return self.raw.execute(sql, params).fetchall() if params is not None else self.raw.execute(sql).fetchall()
+            return None if relation is None else materialize_relation(relation)
 
     def has_database(self, logical_db: str) -> bool:
         enc_db = encode_ident(logical_db)
@@ -364,7 +330,8 @@ class DuckDBSession:
     def attach_database(self, logical_db: str, *, db_path: Path | None = None) -> None:
         enc_db = encode_ident(logical_db)
         db_file = f"{db_path / enc_db}.db" if db_path else ":memory:"
-        self.raw.execute(f"ATTACH DATABASE '{db_file}' AS \"{enc_db}\"")
+        with translate_errors():
+            self.raw.execute(f"ATTACH DATABASE '{db_file}' AS \"{enc_db}\"")
 
     def create_schema(self, logical_db: str, logical_schema: str) -> None:
         enc_db = encode_ident(logical_db)
@@ -374,25 +341,5 @@ class DuckDBSession:
     def set_schema(self, logical_db: str, logical_schema: str | None) -> None:
         enc_db = encode_ident(logical_db)
         duck_schema = _duck_schema_name(logical_schema) if logical_schema else "main"
-        self.raw.execute(f"SET schema='{enc_db}.{duck_schema}'")
-
-    def begin(self) -> None:
-        self.raw.begin()
-
-    def commit(self) -> None:
-        self.raw.commit()
-
-    def rollback(self) -> None:
-        self.raw.rollback()
-
-    def interrupt(self) -> None:
-        self.raw.interrupt()
-
-    def register_df(self, name: str, data: pd.DataFrame | pa.Table) -> None:
-        self.raw.register(name, data)
-
-    def unregister_df(self, name: str) -> None:
-        self.raw.unregister(name)
-
-    def close(self) -> None:
-        self.raw.close()
+        with translate_errors(is_use_op=True):
+            self.raw.execute(f"SET schema='{enc_db}.{duck_schema}'")

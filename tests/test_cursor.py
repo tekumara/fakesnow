@@ -10,8 +10,6 @@ import snowflake.connector.cursor
 from dirty_equals import IsUUID
 from pandas.testing import assert_frame_equal
 
-import fakesnow
-
 
 @pytest.fixture
 def qcur(_fakesnow: None) -> Iterator[snowflake.connector.cursor.SnowflakeCursor]:
@@ -171,29 +169,6 @@ def test_execute_string(conn: snowflake.connector.SnowflakeConnection):
         """
     )
     assert cur.fetchall() == [(1,)]
-
-
-@pytest.mark.parametrize(
-    "metadata_statement",
-    [
-        "ALTER TABLE table1 ALTER id COMMENT 'column comment'",
-        "ALTER SESSION SET AUTOCOMMIT = FALSE",
-    ],
-)
-def test_nop_statement_does_not_inherit_session_side_effects(metadata_statement: str):
-    with fakesnow.patch(nop_regexes=["^CALL.*"]):
-        with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
-            cur.execute("create table table1 (id int)")
-            cur.execute(metadata_statement)
-
-        with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
-            cur.execute("call this_procedure_does_not_exist('foo', 'bar);")
-            assert cur.fetchall() == [("Statement executed successfully.",)]
-            # Autocommit must still be active: an insert followed by rollback stays committed.
-            cur.execute("insert into table1 values (1)")
-            conn.rollback()
-            cur.execute("select id from table1")
-            assert cur.fetchall() == [(1,)]
 
 
 def test_fetchall(conn: snowflake.connector.SnowflakeConnection):

@@ -50,7 +50,7 @@ def create_table_autoincrement(expression: Expr) -> list[Expr]:
                 cd
                 for cd in (schema.expressions or [])
                 if isinstance(cd, exp.ColumnDef)
-                and (cd.find(exp.AutoIncrementColumnConstraint) or cd.find(exp.GeneratedAsIdentityColumnConstraint))
+                and cd.find(exp.AutoIncrementColumnConstraint, exp.GeneratedAsIdentityColumnConstraint)
             ]
         )
     ):
@@ -83,30 +83,14 @@ def create_table_autoincrement(expression: Expr) -> list[Expr]:
         read="duckdb",
     )
 
-    new_create: exp.Create = expression.copy()
-    new_schema: exp.Schema = new_create.this
-    target_col = next(
-        cd for cd in (new_schema.expressions or []) if isinstance(cd, exp.ColumnDef) and cd.this.name == col_name
+    new_create = expression.copy()
+    constraint = new_create.find(exp.AutoIncrementColumnConstraint, exp.GeneratedAsIdentityColumnConstraint)
+    assert constraint is not None
+    constraint.replace(
+        exp.DefaultColumnConstraint(
+            this=exp.Anonymous(this="NEXTVAL", expressions=[exp.Literal(this=seq_name, is_string=True)])
+        )
     )
-    existing_constraints: list[Expr] = target_col.args.get("constraints", []) or []
-
-    for c in existing_constraints:
-        if isinstance(c, exp.ColumnConstraint) and isinstance(
-            c.args.get("kind"),
-            (exp.AutoIncrementColumnConstraint, exp.GeneratedAsIdentityColumnConstraint),
-        ):
-            c.set(
-                "kind",
-                exp.DefaultColumnConstraint(
-                    this=exp.Anonymous(
-                        this="NEXTVAL",
-                        expressions=[exp.Literal(this=seq_name, is_string=True)],
-                    )
-                ),
-            )
-            break
-
-    target_col.set("constraints", existing_constraints)
     return [seq_stmt, new_create]
 
 
@@ -122,17 +106,17 @@ def insert_overwrite(expression: Expr) -> list[Expr]:
     return [exp.Delete(this=table.copy()), insert]
 
 
+_EXPANDERS: dict[type[Expr], Callable[[Expr], list[Expr]]] = {
+    exp.Create: create_table_autoincrement,
+    exp.Alter: alter_table_add_multiple_columns,
+    exp.Insert: insert_overwrite,
+}
+
+
 def expand_statements(expression: Expr) -> list[Expr]:
     """Expand multi-step Snowflake DDL/DML statements into a sequence of DuckDB AST steps."""
-    auto_seq = create_table_autoincrement(expression)
-    if len(auto_seq) > 1:
-        return auto_seq
-    alter_cols = alter_table_add_multiple_columns(expression)
-    if len(alter_cols) > 1:
-        return alter_cols
-    overwrite = insert_overwrite(expression)
-    if len(overwrite) > 1:
-        return overwrite
+    if expander := _EXPANDERS.get(type(expression)):
+        return expander(expression)
     return [expression]
 
 

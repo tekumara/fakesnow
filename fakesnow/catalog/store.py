@@ -16,7 +16,7 @@ from sqlglot import exp
 from fakesnow.backend import decode_ident, encode_ident, sql_decode
 from fakesnow.catalog.views import columns_projection_sql, tables_projection_sql
 from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.types import Ident
+from fakesnow.types import normalize_ident
 
 TEMP_CATALOG = "temp"
 TEMP_SCHEMA = "main"
@@ -213,14 +213,6 @@ class PermanentTable:
     table: str
     from_public_fallback: bool = False
 
-    @property
-    def is_temporary(self) -> Literal[False]:
-        return False
-
-    @property
-    def logical_name(self) -> LogicalName:
-        return (self.database, self.schema, self.table)
-
     def duckdb_table_sql(self) -> str:
         return exp.Table(
             catalog=exp.Identifier(this=self.database, quoted=True),
@@ -241,19 +233,16 @@ class TempTable:
     owner_schema_oid: int
     kind: RelationKind = "TABLE"
 
-    @property
-    def is_temporary(self) -> Literal[True]:
-        return True
-
-    @property
-    def logical_name(self) -> LogicalName:
-        return (self.database, self.schema, self.table)
-
     def duckdb_table_sql(self) -> str:
         return f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{self.physical_name}"
 
 
 ResolvedTable = PermanentTable | TempTable
+
+_PERM_META_TABLES = (
+    ("_fs_global._fs_information_schema._fs_columns_ext", "ext_table_catalog", "ext_table_schema", "ext_table_name"),
+    ("_fs_global._fs_information_schema._fs_constraints", "database_name", "schema_name", "table_name"),
+)
 
 
 def stage_not_found_error(fqname: str) -> snowflake.connector.errors.ProgrammingError:
@@ -269,19 +258,17 @@ def stage_not_found_error(fqname: str) -> snowflake.connector.errors.Programming
 
 
 def _normalise_stage_part(part: str) -> str:
-    if is_table_stage(part):
-        return f"%{Ident.parse(part[1:]).value}"
-    return Ident.parse(part).value
+    return f"%{normalize_ident(part[1:])}" if is_table_stage(part) else normalize_ident(part)
 
 
 def parts_from_var(var: str, current_database: str | None, current_schema: str | None) -> tuple[str, str, str]:
     """Parse a 1-, 2-, or 3-part stage/file-format name into logical (database, schema, name)."""
     parts = var.split(".")
     if len(parts) == 3:
-        return Ident.parse(parts[0]).value, Ident.parse(parts[1]).value, _normalise_stage_part(parts[2])
+        return normalize_ident(parts[0]), normalize_ident(parts[1]), _normalise_stage_part(parts[2])
     if len(parts) == 2:
         assert current_database, "Current database must be set when stage name is not fully qualified"
-        return current_database, Ident.parse(parts[0]).value, _normalise_stage_part(parts[1])
+        return current_database, normalize_ident(parts[0]), _normalise_stage_part(parts[1])
     if len(parts) == 1:
         assert current_database, "Current database must be set when stage name is not fully qualified"
         assert current_schema, "Current schema must be set when stage name is not fully qualified"
@@ -373,8 +360,6 @@ class TableMetadataStore:
 
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         if isinstance(target, TempTable):
-            if not self._initialized:
-                return False
             rows = self._duck_conn.execute(
                 f"SELECT 1 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} "
                 "WHERE temp_id = ? AND file_name = ? LIMIT 1",
@@ -390,30 +375,11 @@ class TableMetadataStore:
         return bool(rows)
 
     def record_load_history(self, target: ResolvedTable, records: Sequence[LoadHistoryRecord]) -> None:
-        if not records:
-            return
         if isinstance(target, TempTable):
-            self.ensure_initialized()
             self._duck_conn.executemany(
                 f"INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        target.temp_id,
-                        h.file_name,
-                        h.last_load_time,
-                        h.status,
-                        h.row_count,
-                        h.row_parsed,
-                        h.first_error_message,
-                        h.first_error_line_number,
-                        h.first_error_character_position,
-                        h.first_error_col_name,
-                        h.error_count,
-                        h.error_limit,
-                    )
-                    for h in records
-                ],
+                [(target.temp_id, h.file_name, *h[3:]) for h in records],
             )
             return
 
@@ -467,40 +433,24 @@ class TableMetadataStore:
             [temp_id],
         )
 
-    def delete_permanent_column_ext(self, target: PermanentTable) -> None:
-        self._duck_conn.execute(
-            """
-            DELETE FROM _fs_global._fs_information_schema._fs_columns_ext
-            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
-            """,
-            [target.database, target.schema, target.table],
-        )
+    def delete_permanent_table_meta(self, target: PermanentTable) -> None:
+        for table, db_col, schema_col, tbl_col in _PERM_META_TABLES:
+            self._duck_conn.execute(
+                f"DELETE FROM {table} WHERE {db_col} = ? AND {schema_col} = ? AND {tbl_col} = ?",
+                [target.database, target.schema, target.table],
+            )
 
-    def delete_permanent_constraints(self, target: PermanentTable) -> None:
-        self._duck_conn.execute(
-            """
-            DELETE FROM _fs_global._fs_information_schema._fs_constraints
-            WHERE database_name = ? AND schema_name = ? AND table_name = ?
-            """,
-            [target.database, target.schema, target.table],
-        )
-
-    def rename_permanent_constraints(self, old: PermanentTable, new: PermanentTable) -> None:
-        if old.logical_name == new.logical_name:
-            return
-        self.delete_permanent_constraints(new)
-        self._duck_conn.execute(
-            """
-            UPDATE _fs_global._fs_information_schema._fs_constraints
-            SET database_name = ?, schema_name = ?, table_name = ?
-            WHERE database_name = ? AND schema_name = ? AND table_name = ?
-            """,
-            [new.database, new.schema, new.table, old.database, old.schema, old.table],
-        )
+    def rename_permanent_table_meta(self, old: PermanentTable, new: PermanentTable) -> None:
+        self.delete_permanent_table_meta(new)
+        for table, db_col, schema_col, tbl_col in _PERM_META_TABLES:
+            self._duck_conn.execute(
+                f"UPDATE {table} SET {db_col} = ?, {schema_col} = ?, {tbl_col} = ? "
+                f"WHERE {db_col} = ? AND {schema_col} = ? AND {tbl_col} = ?",
+                [new.database, new.schema, new.table, old.database, old.schema, old.table],
+            )
 
     def _constraint_target(self, target: ResolvedTable) -> tuple[str, str, list[str]]:
         if isinstance(target, TempTable):
-            self.ensure_initialized()
             return f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}", "temp_id = ?", [target.temp_id]
         return (
             "_fs_global._fs_information_schema._fs_constraints",
@@ -510,8 +460,6 @@ class TableMetadataStore:
 
     def write_constraints(self, target: ResolvedTable, constraints: Sequence[DeclaredConstraint]) -> None:
         """Record constraints declared on a table, which Snowflake records but does not enforce."""
-        if not constraints:
-            return
         table_sql, _, key_params = self._constraint_target(target)
         cols = "temp_id" if isinstance(target, TempTable) else "database_name, schema_name, table_name"
         placeholders = ", ".join(["?"] * (len(key_params) + 2))
@@ -559,8 +507,6 @@ class TableMetadataStore:
 
     def delete_constraint_columns(self, target: ResolvedTable, columns: Sequence[str]) -> None:
         """Forget constraints that reference any of the dropped columns."""
-        if not columns:
-            return
         table_sql, where_sql, key_params = self._constraint_target(target)
         self._duck_conn.execute(
             f"DELETE FROM {table_sql} WHERE {where_sql} AND list_has_any(constraint_column_names, ?)",
@@ -568,26 +514,12 @@ class TableMetadataStore:
         )
 
     def reset_permanent_table(self, target: PermanentTable) -> None:
-        self.delete_permanent_column_ext(target)
-        self.delete_permanent_constraints(target)
+        self.delete_permanent_table_meta(target)
         # A newly created table object has no load history.
         self._duck_conn.execute(
             f'DELETE FROM "{target.database}"._fs_information_schema._fs_load_history '
             "WHERE SCHEMA_NAME = ? AND TABLE_NAME = ?",
             [decode_ident(target.schema), decode_ident(target.table)],
-        )
-
-    def rename_permanent_column_ext(self, old: PermanentTable, new: PermanentTable) -> None:
-        if old.logical_name == new.logical_name:
-            return
-        self.delete_permanent_column_ext(new)
-        self._duck_conn.execute(
-            """
-            UPDATE _fs_global._fs_information_schema._fs_columns_ext
-            SET ext_table_catalog = ?, ext_table_schema = ?, ext_table_name = ?
-            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
-            """,
-            [new.database, new.schema, new.table, old.database, old.schema, old.table],
         )
 
     def write_table_comment(
@@ -640,8 +572,6 @@ class TableMetadataStore:
 
     def read_text_lengths(self, src: ResolvedTable) -> list[tuple[str, int]]:
         if isinstance(src, TempTable):
-            if not self._initialized:
-                return []
             rows = self._duck_conn.execute(
                 f"""
                 SELECT column_name, character_maximum_length
@@ -690,6 +620,35 @@ class TableMetadataStore:
 
     # --- Stages, File Formats, Users ---
 
+    @staticmethod
+    def _check_object_exists(
+        conn: DuckDBPyConnection,
+        table: str,
+        database: str,
+        schema: str,
+        name: str,
+        *,
+        replace: bool,
+        if_not_exists: bool,
+    ) -> str | None:
+        if replace:
+            return None
+        exists = bool(
+            conn.execute(
+                f"SELECT 1 FROM {table} WHERE name = ? AND database_name = ? AND schema_name = ? LIMIT 1",
+                [name, database, schema],
+            ).fetchall()
+        )
+        if not exists:
+            return None
+        if if_not_exists:
+            return f"{name} already exists, statement succeeded."
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=f"SQL compilation error:\nObject '{name}' already exists.",
+            errno=2002,
+            sqlstate="42710",
+        )
+
     def create_stage(
         self,
         *,
@@ -703,24 +662,16 @@ class TableMetadataStore:
         storage: StageStorage,
     ) -> str:
         """Register a named stage and return the Snowflake status message."""
-        exists = bool(
-            self._duck_conn.execute(
-                """
-                SELECT 1 FROM _fs_global._fs_information_schema._fs_stages
-                WHERE name = ? AND database_name = ? AND schema_name = ?
-                LIMIT 1
-                """,
-                [name, database, schema],
-            ).fetchall()
-        )
-        if exists and not replace:
-            if if_not_exists:
-                return f"{name} already exists, statement succeeded."
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=f"SQL compilation error:\nObject '{name}' already exists.",
-                errno=2002,
-                sqlstate="42710",
-            )
+        if msg := self._check_object_exists(
+            self._duck_conn,
+            "_fs_global._fs_information_schema._fs_stages",
+            database,
+            schema,
+            name,
+            replace=replace,
+            if_not_exists=if_not_exists,
+        ):
+            return msg
 
         fqname = f"{database}.{schema}.{name}"
         if replace:
@@ -767,24 +718,16 @@ class TableMetadataStore:
     ) -> str:
         """Register a named file format on a separate metadata cursor (outside caller's DML transaction)."""
         with self._duck_conn.cursor() as meta_conn:
-            exists = bool(
-                meta_conn.execute(
-                    """
-                    SELECT 1 FROM _fs_global._fs_information_schema._fs_file_formats
-                    WHERE name = ? AND database_name = ? AND schema_name = ?
-                    LIMIT 1
-                    """,
-                    [name, database, schema],
-                ).fetchall()
-            )
-            if exists and not replace:
-                if if_not_exists:
-                    return f"{name} already exists, statement succeeded."
-                raise snowflake.connector.errors.ProgrammingError(
-                    msg=f"SQL compilation error:\nObject '{name}' already exists.",
-                    errno=2002,
-                    sqlstate="42710",
-                )
+            if msg := self._check_object_exists(
+                meta_conn,
+                "_fs_global._fs_information_schema._fs_file_formats",
+                database,
+                schema,
+                name,
+                replace=replace,
+                if_not_exists=if_not_exists,
+            ):
+                return msg
 
             now = datetime.datetime.now(datetime.UTC).isoformat()
             meta_conn.execute(

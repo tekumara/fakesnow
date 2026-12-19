@@ -1220,30 +1220,6 @@ def test_server_fetch_multiple_arrow_batches(scur: snowflake.connector.cursor.Sn
     assert scur.fetchall() == [(i, None if i % 2 == 0 else "héllo", Decimal("12.34"), timestamp) for i in range(5000)]
 
 
-def test_server_empty_array_bindings(server: dict) -> None:
-    base = f"http://{server['host']}:{server['port']}"
-    login = requests.post(
-        f"{base}/session/v1/login-request?databaseName=db1&schemaName=schema1",
-        json={"data": {"SESSION_PARAMETERS": {}}},
-        timeout=5,
-    )
-    assert login.status_code == 200
-    token = login.json()["data"]["token"]
-    headers = {"Authorization": f'Snowflake Token="{token}"'}
-
-    create = requests.post(
-        f"{base}/queries/v1/query-request",
-        headers=headers,
-        json={"sqlText": "CREATE TABLE empty_batch (id INT)"},
-        timeout=5,
-    )
-    assert create.status_code == 200 and create.json()["success"]
-
-    empty = requests.post(
-        f"{base}/queries/v1/query-request",
-        headers=headers,
-        json={"sqlText": "INSERT INTO empty_batch VALUES (?)", "bindings": {"1": {"type": "FIXED", "value": []}}},
-        timeout=5,
-    )
-    assert empty.status_code == 200
-    assert empty.json()["success"]
+def test_server_empty_array_bindings(server_query: ServerQuery) -> None:
+    assert server_query("CREATE TABLE empty_batch (id INT)")["success"]
+    assert server_query("INSERT INTO empty_batch VALUES (?)", {"1": {"type": "FIXED", "value": []}})["success"]

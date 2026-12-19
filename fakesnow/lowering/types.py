@@ -39,14 +39,10 @@ def upper_case_unquoted_identifiers(expression: Expr) -> Expr:
     while DuckDB resolves all identifiers case-insensitively on ASCII a-z.
     """
     if isinstance(expression, exp.Identifier) and isinstance(expression.this, str):
-        if not expression.quoted:
+        updated = encode_ident(expression.this) if expression.quoted else expression.this.upper()
+        if updated != expression.this:
             new = expression.copy()
-            new.set("this", expression.this.upper())
-            return new
-        encoded = encode_ident(expression.this)
-        if encoded != expression.this:
-            new = expression.copy()
-            new.set("this", encoded)
+            new.set("this", updated)
             return new
     return expression
 

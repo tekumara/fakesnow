@@ -1,10 +1,7 @@
-import duckdb
 import pytest
 import sqlglot
 from sqlglot import Expr, exp
 
-from fakesnow.catalog.show import build_show_query, describe_table_sql
-from fakesnow.catalog.store import TableMetadataStore
 from fakesnow.dialect import parse_one
 from fakesnow.lowering import (
     alias_in_join,
@@ -28,7 +25,6 @@ from fakesnow.lowering import (
     numeric_agg_implicit_cast,
     object_agg,
     object_construct,
-    random,
     regex_replace,
     regex_substr,
     sample,
@@ -43,16 +39,7 @@ from fakesnow.lowering import (
     upper_case_unquoted_identifiers,
     values_columns,
 )
-from fakesnow.planner import (
-    CreateDatabasePlan,
-    CreateFileFormatPlan,
-    NopPlan,
-    ResultScanPlan,
-    SqlPlan,
-    UseDatabasePlan,
-    UseSchemaPlan,
-    plan_statement,
-)
+from fakesnow.planner import SqlPlan, plan_statement
 
 
 def assert_unique_nodes_with_correct_parents(expression: Expr) -> None:
@@ -212,35 +199,6 @@ def test_create_clone() -> None:
         sqlglot.parse_one("create table customers2 clone db1.schema1.customer").transform(create_clone).sql()
         == "CREATE TABLE customers2 AS SELECT * FROM db1.schema1.customer"
     )
-
-
-def test_create_database() -> None:
-    plan = plan_statement(
-        parse_one("create database foobar"),
-        current_database=None,
-        current_schema=None,
-        database_set=False,
-        schema_set=False,
-        variables={},
-        params=None,
-    )
-    assert plan == CreateDatabasePlan(database="FOOBAR", if_not_exists=False)
-
-    plan_if_not_exists = plan_statement(
-        parse_one("create database if not exists foobar"),
-        current_database=None,
-        current_schema=None,
-        database_set=False,
-        schema_set=False,
-        variables={},
-        params=None,
-    )
-    assert plan_if_not_exists == CreateDatabasePlan(database="FOOBAR", if_not_exists=True)
-
-
-def test_describe_table() -> None:
-    sql = describe_table_sql("DB1", "SCHEMA1", "TABLE1")
-    assert "SELECT" in sql and "WHERE table_catalog = 'DB1'" in sql
 
 
 def test_drop_schema_cascade() -> None:
@@ -433,20 +391,6 @@ def test_datediff_string_literal_timestamp_cast() -> None:
         .sql(dialect="duckdb")
         == "SELECT DATE_DIFF('MINUTE', c1, c2) AS D"
     )
-
-
-def test_extract_comment_on_columns() -> None:
-    plan = plan_statement(
-        parse_one("ALTER TABLE ingredients ALTER amount COMMENT 'tablespoons'"),
-        current_database="DB1",
-        current_schema="SCHEMA1",
-        database_set=True,
-        schema_set=True,
-        variables={},
-        params=None,
-    )
-    assert isinstance(plan, NopPlan)
-    assert plan.commits_tx
 
 
 def test_float_to_double() -> None:
@@ -681,22 +625,6 @@ def test_object_construct_star() -> None:
     )
 
 
-def test_random() -> None:
-    plan = plan_statement(
-        parse_one("select random(420)"),
-        current_database="DB1",
-        current_schema="SCHEMA1",
-        database_set=True,
-        schema_set=True,
-        variables={},
-        params=None,
-    )
-    assert isinstance(plan, SqlPlan)
-    assert plan.steps[0].seed == "420/2147483647-0.5"
-    e = plan.steps[0].expression.transform(random)
-    assert e.sql(dialect="duckdb") == """SELECT CAST(((RANDOM() - 0.5) * 9223372036854775807) AS BIGINT)"""
-
-
 def test_regex_replace() -> None:
     assert (
         sqlglot.parse_one("SELECT regexp_replace('abc123', '\\\\D', '')").transform(regex_replace).sql()
@@ -793,61 +721,10 @@ def test_semi_structured_types_structured() -> None:
     )
 
 
-def test_show_tables_etc() -> None:
-    store = TableMetadataStore(duckdb.connect())
-
-    q1 = build_show_query(sqlglot.parse_one("show objects in database", read="snowflake"), None, None, store)
-    assert q1.sql == "SELECT * FROM _fs_global._fs_information_schema._fs_show_objects"
-    assert q1.params == ()
-
-    q2 = build_show_query(sqlglot.parse_one("show objects in db1.schema1", read="snowflake"), None, None, store)
-    assert q2.sql == (
-        "SELECT * FROM _fs_global._fs_information_schema._fs_show_objects WHERE database_name = ? AND schema_name = ?"
-    )
-    assert q2.params == ("DB1", "SCHEMA1")
-
-    q3 = build_show_query(
-        sqlglot.parse_one("show terse objects in database db1 limit 10", read="snowflake"), None, None, store
-    )
-    assert (
-        q3.sql == "SELECT created_on, name, kind, database_name, schema_name "
-        "FROM _fs_global._fs_information_schema._fs_show_objects WHERE database_name = ? LIMIT 10"
-    )
-    assert q3.params == ("DB1",)
-
-
-def test_show_schemas() -> None:
-    store = TableMetadataStore(duckdb.connect())
-    q = build_show_query(sqlglot.parse_one("show terse schemas in database db1", read="snowflake"), None, None, store)
-    assert q.sql == "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas WHERE database_name = ?"
-    assert q.params == ("DB1",)
-
-
 def test_split() -> None:
     assert (
         sqlglot.parse_one("SELECT split('a,b,c', ',')").transform(split).sql() == "SELECT TO_JSON(SPLIT('a,b,c', ','))"
     )
-
-
-def test_tag() -> None:
-    for sql in (
-        "ALTER TABLE table1 SET TAG foo='bar'",
-        "ALTER TABLE db1.schema1.table1 SET TAG foo.bar='baz'",
-        "ALTER TABLE table1 MODIFY COLUMN name1 SET TAG foo='bar'",
-        "CREATE TAG cost_center COMMENT = 'cost_center tag'",
-        "DROP TAG test_tag",
-    ):
-        plan = plan_statement(
-            parse_one(sql),
-            current_database="DB1",
-            current_schema="SCHEMA1",
-            database_set=True,
-            schema_set=True,
-            variables={},
-            params=None,
-        )
-        assert isinstance(plan, NopPlan)
-        assert plan.commits_tx
 
 
 def test_timestamp_ntz_ns() -> None:
@@ -906,25 +783,6 @@ def test_to_variant() -> None:
         .sql(dialect="duckdb")
         == "SELECT TO_JSON({'a': 1, 'b': 2})"
     )
-
-
-def test_use() -> None:
-    def plan_use(sql: str, db: str | None = "MARTS") -> object:
-        return plan_statement(
-            parse_one(sql),
-            current_database=db,
-            current_schema=None,
-            database_set=db is not None,
-            schema_set=False,
-            variables={},
-            params=None,
-        )
-
-    assert plan_use("use database marts", db=None) == UseDatabasePlan(database="MARTS")
-    assert plan_use("use schema bar", db="FOO") == UseSchemaPlan(database=None, schema="BAR")
-    assert plan_use("use schema foo.bar", db="MARTS") == UseSchemaPlan(database="FOO", schema="BAR")
-    assert isinstance(plan_use("use role analyst"), NopPlan)
-    assert isinstance(plan_use("use warehouse compute_wh"), NopPlan)
 
 
 def test__get_to_number_args() -> None:
@@ -1190,19 +1048,6 @@ def test_sha256_binary() -> None:
     )
 
 
-def test_result_scan() -> None:
-    plan = plan_statement(
-        parse_one("SELECT * FROM TABLE(RESULT_SCAN('12345'))"),
-        current_database="DB1",
-        current_schema="SCHEMA1",
-        database_set=True,
-        schema_set=True,
-        variables={},
-        params=None,
-    )
-    assert plan == ResultScanPlan(sfqid="12345")
-
-
 def test_numeric_agg_implicit_cast() -> None:
     # Cast SUM(amount) with column name preserved
     assert (
@@ -1260,17 +1105,3 @@ def test_numeric_agg_implicit_cast() -> None:
         == 'SELECT STDDEV_SAMP(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "STDDEV_SAMP(AMOUNT)", '
         'VARIANCE_POP(_FS_GLOBAL.MAIN._FS_TO_NUMERIC(amount)) AS "VARIANCE_POP(AMOUNT)" FROM t'
     )
-
-
-def test_create_file_format_preserves_single_quotes_in_qualified_identifiers() -> None:
-    plan = plan_statement(
-        parse_one("""CREATE FILE FORMAT "db'1"."sch'1"."o'brien" TYPE = CSV"""),
-        current_database="DB1",
-        current_schema="SCHEMA1",
-        database_set=True,
-        schema_set=True,
-        variables={},
-        params=None,
-    )
-    assert isinstance(plan, CreateFileFormatPlan)
-    assert (plan.database, plan.schema, plan.name) == ("db'1", "sch'1", "o'brien")

@@ -11,7 +11,6 @@ from fakesnow.lowering.expand import (
     create_table_autoincrement,
     expand_create_table_as,
     expand_statements,
-    insert_overwrite,
 )
 from fakesnow.lowering.functions import (
     NUMERIC_ONLY_AGGS,
@@ -84,18 +83,17 @@ def _walk_bottom_up(node: Expr, dispatch: DispatchTable) -> Expr:
     return node
 
 
+_PASS1_ANONYMOUS: dict[str, Handler] = {
+    "TRY_PARSE_JSON": try_parse_json,
+    "TO_DATE": to_date,
+    "HAVERSINE": haversine,
+    "SHA2_HEX": sha256,
+    "SHA2_BINARY": sha256,
+}
+
+
 def _pass1_anonymous(node: Expr) -> Expr:
-    assert isinstance(node, exp.Anonymous)
-    name = node.name.upper()
-    if name == "TRY_PARSE_JSON":
-        return try_parse_json(node)
-    if name == "TO_DATE":
-        return to_date(node)
-    if name == "HAVERSINE":
-        return haversine(node)
-    if name in ("SHA2_HEX", "SHA2_BINARY"):
-        return sha256(node)
-    return node
+    return handler(node) if (handler := _PASS1_ANONYMOUS.get(node.name.upper())) else node
 
 
 def _pass2_cast(node: Expr) -> Expr:
@@ -200,7 +198,6 @@ __all__ = [
     "alter_table_add_multiple_columns",
     "array_agg",
     "array_agg_within_group",
-    "array_construct_etc",
     "array_flatten",
     "array_size",
     "create_clone",
@@ -215,13 +212,10 @@ __all__ = [
     "expand_create_table_as",
     "expand_statements",
     "flatten",
-    "flatten_value_cast_as_varchar",
     "get_to_number_args",
-    "haversine",
     "hex_string",
     "indices_to_json_extract",
     "information_schema_fs",
-    "insert_overwrite",
     "json_extract_cased_as_varchar",
     "json_extract_cast_as_varchar",
     "json_extract_precedence",
@@ -237,8 +231,6 @@ __all__ = [
     "sequence_nextval",
     "sha256",
     "split",
-    "timestamp_offsets",
-    "to_char_tz_offset",
     "to_date",
     "to_decimal",
     "to_timestamp",

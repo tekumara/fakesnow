@@ -188,12 +188,6 @@ class ParamBinder:
         self._consumed.add(idx)
         return self._params[idx]
 
-    def consume_single(self) -> Any:  # noqa: ANN401
-        if not isinstance(self._params, Sequence) or isinstance(self._params, (str, bytes)) or len(self._params) != 1:
-            raise NotImplementedError("PUT requires a single parameter for the stage name")
-        self._consumed.add(0)
-        return self._params[0]
-
     def remaining(self) -> list[Any] | dict[Any, Any] | None:
         if self._params is None:
             return None
@@ -297,10 +291,7 @@ def _missing_qualifiers(node: exp.Table) -> tuple[bool, bool]:
         and isinstance(parent_kind, exp.Var)
         and parent_kind.name
     ):
-        kind_upper = parent_kind.name.upper()
-        if kind_upper == "DATABASE":
-            return False, False
-        if kind_upper == "SCHEMA":
+        if parent_kind.name.upper() == "SCHEMA":
             return not node.args.get("db"), False
         return False, False
 
@@ -383,20 +374,6 @@ def _resolve_dynamic_identifiers(expression: Expr, binder: ParamBinder) -> Expr:
     return expression.transform(_transform, copy=False)
 
 
-def _is_set_variable(expression: Expr) -> bool:
-    if isinstance(expression, exp.Set) and not expression.args.get("unset"):
-        set_expressions = expression.args.get("expressions")
-        return bool(set_expressions and isinstance(set_expressions[0], exp.SetItem))
-    return False
-
-
-def _is_unset_variable(expression: Expr) -> bool:
-    if isinstance(expression, exp.Alias):
-        this_expr = expression.this.args.get("this")
-        return isinstance(this_expr, Expr) and this_expr.this == "UNSET"
-    return False
-
-
 def _is_tag_nop(expression: Expr) -> bool:
     if (
         isinstance(expression, exp.Alter)
@@ -440,16 +417,15 @@ def _is_cluster_nop(expression: Expr) -> bool:
     )
 
 
-def _strip_alter_column_comments(expression: Expr) -> tuple[Expr | None, bool]:
-    """Strip unsupported ALTER COLUMN COMMENT actions; return (None, True) if nothing remains."""
+def _strip_alter_column_comments(expression: Expr) -> Expr | None:
+    """Strip unsupported ALTER COLUMN COMMENT actions; return None if nothing remains."""
     if isinstance(expression, exp.Alter) and (actions := expression.args.get("actions")):
         new_actions = [a for a in actions if not (isinstance(a, exp.AlterColumn) and a.args.get("comment"))]
         if len(new_actions) < len(actions):
             if not new_actions:
-                return None, True
+                return None
             expression.set("actions", new_actions)
-            return expression, True
-    return expression, False
+    return expression
 
 
 def _plan_alter_session(expression: exp.Alter) -> Plan:
@@ -473,9 +449,7 @@ def _plan_alter_session(expression: exp.Alter) -> Plan:
 
 def _plan_use(expression: exp.Use) -> Plan:
     kind = expression.args.get("kind")
-    if not (isinstance(kind, exp.Var) and kind.name):
-        return NopPlan(statement_type=StatementType.USE)
-    kind_upper = kind.name.upper()
+    kind_upper = kind.name.upper() if isinstance(kind, exp.Var) and kind.name else ""
     if kind_upper not in {"DATABASE", "SCHEMA"}:
         return NopPlan(statement_type=StatementType.USE)
 
@@ -485,8 +459,7 @@ def _plan_use(expression: exp.Use) -> Plan:
         assert isinstance(ident, exp.Identifier)
         return UseDatabasePlan(database=ident.this if ident.quoted else ident.this.upper())
 
-    db_ident = expression.this.args.get("db")
-    explicit_db = _ident_logical(db_ident) if db_ident is not None else None
+    explicit_db = _ident_logical(expression.this.args.get("db"))
     schema_ident = expression.this.this
     assert isinstance(schema_ident, exp.Identifier)
     if not schema_ident.quoted and schema_ident.this.upper() == "MAIN":
@@ -499,23 +472,29 @@ def _plan_use(expression: exp.Use) -> Plan:
     return UseSchemaPlan(database=explicit_db, schema=logical_schema)
 
 
-def _plan_create_stage(
-    expression: exp.Create, current_database: str | None, current_schema: str | None
-) -> CreateStagePlan:
+def _resolve_create_target(
+    expression: exp.Create, current_database: str | None, current_schema: str | None, label: str
+) -> tuple[str, str, str]:
     table = expression.find(exp.Table)
     assert table is not None
     ident = table.this
     if not isinstance(ident, exp.Identifier):
         raise snowflake.connector.errors.ProgrammingError(
-            msg=f"SQL compilation error:\nInvalid identifier type {ident.__class__.__name__} for stage name.",
+            msg=f"SQL compilation error:\nInvalid identifier type {ident.__class__.__name__} for {label} name.",
             errno=1003,
             sqlstate="42000",
         )
-
     catalog = _ident_logical(table.args.get("catalog")) or current_database
     schema = _ident_logical(table.args.get("db")) or current_schema
-    stage_name = _ident_logical(ident)
-    assert catalog and schema and stage_name
+    name = _ident_logical(ident)
+    assert catalog and schema and name
+    return catalog, schema, name
+
+
+def _plan_create_stage(
+    expression: exp.Create, current_database: str | None, current_schema: str | None
+) -> CreateStagePlan:
+    catalog, schema, stage_name = _resolve_create_target(expression, current_database, current_schema, "stage")
 
     is_temp = False
     url = ""
@@ -546,20 +525,7 @@ def _plan_create_stage(
 def _plan_create_file_format(
     expression: exp.Create, current_database: str | None, current_schema: str | None
 ) -> CreateFileFormatPlan:
-    table = expression.find(exp.Table)
-    assert table is not None
-    ident = table.this
-    if not isinstance(ident, exp.Identifier):
-        raise snowflake.connector.errors.ProgrammingError(
-            msg=f"SQL compilation error:\nInvalid identifier type {ident.__class__.__name__} for file format name.",
-            errno=1003,
-            sqlstate="42000",
-        )
-
-    catalog = _ident_logical(table.args.get("catalog")) or current_database
-    schema = _ident_logical(table.args.get("db")) or current_schema
-    format_name = _ident_logical(ident)
-    assert catalog and schema and format_name
+    catalog, schema, format_name = _resolve_create_target(expression, current_database, current_schema, "file format")
 
     options = parse_options(expression.args.get("properties") or [])
     format_type = str(options.get("TYPE", "CSV")).upper()
@@ -599,7 +565,7 @@ def _plan_put_stage(
     expression: exp.Put,
     current_database: str | None,
     current_schema: str | None,
-    binder: ParamBinder,
+    params: Params,
 ) -> PutStagePlan:
     assert isinstance(expression.this, exp.Literal), "PUT command requires a file path as a literal"
     source = expression.this.this
@@ -614,7 +580,9 @@ def _plan_put_stage(
     assert isinstance(target, exp.Var), f"{target} is not a exp.Var"
     this = target.text("this")
     if this == "?":
-        this = binder.consume_single()
+        if not isinstance(params, Sequence) or isinstance(params, (str, bytes)) or len(params) != 1:
+            raise NotImplementedError("PUT requires a single parameter for the stage name")
+        this = params[0]
     if not this.startswith("@"):
         raise snowflake.connector.errors.ProgrammingError(
             msg=f"SQL compilation error:\n{this} does not start with @",
@@ -687,49 +655,25 @@ def _prepare_native_merge(expression: exp.Merge) -> tuple[exp.Merge, tuple[str, 
     return expression, ops
 
 
-def _extract_random_seed(expression: Expr) -> str | None:
-    """Extract and clear seed from Snowflake RANDOM(seed) in a SELECT."""
-    if (
-        isinstance(expression, exp.Select)
-        and (rand := expression.find(exp.Rand))
-        and rand.this
-        and isinstance(rand.this, exp.Literal)
-    ):
-        return f"{rand.this}/2147483647-0.5"
-    return None
+_DML_RESULT_KINDS: dict[type[Expr], ResultKind] = {
+    exp.Insert: "insert",
+    exp.Update: "update",
+    exp.Delete: "delete",
+}
 
 
-def _build_sql_step(
-    statement: Expr,
-    *,
-    current_database: str | None,
-    current_schema: str | None,
-    has_stripped_col_comments: bool = False,
-) -> SqlStep:
-    cmd = _key_command(statement)
-    is_ddl = isinstance(statement, (exp.Alter, exp.Comment, exp.Create, exp.Drop, exp.TruncateTable)) or (
-        has_stripped_col_comments
-    )
-    is_dml = isinstance(statement, (exp.Insert, exp.Update, exp.Delete, exp.Merge))
-    seed = _extract_random_seed(statement)
-
+def _build_sql_step(statement: Expr, *, current_database: str | None) -> SqlStep:
     if isinstance(statement, exp.Merge):
         statement, ops = _prepare_native_merge(statement)
-        return SqlStep(
-            expression=statement,
-            is_dml=True,
-            result_kind="merge",
-            merge_ops=ops,
-        )
+        return SqlStep(expression=statement, is_dml=True, result_kind="merge", merge_ops=ops)
 
-    if isinstance(statement, exp.Insert):
-        return SqlStep(expression=statement, is_dml=True, result_kind="insert", seed=seed)
-    if isinstance(statement, exp.Update):
-        return SqlStep(expression=statement, is_dml=True, result_kind="update", seed=seed)
-    if isinstance(statement, exp.Delete):
-        return SqlStep(expression=statement, is_dml=True, result_kind="delete", seed=seed)
+    if dml_kind := _DML_RESULT_KINDS.get(type(statement)):
+        return SqlStep(expression=statement, is_dml=True, result_kind=dml_kind)
+
     if isinstance(statement, exp.TruncateTable):
         return SqlStep(expression=statement, is_ddl=True, result_kind="status")
+
+    cmd = _key_command(statement)
     if cmd in {"DESCRIBE TABLE", "DESCRIBE VIEW"}:
         return SqlStep(expression=statement, result_kind="describe_table")
 
@@ -743,15 +687,15 @@ def _build_sql_step(
         secret_name = match[1].upper() if match else "UNKNOWN"
         return SqlStep(
             expression=statement,
-            is_ddl=False,
             result_kind="status",
             status_message=f"Secret {secret_name} successfully created.",
         )
 
     if eid := statement.find(exp.Identifier, bfs=False):
         ident = _ident_logical(eid) or eid.name
+        table = statement.find(exp.Table)
+        obj_name = (_ident_logical(table.this) if table else None) or ident
         if cmd == "CREATE SCHEMA":
-            table = statement.find(exp.Table)
             assert table and table.db
             db = _ident_logical(table.args.get("catalog")) or current_database
             schema = _ident_logical(table.args.get("db"))
@@ -770,45 +714,41 @@ def _build_sql_step(
                 result_kind="status",
                 status_message=f"Sequence {ident} successfully created.",
             )
-        if cmd == "CREATE TABLE":
-            table = statement.find(exp.Table)
-            tname = (_ident_logical(table.this) if table else None) or ident
+        if cmd in {"CREATE TABLE", "CREATE VIEW"}:
+            label = "Table" if cmd == "CREATE TABLE" else "View"
             return SqlStep(
                 expression=statement,
                 is_ddl=True,
                 result_kind="status",
-                status_message=f"Table {tname} successfully created.",
-            )
-        if cmd == "CREATE VIEW":
-            table = statement.find(exp.Table)
-            vname = (_ident_logical(table.this) if table else None) or ident
-            return SqlStep(
-                expression=statement,
-                is_ddl=True,
-                result_kind="status",
-                status_message=f"View {vname} successfully created.",
+                status_message=f"{label} {obj_name} successfully created.",
             )
         if cmd.startswith("ALTER"):
             return SqlStep(expression=statement, is_ddl=True, result_kind="status")
         if cmd.startswith("DROP"):
-            table = statement.find(exp.Table)
-            dname = (_ident_logical(table.this) if table else None) or ident
             dropped_schema: tuple[str, str] | None = None
             if cmd == "DROP SCHEMA" and table and table.db:
                 db = _ident_logical(table.args.get("catalog")) or current_database
                 sc = _ident_logical(table.args.get("db"))
                 if db and sc:
                     dropped_schema = (db, sc)
-                    dname = sc
+                    obj_name = sc
             return SqlStep(
                 expression=statement,
                 is_ddl=True,
                 result_kind="status",
-                status_message=f"{dname} successfully dropped.",
+                status_message=f"{obj_name} successfully dropped.",
                 dropped_schema=dropped_schema,
             )
 
-    return SqlStep(expression=statement, is_ddl=is_ddl, is_dml=is_dml, result_kind="rows", seed=seed)
+    seed = (
+        f"{rand.this}/2147483647-0.5"
+        if isinstance(statement, exp.Select)
+        and (rand := statement.find(exp.Rand))
+        and isinstance(rand.this, exp.Literal)
+        else None
+    )
+    is_ddl = isinstance(statement, (exp.Alter, exp.Comment, exp.Create, exp.Drop, exp.TruncateTable))
+    return SqlStep(expression=statement, is_ddl=is_ddl, result_kind="rows", seed=seed)
 
 
 def plan_statement(
@@ -823,17 +763,24 @@ def plan_statement(
 ) -> Plan:
     """Validate, bind variables/dynamic identifiers, and compile an AST into a typed Plan."""
     # 1. Session variable commands (handled before $var substitution on LHS / UNSET).
-    if _is_set_variable(expression):
-        set_expressions = expression.args.get("expressions")
-        assert set_expressions
+    if (
+        isinstance(expression, exp.Set)
+        and not expression.args.get("unset")
+        and (set_expressions := expression.args.get("expressions"))
+        and isinstance(set_expressions[0], exp.SetItem)
+    ):
         eq = set_expressions[0].this
-        name = eq.this.name.upper()
-        rhs = substitute_variables(eq.args["expression"], variables)
-        return SetVariablePlan(name=name, value=rhs)
+        return SetVariablePlan(
+            name=eq.this.name.upper(),
+            value=substitute_variables(eq.args["expression"], variables),
+        )
 
-    if _is_unset_variable(expression):
-        alias = expression.args.get("alias")
-        assert alias
+    if (
+        isinstance(expression, exp.Alias)
+        and isinstance(this_expr := expression.this.args.get("this"), Expr)
+        and this_expr.this == "UNSET"
+        and (alias := expression.args.get("alias"))
+    ):
         return UnsetVariablePlan(name=alias.this.upper())
 
     # 2. Reject DuckDB CREATE MACRO syntax.
@@ -885,18 +832,18 @@ def plan_statement(
     if isinstance(expression, exp.Rollback):
         return TxPlan(action="rollback")
 
-    if isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "DATABASE":
-        ident = expression.find(exp.Identifier)
-        assert ident, f"No identifier in {expression.sql}"
-        logical_db = _ident_logical(ident)
-        assert logical_db is not None
-        return CreateDatabasePlan(database=logical_db, if_not_exists=bool(expression.args.get("exists")))
-
-    if isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "STAGE":
-        return _plan_create_stage(expression, current_database, current_schema)
-
-    if isinstance(expression, exp.Create) and str(expression.args.get("kind") or "").upper() == "FILE FORMAT":
-        return _plan_create_file_format(expression, current_database, current_schema)
+    if isinstance(expression, exp.Create):
+        create_kind = str(expression.args.get("kind") or "").upper()
+        if create_kind == "DATABASE":
+            ident = expression.find(exp.Identifier)
+            assert ident, f"No identifier in {expression.sql}"
+            logical_db = _ident_logical(ident)
+            assert logical_db is not None
+            return CreateDatabasePlan(database=logical_db, if_not_exists=bool(expression.args.get("exists")))
+        if create_kind == "STAGE":
+            return _plan_create_stage(expression, current_database, current_schema)
+        if create_kind == "FILE FORMAT":
+            return _plan_create_file_format(expression, current_database, current_schema)
 
     if (
         isinstance(expression, exp.Command)
@@ -914,7 +861,7 @@ def plan_statement(
         return _plan_list_stage(expression, current_database, current_schema)
 
     if isinstance(expression, exp.Put):
-        return _plan_put_stage(expression, current_database, current_schema, binder)
+        return _plan_put_stage(expression, current_database, current_schema, params)
 
     if isinstance(expression, exp.Copy):
         return CopyIntoPlan(expression=expression, params=binder.remaining())
@@ -925,18 +872,10 @@ def plan_statement(
     if _is_tag_nop(expression) or _is_cluster_nop(expression):
         return NopPlan(statement_type=StatementType.DDL, commits_tx=True)
 
-    stripped_expr, had_col_comments = _strip_alter_column_comments(expression)
+    stripped_expr = _strip_alter_column_comments(expression)
     if stripped_expr is None:
         return NopPlan(statement_type=StatementType.DDL, commits_tx=True)
 
     stmt_type = statement_type_of(stripped_expr)
-    steps = tuple(
-        _build_sql_step(
-            stmt,
-            current_database=current_database,
-            current_schema=current_schema,
-            has_stripped_col_comments=had_col_comments,
-        )
-        for stmt in expand_statements(stripped_expr)
-    )
+    steps = tuple(_build_sql_step(stmt, current_database=current_database) for stmt in expand_statements(stripped_expr))
     return SqlPlan(statement_type=stmt_type, steps=steps, params=binder.remaining())

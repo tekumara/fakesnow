@@ -26,21 +26,11 @@ DEFAULT_TIME_SCALE = 9
 _DECIMAL_RE = re.compile(r"\((\d+),(\d+)\)")
 
 
-@dataclass(frozen=True)
-class Ident:
-    """A normalized logical Snowflake identifier (never DuckDB PUA-encoded)."""
-
-    value: str
-
-    @classmethod
-    def parse(cls, raw: str) -> Ident:
-        """Strip outer double quotes if quoted, otherwise fold to uppercase."""
-        if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
-            return cls(raw[1:-1])
-        return cls(raw.upper())
-
-    def __str__(self) -> str:
-        return self.value
+def normalize_ident(raw: str) -> str:
+    """Strip outer double quotes if quoted, otherwise fold to uppercase."""
+    if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
+        return raw[1:-1]
+    return raw.upper()
 
 
 class TypeKind(StrEnum):
@@ -81,6 +71,21 @@ _DUCKDB_TO_KIND: dict[str, TypeKind] = {
 }
 
 
+_ARROW_TYPES: dict[TypeKind, pa.DataType] = {
+    TypeKind.TEXT: pa.string(),
+    TypeKind.VARIANT: pa.string(),
+    TypeKind.OBJECT: pa.string(),
+    TypeKind.ARRAY: pa.string(),
+    TypeKind.FIXED: pa.int64(),
+    TypeKind.REAL: pa.float64(),
+    TypeKind.BOOLEAN: pa.bool_(),
+    TypeKind.BINARY: pa.binary(),
+    TypeKind.DATE: pa.date32(),
+    TypeKind.TIME: pa.time64("us"),
+    TypeKind.TIMESTAMP_TZ: pa.timestamp("us", tz="UTC"),
+}
+
+
 @dataclass(frozen=True)
 class SnowflakeType:
     """Canonical Snowflake column type with length, precision, and scale metadata."""
@@ -92,48 +97,12 @@ class SnowflakeType:
     byte_length: int | None = None
 
     @classmethod
-    def text(cls, length: int = DEFAULT_VARCHAR_LENGTH, byte_length: int | None = None) -> SnowflakeType:
-        return cls(TypeKind.TEXT, length=length, byte_length=length if byte_length is None else byte_length)
+    def text(cls, length: int = DEFAULT_VARCHAR_LENGTH) -> SnowflakeType:
+        return cls(TypeKind.TEXT, length=length, byte_length=length)
 
     @classmethod
     def fixed(cls, precision: int = DEFAULT_FIXED_PRECISION, scale: int = DEFAULT_FIXED_SCALE) -> SnowflakeType:
         return cls(TypeKind.FIXED, precision=precision, scale=scale)
-
-    @classmethod
-    def real(cls) -> SnowflakeType:
-        return cls(TypeKind.REAL)
-
-    @classmethod
-    def binary(cls, length: int = DEFAULT_BINARY_LENGTH) -> SnowflakeType:
-        return cls(TypeKind.BINARY, length=length, byte_length=length)
-
-    @classmethod
-    def boolean(cls) -> SnowflakeType:
-        return cls(TypeKind.BOOLEAN)
-
-    @classmethod
-    def date(cls) -> SnowflakeType:
-        return cls(TypeKind.DATE)
-
-    @classmethod
-    def time(cls, precision: int = DEFAULT_TIME_PRECISION, scale: int = DEFAULT_TIME_SCALE) -> SnowflakeType:
-        return cls(TypeKind.TIME, precision=precision, scale=scale)
-
-    @classmethod
-    def timestamp_ntz(cls, precision: int = DEFAULT_TIME_PRECISION, scale: int = DEFAULT_TIME_SCALE) -> SnowflakeType:
-        return cls(TypeKind.TIMESTAMP_NTZ, precision=precision, scale=scale)
-
-    @classmethod
-    def timestamp_ltz(cls, precision: int = DEFAULT_TIME_PRECISION, scale: int = DEFAULT_TIME_SCALE) -> SnowflakeType:
-        return cls(TypeKind.TIMESTAMP_LTZ, precision=precision, scale=scale)
-
-    @classmethod
-    def timestamp_tz(cls, precision: int = DEFAULT_TIME_PRECISION, scale: int = DEFAULT_TIME_SCALE) -> SnowflakeType:
-        return cls(TypeKind.TIMESTAMP_TZ, precision=precision, scale=scale)
-
-    @classmethod
-    def variant(cls) -> SnowflakeType:
-        return cls(TypeKind.VARIANT)
 
     @classmethod
     def from_duckdb(cls, duckdb_type: str) -> SnowflakeType:
@@ -155,28 +124,12 @@ class SnowflakeType:
         if kind in {TypeKind.TIME, TypeKind.TIMESTAMP_NTZ, TypeKind.TIMESTAMP_LTZ, TypeKind.TIMESTAMP_TZ}:
             return cls(kind, precision=DEFAULT_TIME_PRECISION, scale=DEFAULT_TIME_SCALE)
         if kind == TypeKind.BINARY:
-            return cls.binary()
+            return cls(TypeKind.BINARY, length=DEFAULT_BINARY_LENGTH, byte_length=DEFAULT_BINARY_LENGTH)
         return cls(kind)
 
     def arrow_type(self) -> pa.DataType:
         """Default PyArrow physical type for constructing synthetic Python results."""
-        if self.kind in {TypeKind.TEXT, TypeKind.VARIANT, TypeKind.OBJECT, TypeKind.ARRAY}:
-            return pa.string()
-        if self.kind == TypeKind.FIXED:
-            return pa.int64()
-        if self.kind == TypeKind.REAL:
-            return pa.float64()
-        if self.kind == TypeKind.BOOLEAN:
-            return pa.bool_()
-        if self.kind == TypeKind.BINARY:
-            return pa.binary()
-        if self.kind == TypeKind.DATE:
-            return pa.date32()
-        if self.kind == TypeKind.TIME:
-            return pa.time64("us")
-        if self.kind == TypeKind.TIMESTAMP_TZ:
-            return pa.timestamp("us", tz="UTC")
-        return pa.timestamp("us")
+        return _ARROW_TYPES.get(self.kind, pa.timestamp("us"))
 
 
 @dataclass(frozen=True)
@@ -185,11 +138,6 @@ class Column:
 
     name: str
     type: SnowflakeType
-    nullable: bool = True
-    database: str = ""
-    schema: str = ""
-    table: str = ""
-    collation: str | None = None
 
 
 class StatementType(IntEnum):
@@ -208,7 +156,6 @@ class StatementType(IntEnum):
     MERGE = 0x3400
     MULTI_INSERT = 0x3500
     COPY = 0x3600
-    SCL = 0x4000
     USE = 0x4300
     SHOW = 0x4400
     DESCRIBE = 0x4500
@@ -218,19 +165,7 @@ class StatementType(IntEnum):
     @property
     def is_dml(self) -> bool:
         """Statements clients treat as DML (reporting affected rows rather than a result set)."""
-        return self in DML_STATEMENT_TYPES
-
-
-DML_STATEMENT_TYPES = frozenset(
-    {
-        StatementType.DML,
-        StatementType.INSERT,
-        StatementType.UPDATE,
-        StatementType.DELETE,
-        StatementType.MERGE,
-        StatementType.MULTI_INSERT,
-    }
-)
+        return StatementType.DML <= self <= StatementType.MULTI_INSERT
 
 
 @dataclass(frozen=True)
@@ -254,21 +189,18 @@ class QueryResult:
         sfqid: str | None = None,
         statement_type: StatementType = StatementType.UNKNOWN,
         rowcount: int | None = None,
-        is_batch: bool = False,
         is_put: bool = False,
     ) -> QueryResult:
         """Build a QueryResult directly from Python rows without a DuckDB round-trip."""
         col_tuple = tuple(columns)
         arrays = [pa.array([row[i] for row in rows], type=col.type.arrow_type()) for i, col in enumerate(col_tuple)]
-        schema = pa.schema([pa.field(col.name, col.type.arrow_type(), nullable=col.nullable) for col in col_tuple])
-        table = pa.Table.from_arrays(arrays, schema=schema)
+        table = pa.Table.from_arrays(arrays, names=[col.name for col in col_tuple])
         return cls(
             sfqid=sfqid or str(uuid.uuid4()),
             statement_type=statement_type,
             columns=col_tuple,
             table=table,
             rowcount=table.num_rows if rowcount is None else rowcount,
-            is_batch=is_batch,
             is_put=is_put,
         )
 
@@ -279,6 +211,7 @@ class QueryResult:
         *,
         sfqid: str | None = None,
         statement_type: StatementType = StatementType.DDL,
+        is_put: bool = False,
     ) -> QueryResult:
         """Build a single-row status result."""
         return cls.from_rows(
@@ -287,6 +220,7 @@ class QueryResult:
             sfqid=sfqid,
             statement_type=statement_type,
             rowcount=1,
+            is_put=is_put,
         )
 
     @classmethod
@@ -294,22 +228,16 @@ class QueryResult:
         cls,
         counts: Sequence[tuple[str, int]],
         *,
-        sfqid: str | None = None,
         statement_type: StatementType = StatementType.DML,
-        rowcount: int | None = None,
-        is_batch: bool = False,
     ) -> QueryResult:
         """Build a single-row DML affected-count result."""
         columns = tuple(Column(name, SnowflakeType.fixed()) for name, _ in counts)
         row = tuple(count for _, count in counts)
-        total = sum(row) if rowcount is None else rowcount
         return cls.from_rows(
             columns,
             (row,),
-            sfqid=sfqid,
             statement_type=statement_type,
-            rowcount=total,
-            is_batch=is_batch,
+            rowcount=sum(row),
         )
 
 
@@ -320,7 +248,6 @@ class UploadSpec:
     sfqid: str
     stage_name: str
     directory: str
-    stage_path: str
     source: str
     auto_compress: bool
 

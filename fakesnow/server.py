@@ -7,10 +7,17 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import Response
 
 from fakesnow.engine import FakeSnow
-from fakesnow.wire.connector_api import ConnectorApi
+from fakesnow.wire.connector_api import ConnectorApi, ServerError
 from fakesnow.wire.sql_api import SqlApi
+
+
+def _handle_server_error(_request: Request, exc: Exception) -> Response:
+    assert isinstance(exc, ServerError)
+    return exc.response()
 
 
 def create_app(*, db_path: str | os.PathLike | None = None) -> Starlette:
@@ -43,6 +50,7 @@ def create_app(*, db_path: str | os.PathLike | None = None) -> Starlette:
     app = Starlette(
         debug=True,
         routes=[*connector_api.routes, *sql_api.routes],
+        exception_handlers={ServerError: _handle_server_error},
         lifespan=lifespan,
     )
     app.state.cleanup = _close_sync

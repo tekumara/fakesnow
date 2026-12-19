@@ -8,6 +8,7 @@ import sys
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,8 +18,7 @@ import snowflake.connector.errors
 from sqlglot import Expr, exp
 from sqlglot.errors import ParseError
 
-import fakesnow.backend as backend
-from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns
+from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns, translate_errors
 from fakesnow.catalog import Catalog, global_init_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import FakesnowDuckDB, parse_one, statement_type_of, syntax_error
@@ -47,18 +47,20 @@ from fakesnow.planner import (
     plan_statement,
 )
 from fakesnow.storage import StageStorage
-from fakesnow.types import Column, DescribeResult, Ident, QueryResult, SnowflakeType, StatementType, UploadSpec
+from fakesnow.types import (
+    Column,
+    DescribeResult,
+    QueryResult,
+    SnowflakeType,
+    StatementType,
+    UploadSpec,
+    normalize_ident,
+)
 
 if TYPE_CHECKING:
     import pandas as pd
 
 _STATUS_COLUMNS: tuple[Column, ...] = (Column("status", SnowflakeType.text()),)
-_INSERT_COLUMNS: tuple[Column, ...] = (Column("number of rows inserted", SnowflakeType.fixed()),)
-_UPDATE_COLUMNS: tuple[Column, ...] = (
-    Column("number of rows updated", SnowflakeType.fixed()),
-    Column("number of multi-joined rows updated", SnowflakeType.fixed()),
-)
-_DELETE_COLUMNS: tuple[Column, ...] = (Column("number of rows deleted", SnowflakeType.fixed()),)
 _PUT_COLUMNS: tuple[Column, ...] = (
     Column("source", SnowflakeType.text()),
     Column("target", SnowflakeType.text()),
@@ -75,9 +77,12 @@ _DESCRIBE_COLUMNS: dict[type[Expr], tuple[Column, ...]] = {
     exp.Drop: _STATUS_COLUMNS,
     exp.Alter: _STATUS_COLUMNS,
     exp.TruncateTable: _STATUS_COLUMNS,
-    exp.Insert: _INSERT_COLUMNS,
-    exp.Update: _UPDATE_COLUMNS,
-    exp.Delete: _DELETE_COLUMNS,
+    exp.Insert: (Column("number of rows inserted", SnowflakeType.fixed()),),
+    exp.Update: (
+        Column("number of rows updated", SnowflakeType.fixed()),
+        Column("number of multi-joined rows updated", SnowflakeType.fixed()),
+    ),
+    exp.Delete: (Column("number of rows deleted", SnowflakeType.fixed()),),
 }
 
 _MERGE_ACTION_TO_OP = {"INSERT": "inserted", "UPDATE": "updated", "DELETE": "deleted"}
@@ -152,8 +157,8 @@ class Session:
         self._duck = duck
         self._is_closed = False
         # Logical Snowflake names (never PUA-encoded).
-        self._database: str | None = Ident.parse(database).value if database else None
-        self._schema: str | None = Ident.parse(schema).value if schema else None
+        self._database: str | None = normalize_ident(database) if database else None
+        self._schema: str | None = normalize_ident(schema) if schema else None
 
         self.database_set = False
         self.schema_set = False
@@ -197,36 +202,21 @@ class Session:
         return self._autocommit
 
     def set_autocommit(self, mode: bool) -> None:
-        if self._in_transaction or not self._autocommit:
-            self._duck.commit()
-            self._in_transaction = False
+        self._commit_if_active()
         self._autocommit = mode
 
-    def commit(self) -> QueryResult:
-        res = self.execute("COMMIT")
-        assert isinstance(res, QueryResult)
-        return res
-
-    def rollback(self) -> QueryResult:
-        res = self.execute("ROLLBACK")
-        assert isinstance(res, QueryResult)
-        return res
-
     def close(self) -> None:
-        self._duck.close()
+        self._duck.raw.close()
         self._is_closed = True
 
     def is_closed(self) -> bool:
         return self._is_closed
 
     def interrupt(self) -> None:
-        self._duck.interrupt()
+        self._duck.raw.interrupt()
 
     def get_result(self, sfqid: str) -> QueryResult | None:
         return self.results_cache.get(sfqid)
-
-    def has_result(self, sfqid: str) -> bool:
-        return sfqid in self.results_cache
 
     def _reset_schema(self) -> None:
         assert self._database is not None
@@ -235,62 +225,45 @@ class Session:
         self._schema = "PUBLIC" if has_public else None
         self.schema_set = has_public
 
-    def _commit_if_active_for_ddl(self) -> None:
-        """Snowflake implicitly commits any active transaction before executing DDL."""
+    def _commit_if_active(self) -> None:
+        """Commit any active transaction (before DDL or autocommit changes)."""
         if self._in_transaction or not self._autocommit:
-            self._duck.commit()
+            self._duck.raw.commit()
             self._in_transaction = False
 
     def _begin_implicit_tx_if_needed(self) -> None:
         """Snowflake starts an implicit transaction for DML when AUTOCOMMIT is False."""
         if not self._autocommit and not self._in_transaction:
-            self._duck.begin()
+            self._duck.raw.begin()
             self._in_transaction = True
 
     def describe(self, command: str) -> DescribeResult:
         """Describe a statement without executing it when possible (Snowflake describeOnly)."""
         expression = parse_one(command)
         stmt_type = statement_type_of(expression)
-        num_binds = len(list(expression.find_all(exp.Placeholder)))
-        array_bind_supported = stmt_type == StatementType.INSERT
+        sfqid: str | None = None
+        cols: tuple[Column, ...] | None = None
 
-        if cols := _DESCRIBE_COLUMNS.get(type(expression)):
-            return DescribeResult(
-                sfqid=str(uuid.uuid4()),
-                statement_type=stmt_type,
-                columns=cols,
-                num_binds=num_binds,
-                array_bind_supported=array_bind_supported,
-            )
-        if isinstance(expression, exp.Merge):
+        if static_cols := _DESCRIBE_COLUMNS.get(type(expression)):
+            sfqid, cols = str(uuid.uuid4()), static_cols
+        elif isinstance(expression, exp.Merge):
+            sfqid = str(uuid.uuid4())
             cols = tuple(Column(f"number of rows {op}", SnowflakeType.fixed()) for op in merge_operations(expression))
-            return DescribeResult(
-                sfqid=str(uuid.uuid4()),
-                statement_type=stmt_type,
-                columns=cols,
-                num_binds=num_binds,
-                array_bind_supported=array_bind_supported,
-            )
-        if isinstance(expression, exp.Select):
+        elif isinstance(expression, exp.Select):
             describe = expression.transform(lambda e: exp.Null() if isinstance(e, exp.Placeholder) else e).sql(
                 dialect="snowflake"
             )
             res = self.execute(f"DESCRIBE {describe}")
             assert isinstance(res, QueryResult)
             rows = list(zip(*(col.to_pylist() for col in res.table.columns), strict=True))
-            return DescribeResult(
-                sfqid=res.sfqid,
-                statement_type=stmt_type,
-                columns=describe_rows_to_columns(rows),
-                num_binds=num_binds,
-                array_bind_supported=array_bind_supported,
-            )
+            sfqid, cols = res.sfqid, describe_rows_to_columns(rows)
+
         return DescribeResult(
-            sfqid=None,
+            sfqid=sfqid,
             statement_type=stmt_type,
-            columns=None,
-            num_binds=num_binds,
-            array_bind_supported=array_bind_supported,
+            columns=cols,
+            num_binds=len(list(expression.find_all(exp.Placeholder))),
+            array_bind_supported=stmt_type == StatementType.INSERT,
         )
 
     def describe_query(self, command: str, params: Sequence[Any] | dict[Any, Any] | None = None) -> tuple[Column, ...]:
@@ -306,20 +279,13 @@ class Session:
         params: Sequence[Any] | dict[Any, Any] | None = None,
     ) -> QueryResult | UploadSpec:
         """Parse and execute a single Snowflake SQL statement with already-decoded bindings."""
-        try:
-            if os.environ.get("FAKESNOW_DEBUG") == "snowflake":
-                print(f"{command};params={params}" if params else f"{command};", file=sys.stderr)
+        if os.environ.get("FAKESNOW_DEBUG") == "snowflake":
+            print(f"{command};params={params}" if params else f"{command};", file=sys.stderr)
 
-            if self.nop_regexes and any(re.match(p, command, re.IGNORECASE) for p in self.nop_regexes):
-                return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
+        if self.nop_regexes and any(re.match(p, command, re.IGNORECASE) for p in self.nop_regexes):
+            return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
 
-            expression = parse_one(command)
-            return self.execute_parsed(expression, params, check_nop=False)
-        except ParseError as e:
-            raise syntax_error(e) from None
-        except NotImplementedError as e:
-            msg = f"{e} not implemented. Please raise an issue via https://github.com/tekumara/fakesnow/issues/new"
-            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=9999, sqlstate="99999") from e
+        return self.execute_parsed(parse_one(command), params, check_nop=False)
 
     def execute_parsed(
         self,
@@ -362,10 +328,7 @@ class Session:
         if not isinstance(rows, Sequence) or len(rows) <= 1 or self.nop_regexes:
             return None
 
-        try:
-            expression = parse_one(command)
-        except snowflake.connector.errors.ProgrammingError:
-            return None
+        expression = parse_one(command)
 
         if not (
             isinstance(expression, exp.Insert)
@@ -390,23 +353,14 @@ class Session:
 
         batch_name = f"_FS_BATCH_{uuid.uuid4().hex.upper()}"
         expression.set("expression", exp.select(exp.Star()).from_(exp.table_(batch_name, db="main", catalog="temp")))
-        self._duck.register_df(batch_name, pa.Table.from_arrays(columns, names=[f"_c{i}" for i in range(num_cols)]))
+        self._duck.raw.register(batch_name, pa.Table.from_arrays(columns, names=[f"_c{i}" for i in range(num_cols)]))
         try:
             outcome = self.execute_parsed(expression, check_nop=False)
         finally:
-            self._duck.unregister_df(batch_name)
+            self._duck.raw.unregister(batch_name)
         assert isinstance(outcome, QueryResult)
-        if is_batch and not outcome.is_batch:
-            outcome = self._cache(
-                QueryResult(
-                    sfqid=outcome.sfqid,
-                    statement_type=outcome.statement_type,
-                    columns=outcome.columns,
-                    table=outcome.table,
-                    rowcount=outcome.rowcount,
-                    is_batch=True,
-                )
-            )
+        if is_batch:
+            outcome = self._cache(replace(outcome, is_batch=True))
         return outcome, outcome.rowcount
 
     def execute_batch(
@@ -458,14 +412,7 @@ class Session:
                 schema=last_result.table.schema,
             )
             combined = self._cache(
-                QueryResult(
-                    sfqid=last_result.sfqid,
-                    statement_type=last_result.statement_type,
-                    columns=last_result.columns,
-                    table=table,
-                    rowcount=affected_count,
-                    is_batch=aggregate_all_dml,
-                )
+                replace(last_result, table=table, rowcount=affected_count, is_batch=aggregate_all_dml)
             )
             return combined, affected_count
 
@@ -488,23 +435,38 @@ class Session:
     def insert_dataframe(self, table_sql: str, escaped_cols: str, df: pd.DataFrame) -> int:
         """Register a DataFrame on this session's DuckDB connection and insert it into table_sql."""
         df_view = f"_FS_DF_{uuid.uuid4().hex.upper()}"
-        self._duck.register_df(df_view, df)
+        self._duck.raw.register(df_view, df)
         try:
             outcome = self.execute(f"INSERT INTO {table_sql}({escaped_cols}) SELECT * FROM temp.main.{df_view}")
             assert isinstance(outcome, QueryResult)
             return outcome.rowcount
         finally:
-            self._duck.unregister_df(df_view)
+            self._duck.raw.unregister(df_view)
 
     def _cache(self, result: QueryResult) -> QueryResult:
         self.results_cache[result.sfqid] = result
         return result
 
+    def _cache_table(
+        self, mat: tuple[pa.Table, tuple[Column, ...]] | None, statement_type: StatementType
+    ) -> QueryResult:
+        assert mat is not None
+        table, columns = mat
+        return self._cache(
+            QueryResult(
+                sfqid=str(uuid.uuid4()),
+                statement_type=statement_type,
+                columns=columns,
+                table=table,
+                rowcount=table.num_rows,
+            )
+        )
+
     def _execute_plan(self, plan: Plan) -> QueryResult | UploadSpec:
         match plan:
             case NopPlan(statement_type=stmt_type, commits_tx=commits_tx, message=message):
                 if commits_tx:
-                    self._commit_if_active_for_ddl()
+                    self._commit_if_active()
                 return self._cache(QueryResult.status(message, statement_type=stmt_type))
 
             case ResultScanPlan(sfqid=sfqid):
@@ -516,15 +478,7 @@ class Session:
                     raise snowflake.connector.errors.ProgrammingError(
                         msg=f"Result for query {sfqid} has expired", errno=710, sqlstate="02000"
                     )
-                return self._cache(
-                    QueryResult(
-                        sfqid=str(uuid.uuid4()),
-                        statement_type=StatementType.SELECT,
-                        columns=source.columns,
-                        table=source.table,
-                        rowcount=source.table.num_rows,
-                    )
-                )
+                return self._cache_table((source.table, source.columns), StatementType.SELECT)
 
             case SetVariablePlan(name=name, value=value):
                 self.variables[name] = value
@@ -539,12 +493,7 @@ class Session:
                 return self._cache(QueryResult.status(statement_type=StatementType.DDL))
 
             case UseDatabasePlan(database=db):
-                try:
-                    self._duck.set_schema(db, None)
-                except Exception as e:
-                    if translated := backend.translate_duckdb_error(e, is_use_op=True):
-                        raise translated from e
-                    raise
+                self._duck.set_schema(db, None)
                 self._database = db
                 self.database_set = True
                 self._reset_schema()
@@ -553,12 +502,7 @@ class Session:
             case UseSchemaPlan(database=explicit_db, schema=schema):
                 target_db = explicit_db or self._database
                 assert target_db is not None
-                try:
-                    self._duck.set_schema(target_db, schema)
-                except Exception as e:
-                    if translated := backend.translate_duckdb_error(e, is_use_op=True):
-                        raise translated from e
-                    raise
+                self._duck.set_schema(target_db, schema)
                 if explicit_db is not None:
                     self._database = explicit_db
                     self.database_set = True
@@ -573,7 +517,7 @@ class Session:
                 return self._execute_create_database(db, if_not_exists=if_not_exists)
 
             case CreateStagePlan():
-                self._commit_if_active_for_ddl()
+                self._commit_if_active()
                 msg = self.catalog.create_stage(
                     database=plan.database,
                     schema=plan.schema,
@@ -600,44 +544,25 @@ class Session:
                 return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 
             case CreateUserPlan(name=name):
-                self._commit_if_active_for_ddl()
+                self._commit_if_active()
                 msg = self.catalog.create_user(name)
                 return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 
             case ListStagePlan():
                 storage_name = self.catalog.resolve_stage_storage(plan.database, plan.schema, plan.stage_name)
                 mat = self._duck.execute_relation(self.storage.list_stage_files_sql(storage_name))
-                assert mat is not None
-                table, columns = mat
-                return self._cache(
-                    QueryResult(
-                        sfqid=str(uuid.uuid4()),
-                        statement_type=StatementType.UNKNOWN,
-                        columns=columns,
-                        table=table,
-                        rowcount=table.num_rows,
-                    )
-                )
+                return self._cache_table(mat, StatementType.UNKNOWN)
 
             case PutStagePlan():
                 storage_name = self.catalog.resolve_stage_storage(plan.database, plan.schema, plan.stage_name)
                 directory = self.storage.internal_dir(storage_name, plan.stage_path)
                 sfqid = str(uuid.uuid4())
                 # Cache placeholder marked is_put so RESULT_SCAN/monitoring/get_result reject PUT cleanly.
-                self._cache(
-                    QueryResult.from_rows(
-                        _STATUS_COLUMNS,
-                        (("Statement executed successfully.",),),
-                        sfqid=sfqid,
-                        statement_type=StatementType.UNKNOWN,
-                        is_put=True,
-                    )
-                )
+                self._cache(QueryResult.status(sfqid=sfqid, statement_type=StatementType.UNKNOWN, is_put=True))
                 return UploadSpec(
                     sfqid=sfqid,
                     stage_name=f"{plan.database}.{plan.schema}.{plan.stage_name}",
                     directory=directory,
-                    stage_path=plan.stage_path,
                     source=plan.source,
                     auto_compress=plan.auto_compress,
                 )
@@ -658,13 +583,13 @@ class Session:
     def _execute_tx(self, action: str) -> QueryResult:
         try:
             if action == "begin":
-                self._duck.begin()
+                self._duck.raw.begin()
                 self._in_transaction = True
             elif action == "commit":
-                self._duck.commit()
+                self._duck.raw.commit()
                 self._in_transaction = False
             else:
-                self._duck.rollback()
+                self._duck.raw.rollback()
                 self._in_transaction = False
         except duckdb.TransactionException as e:
             if "cannot rollback - no transaction is active" in str(
@@ -676,28 +601,11 @@ class Session:
         return self._cache(QueryResult.status(statement_type=StatementType.TCL))
 
     def _execute_create_database(self, logical_db: str, *, if_not_exists: bool) -> QueryResult:
-        self._commit_if_active_for_ddl()
-        if if_not_exists and self._duck.has_database(logical_db):
-            self.catalog.init_database(self._duck, logical_db)
-            return self._cache(
-                QueryResult.status(
-                    f"Database {logical_db} successfully created.",
-                    statement_type=StatementType.DDL,
-                )
-            )
-        try:
+        self._commit_if_active()
+        if not (if_not_exists and self._duck.has_database(logical_db)):
             self._duck.attach_database(logical_db, db_path=self.db_path)
-        except Exception as e:
-            if translated := backend.translate_duckdb_error(e):
-                raise translated from e
-            raise
         self.catalog.init_database(self._duck, logical_db)
-        return self._cache(
-            QueryResult.status(
-                f"Database {logical_db} successfully created.",
-                statement_type=StatementType.DDL,
-            )
-        )
+        return self._cache(QueryResult.status(f"Database {logical_db} successfully created."))
 
     def _execute_show(self, show_expr: Expr) -> QueryResult:
         query = self.catalog.build_show_query(show_expr, self._database, self._schema)
@@ -707,17 +615,7 @@ class Session:
             mat = self._duck.execute_relation(sql, transformed=bound.expression)
         else:
             mat = self._duck.execute_relation(query.sql, list(query.params) if query.params else None)
-        assert mat is not None
-        table, columns = mat
-        return self._cache(
-            QueryResult(
-                sfqid=str(uuid.uuid4()),
-                statement_type=StatementType.SHOW,
-                columns=columns,
-                table=table,
-                rowcount=table.num_rows,
-            )
-        )
+        return self._cache_table(mat, StatementType.SHOW)
 
     def _execute_copy_into(self, expression: exp.Copy, params: list[Any] | dict[Any, Any] | None) -> QueryResult:
         transformed = lower_ast(expression, current_schema=self._schema)
@@ -726,7 +624,7 @@ class Session:
         assert isinstance(bound.expression, exp.Copy) and bound.target is not None
 
         self._begin_implicit_tx_if_needed()
-        try:
+        with translate_errors(transformed=bound.expression):
             result = copy_into(
                 self._duck.raw,
                 self._database,
@@ -737,10 +635,6 @@ class Session:
                 self.storage,
                 params,
             )
-        except Exception as e:
-            if translated := backend.translate_duckdb_error(e, transformed=bound.expression):
-                raise translated from e
-            raise
         bound.commit(in_transaction=self._in_transaction)
         return self._cache(result)
 
@@ -752,7 +646,7 @@ class Session:
         statement_type: StatementType,
     ) -> QueryResult:
         if step.is_ddl:
-            self._commit_if_active_for_ddl()
+            self._commit_if_active()
 
         transformed = lower_ast(step.expression, current_schema=self._schema)
         bound = self.catalog.prepare(transformed, self._database, self._schema)
@@ -785,12 +679,7 @@ class Session:
 
         if step.switch_to_schema is not None:
             db, sc = step.switch_to_schema
-            try:
-                self._duck.set_schema(db, sc)
-            except Exception as e:
-                if translated := backend.translate_duckdb_error(e, is_use_op=True):
-                    raise translated from e
-                raise
+            self._duck.set_schema(db, sc)
             self._database = db
             self.database_set = True
             self._schema = sc
@@ -805,25 +694,25 @@ class Session:
             return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
 
         if step.result_kind == "insert":
-            count = _affected_count(mat)
             return self._cache(
-                QueryResult.dml_counts([("number of rows inserted", count)], statement_type=statement_type)
+                QueryResult.dml_counts(
+                    [("number of rows inserted", _affected_count(mat))], statement_type=statement_type
+                )
             )
 
         if step.result_kind == "update":
-            count = _affected_count(mat)
             return self._cache(
                 QueryResult.dml_counts(
-                    [("number of rows updated", count), ("number of multi-joined rows updated", 0)],
+                    [("number of rows updated", _affected_count(mat)), ("number of multi-joined rows updated", 0)],
                     statement_type=statement_type,
-                    rowcount=count,
                 )
             )
 
         if step.result_kind == "delete":
-            count = _affected_count(mat)
             return self._cache(
-                QueryResult.dml_counts([("number of rows deleted", count)], statement_type=statement_type)
+                QueryResult.dml_counts(
+                    [("number of rows deleted", _affected_count(mat))], statement_type=statement_type
+                )
             )
 
         if step.result_kind == "merge":
@@ -841,31 +730,9 @@ class Session:
             return self._cache(QueryResult.dml_counts(counts, statement_type=statement_type))
 
         if step.result_kind == "describe_table":
-            desc_sql = self.catalog.describe_sql(bound, self._database, self._schema)
-            desc_mat = self._duck.execute_relation(desc_sql)
-            assert desc_mat is not None
-            table, columns = desc_mat
-            return self._cache(
-                QueryResult(
-                    sfqid=str(uuid.uuid4()),
-                    statement_type=statement_type,
-                    columns=columns,
-                    table=table,
-                    rowcount=table.num_rows,
-                )
-            )
+            mat = self._duck.execute_relation(self.catalog.describe_sql(bound, self._database, self._schema))
 
-        assert mat is not None
-        table, columns = mat
-        return self._cache(
-            QueryResult(
-                sfqid=str(uuid.uuid4()),
-                statement_type=statement_type,
-                columns=columns,
-                table=table,
-                rowcount=table.num_rows,
-            )
-        )
+        return self._cache_table(mat, statement_type)
 
 
 def _affected_count(mat: tuple[pa.Table, tuple[Column, ...]] | None) -> int:
