@@ -6,3 +6,7 @@ extend-exclude = ["CHANGELOG.md", "notebooks/*"]
 extend-ignore-identifiers-re = [
     "\\bINSERTs\\b" # https://github.com/crate-ci/typos/issues/745
 ]
+
+[default.extend-words]
+# Snowflake SHOW WAREHOUSES column name
+pendings = "pendings"

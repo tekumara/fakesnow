@@ -226,7 +226,7 @@ def test_create_database() -> None:
     )
     assert plan == CreateDatabasePlan(database="FOOBAR", if_not_exists=False)
 
-    plan_ine = plan_statement(
+    plan_if_not_exists = plan_statement(
         parse_one("create database if not exists foobar"),
         current_database=None,
         current_schema=None,
@@ -235,7 +235,7 @@ def test_create_database() -> None:
         variables={},
         params=None,
     )
-    assert plan_ine == CreateDatabasePlan(database="FOOBAR", if_not_exists=True)
+    assert plan_if_not_exists == CreateDatabasePlan(database="FOOBAR", if_not_exists=True)
 
 
 def test_describe_table() -> None:
