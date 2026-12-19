@@ -117,7 +117,7 @@ class StageStorage:
         """Generate SQL to list files in a stage directory, matching Snowflake's LIST output."""
         sdir = self.internal_dir(stage_name)
         prefix = exp.Literal.string(_file_name_prefix(stage_name.rsplit(".", 1)[-1])).sql(dialect="duckdb")
-        glob = exp.Literal.string(f"{sdir}**/*").sql(dialect="duckdb")
+        glob = exp.Literal.string(f"{glob_escape(sdir)}**/*").sql(dialect="duckdb")
         return f"""
             select
                 {prefix} || substr(filename, {len(sdir) + 1}) AS name,
