@@ -923,6 +923,25 @@ def test_numeric_aggs_varchar_implicit_cast(dcur: snowflake.connector.cursor.Dic
     assert row["MEDIAN(AMOUNT)"] == 200.0
 
 
+def test_numeric_aggs_distinct(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("CREATE TABLE t_distinct_agg (n INT)")
+    dcur.execute("INSERT INTO t_distinct_agg VALUES (1), (1), (2)")
+    dcur.execute("SELECT SUM(DISTINCT n) AS s_distinct FROM t_distinct_agg")
+    assert dcur.fetchone() == {"S_DISTINCT": 3}
+
+
+def test_numeric_aggs_decimal_precision(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("CREATE TABLE t_dec_agg (d DECIMAL(20, 10))")
+    dcur.execute("INSERT INTO t_dec_agg VALUES (100000000.0000000001), (123456789.9876543209), (0.0000000000)")
+    dcur.execute("SELECT SUM(d) AS s_decimal FROM t_dec_agg")
+    assert dcur.fetchone() == {"S_DECIMAL": Decimal("223456789.9876543210")}
+
+
+def test_numeric_aggs_variant_numeric_string(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("""SELECT SUM(PARSE_JSON('"123"')) AS s_variant""")
+    assert dcur.fetchone() == {"S_VARIANT": 123.0}
+
+
 def test_insert_overwrite(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("CREATE TABLE example (a INT)")
     dcur.execute("INSERT INTO example VALUES (1), (2)")
