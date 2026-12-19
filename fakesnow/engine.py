@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import sys
-import threading
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,16 +13,15 @@ from typing import TYPE_CHECKING, Any, cast
 import duckdb
 import pyarrow as pa
 import snowflake.connector.errors
-from duckdb import DuckDBPyConnection, DuckDBPyRelation
 from sqlglot import Expr, exp
 from sqlglot.errors import ParseError
 
+import fakesnow.backend as backend
 import fakesnow.checks as checks
 import fakesnow.expr as expr
 import fakesnow.info_schema as info_schema
-import fakesnow.macros as macros
 import fakesnow.transforms as transforms
-from fakesnow import logger
+from fakesnow.backend import DuckDBInstance, DuckDBSession, decode_ident, encode_ident
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import parse_one, statement_type_of, syntax_error
 from fakesnow.params import MutableParams
@@ -31,14 +29,12 @@ from fakesnow.session_catalog import SessionCatalog
 from fakesnow.storage import StageStorage
 from fakesnow.transforms import show, stage
 from fakesnow.transforms.merge import operations as merge_operations
-from fakesnow.types import Column, DescribeResult, QueryResult, SnowflakeType, StatementType, UploadSpec
+from fakesnow.types import Column, DescribeResult, Ident, QueryResult, SnowflakeType, StatementType, UploadSpec
 from fakesnow.variables import Variables
 from fakesnow.wire.codec import describe_rows_to_columns
 
 if TYPE_CHECKING:
     import pandas as pd
-
-GLOBAL_DATABASE_NAME = "_fs_global"
 
 _STATUS_COLUMNS: tuple[Column, ...] = (Column("status", SnowflakeType.text()),)
 _INSERT_COLUMNS: tuple[Column, ...] = (Column("number of rows inserted", SnowflakeType.fixed()),)
@@ -86,28 +82,12 @@ class FakeSnow:
 
         self.results_cache: dict[str, QueryResult] = {}
         self.storage = StageStorage()
-        # Connection setup can create shared databases and schemas. Serialize the
-        # existence checks and creation so concurrent connections cannot race.
-        self._connect_lock = threading.Lock()
-        self.duck_conn = duckdb.connect(
-            database=":memory:",
-            config={
-                # Snowflake keeps a transaction active when a statement in it fails, see
-                # https://docs.snowflake.com/en/sql-reference/transactions#failed-statements-within-a-transaction
-                # so like DuckDB 1.x don't abort the transaction on parser, binder or catalog errors.
-                "default_transaction_invalidation_policy": "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE",
-            },
+        self._backend = DuckDBInstance(
+            init_sql=(
+                info_schema.fs_global_creation_sql(),
+                show.fs_global_creation_sql(),
+            )
         )
-
-        # create a "global" database for storing objects which span databases.
-        self.duck_conn.execute(f"ATTACH IF NOT EXISTS ':memory:' AS {GLOBAL_DATABASE_NAME}")
-        # create the info schema extensions, show views, and internal macros
-        self.duck_conn.execute(info_schema.fs_global_creation_sql())
-        self.duck_conn.execute(show.fs_global_creation_sql())
-        self.duck_conn.execute(macros.fs_global_creation_sql())
-
-        # use UTC instead of local time zone for consistent testing
-        self.duck_conn.execute("SET GLOBAL TimeZone = 'UTC'")
 
     def open_session(
         self,
@@ -118,9 +98,9 @@ class FakeSnow:
         autocommit: bool = True,
     ) -> Session:
         """Open an isolated session backed by its own DuckDB cursor."""
-        with self._connect_lock:
+        with self._backend.lock:
             return Session(
-                self.duck_conn.cursor(),
+                self._backend.open_session(),
                 self.results_cache,
                 self.storage,
                 database=database,
@@ -133,7 +113,7 @@ class FakeSnow:
             )
 
     def close(self) -> None:
-        self.duck_conn.close()
+        self._backend.close()
         self.storage.close()
 
 
@@ -142,7 +122,7 @@ class Session:
 
     def __init__(
         self,
-        duck_conn: DuckDBPyConnection,
+        duck: DuckDBSession,
         results_cache: dict[str, QueryResult],
         storage: StageStorage,
         *,
@@ -154,103 +134,61 @@ class Session:
         nop_regexes: list[str] | None = None,
         autocommit: bool = True,
     ) -> None:
-        self._duck_conn = duck_conn
+        self._duck = duck
         self._is_closed = False
-        self._database = database and expr.encode_ident(expr.normalise_ident(database))
-        self._schema = schema and (
-            "_FS_INFORMATION_SCHEMA"
-            if expr.normalise_ident(schema) == "INFORMATION_SCHEMA"
-            else expr.encode_ident(expr.normalise_ident(schema))
-        )
+        # Logical Snowflake names (never PUA-encoded).
+        self._database: str | None = Ident.parse(database).value if database else None
+        self._schema: str | None = Ident.parse(schema).value if schema else None
 
         self.database_set = False
         self.schema_set = False
         self.db_path = Path(db_path) if db_path else None
         self.nop_regexes = nop_regexes
         self.variables = Variables()
-        self.catalog = SessionCatalog(duck_conn)
-        self.table_stages = stage.TableStages(duck_conn, self.catalog)
+        self.catalog = SessionCatalog(duck.raw)
+        self.table_stages = stage.TableStages(duck.raw, self.catalog)
         self.results_cache = results_cache
         self.storage = storage
         self._autocommit = autocommit
         self._in_transaction = False
 
-        # create database if needed
-        if (
-            create_database
-            and self._database
-            and not duck_conn.execute(
-                f"""select * from information_schema.schemata
-                where upper(catalog_name) = '{self._database}'"""
-            ).fetchall()
-        ):
+        if create_database and self._database and not duck.has_database(self._database):
             if self.db_path:
                 if not os.path.isdir(self.db_path):
                     raise NotADirectoryError(f"No such directory: '{self.db_path}'. Please ensure db_path exists.")
-                db_file = f"{self.db_path / self._database}.db"
+                db_file = f"{self.db_path / encode_ident(self._database)}.db"
             else:
                 db_file = ":memory:"
 
-            duck_conn.execute(f"ATTACH DATABASE '{db_file}' AS \"{self._database}\"")
+            duck.attach_database(db_file, self._database)
             self._init_database(self._database)
 
-        # create schema if needed
-        if (
-            create_schema
-            and self._database
-            and self._schema
-            and not duck_conn.execute(
-                f"""select * from information_schema.schemata
-                where upper(catalog_name) = '{self._database}' and upper(schema_name) = '{self._schema}'"""
-            ).fetchall()
-        ):
-            duck_conn.execute(f'CREATE SCHEMA "{self._database}"."{self._schema}"')
+        if create_schema and self._database and self._schema and not duck.has_schema(self._database, self._schema):
+            duck.create_schema(self._database, self._schema)
 
-        # set database and schema if both exist
-        if (
-            self._database
-            and self._schema
-            and duck_conn.execute(
-                f"""select * from information_schema.schemata
-                where upper(catalog_name) = '{self._database}'
-                  and upper(schema_name) = '{self._schema}'
-                  and schema_name != 'main'"""
-            ).fetchall()
-        ):
-            duck_conn.execute(f"SET schema='{self._database}.{self._schema}'")
+        if self._database and self._schema and duck.has_schema(self._database, self._schema, exclude_main=True):
+            duck.set_schema(self._database, self._schema)
             self.database_set = True
             self.schema_set = True
-        elif (
-            self._database
-            and duck_conn.execute(
-                f"""select * from information_schema.schemata
-                where upper(catalog_name) = '{self._database}'"""
-            ).fetchall()
-        ):
-            duck_conn.execute(f"SET schema='{self._database}.main'")
+        elif self._database and duck.has_database(self._database):
+            duck.set_schema(self._database, None)
             self.database_set = True
 
     @property
     def database(self) -> str | None:
-        return expr.decode_ident(self._database) if self._database else None
+        return self._database
 
     @property
     def schema(self) -> str | None:
-        if self._schema == "_FS_INFORMATION_SCHEMA":
-            return "INFORMATION_SCHEMA"
-        return expr.decode_ident(self._schema) if self._schema else None
+        return self._schema
 
     @property
     def autocommit_enabled(self) -> bool:
         return self._autocommit
 
-    @property
-    def _logical_schema(self) -> str | None:
-        return "INFORMATION_SCHEMA" if self._schema == "_FS_INFORMATION_SCHEMA" else self._schema
-
     def set_autocommit(self, mode: bool) -> None:
         if not self._autocommit:
-            self._duck_conn.commit()
+            self._duck.commit()
             self._in_transaction = False
         self._autocommit = mode
 
@@ -265,14 +203,14 @@ class Session:
         return res
 
     def close(self) -> None:
-        self._duck_conn.close()
+        self._duck.close()
         self._is_closed = True
 
     def is_closed(self) -> bool:
         return self._is_closed
 
     def interrupt(self) -> None:
-        self._duck_conn.interrupt()
+        self._duck.interrupt()
 
     def get_result(self, sfqid: str) -> QueryResult | None:
         return self.results_cache.get(sfqid)
@@ -280,23 +218,15 @@ class Session:
     def has_result(self, sfqid: str) -> bool:
         return sfqid in self.results_cache
 
-    def _has_schema(self, database: str, schema: str) -> bool:
-        return bool(
-            self._duck_conn.execute(
-                "SELECT 1 FROM information_schema.schemata WHERE catalog_name = ? AND schema_name = ?",
-                [database, schema],
-            ).fetchone()
-        )
-
-    def _init_database(self, database: str) -> None:
-        if not self._has_schema(database, "_fs_information_schema"):
-            self._duck_conn.execute(f'CREATE SCHEMA "{database}"."PUBLIC"')
-        self._duck_conn.execute(info_schema.per_db_creation_sql(database))
+    def _init_database(self, logical_db: str) -> None:
+        if not self._duck.has_exact_schema(logical_db, "_fs_information_schema"):
+            self._duck.create_schema(logical_db, "PUBLIC")
+        self._duck.execute_raw(info_schema.per_db_creation_sql(encode_ident(logical_db)))
 
     def _reset_schema(self) -> None:
         assert self._database is not None
-        has_public = self._has_schema(self._database, "PUBLIC")
-        self._duck_conn.execute(f"SET schema='{self._database}.{'PUBLIC' if has_public else 'main'}'")
+        has_public = self._duck.has_exact_schema(self._database, "PUBLIC")
+        self._duck.set_schema(self._database, "PUBLIC" if has_public else None)
         self._schema = "PUBLIC" if has_public else None
         self.schema_set = has_public
 
@@ -487,13 +417,13 @@ class Session:
     def insert_dataframe(self, table_sql: str, escaped_cols: str, df: pd.DataFrame) -> int:
         """Register a DataFrame on this session's DuckDB connection and insert it into table_sql."""
         df_view = f"_FS_DF_{uuid.uuid4().hex.upper()}"
-        self._duck_conn.register(df_view, df)
+        self._duck.register_df(df_view, df)
         try:
             outcome = self.execute(f"INSERT INTO {table_sql}({escaped_cols}) SELECT * FROM temp.main.{df_view}")
             assert isinstance(outcome, QueryResult)
             return outcome.rowcount
         finally:
-            self._duck_conn.unregister(df_view)
+            self._duck.unregister_df(df_view)
 
     def _cache(self, result: QueryResult) -> QueryResult:
         self.results_cache[result.sfqid] = result
@@ -518,6 +448,7 @@ class Session:
             )
 
     def _transform(self, expression: Expr, params: MutableParams | None) -> Expr:
+        enc_db = encode_ident(self._database) if self._database else None
         return (
             expression.transform(lambda e: transforms.identifier(e, params), copy=False)
             .transform(transforms.upper_case_unquoted_identifiers, copy=False)
@@ -525,7 +456,7 @@ class Session:
             .transform(transforms.update_variables, variables=self.variables, copy=False)
             .transform(transforms.current_version, copy=False)
             .transform(transforms.current_database_schema, copy=False)
-            .transform(transforms.set_schema, current_database=self._database, copy=False)
+            .transform(transforms.set_schema, current_database=enc_db, copy=False)
             .transform(transforms.create_database, db_path=self.db_path, copy=False)
             .transform(transforms.extract_comment_on_columns, copy=False)
             .transform(transforms.information_schema_fs, copy=False)
@@ -581,10 +512,10 @@ class Session:
             .transform(lambda e: transforms.show_columns(e, self.database, self.schema), copy=False)
             .transform(lambda e: transforms.show_stages(e, self.database, self.schema), copy=False)
             .transform(lambda e: transforms.show_sequences(e, self.database, self.schema), copy=False)
-            .transform(lambda e: transforms.show_indexes(e, self.database, self._duck_conn), copy=False)
-            .transform(lambda e: transforms.show_keys(e, self._database, kind="PRIMARY"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, self._database, kind="UNIQUE"), copy=False)
-            .transform(lambda e: transforms.show_keys(e, self._database, kind="FOREIGN"), copy=False)
+            .transform(lambda e: transforms.show_indexes(e, self.database, self._duck.raw), copy=False)
+            .transform(lambda e: transforms.show_keys(e, enc_db, kind="PRIMARY"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, enc_db, kind="UNIQUE"), copy=False)
+            .transform(lambda e: transforms.show_keys(e, enc_db, kind="FOREIGN"), copy=False)
             .transform(transforms.show_users, copy=False)
             .transform(transforms.create_user, copy=False)
             .transform(transforms.haversine, copy=False)
@@ -678,11 +609,13 @@ class Session:
             or bool(transformed.args.get("col_comments"))
         )
         if is_ddl and (self._in_transaction or not self._autocommit):
-            self._duck_conn.commit()
+            self._duck.commit()
             self._in_transaction = False
 
-        bound = self.catalog.prepare(transformed, self._database, self._logical_schema)
-        transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck_conn), copy=False)
+        enc_db = encode_ident(self._database) if self._database else None
+        enc_schema = encode_ident(self._schema) if self._schema else None
+        bound = self.catalog.prepare(transformed, enc_db, enc_schema)
+        transformed = bound.expression.transform(lambda e: transforms.create_table_as(e, self._duck.raw), copy=False)
         cmd = expr.key_command(transformed)
 
         sql = transformed.sql(dialect="duckdb")
@@ -703,19 +636,20 @@ class Session:
             and not transformed.args.get("create_file_format_name")
             and not self._in_transaction
         ):
-            self._duck_conn.begin()
+            self._duck.begin()
             self._in_transaction = True
 
         affected_count = None
         result: pa.Table | None = None
         columns: tuple[Column, ...] | None = None
+        is_use_op = bool(transformed.args.get("set_schema") or transformed.args.get("set_database"))
         try:
             if isinstance(transformed, exp.Copy):
                 assert bound.target is not None
                 synthetic_result = copy_into(
-                    self._duck_conn,
-                    self._database,
-                    self._logical_schema,
+                    self._duck.raw,
+                    enc_db,
+                    enc_schema,
                     transformed,
                     self.table_stages,
                     self.catalog,
@@ -724,47 +658,11 @@ class Session:
                     params,
                 )
             elif transformed.args.get("create_file_format_name"):
-                logger.log_sql(sql, params)
-                with self._duck_conn.cursor() as metadata_conn:
-                    (affected_count,) = metadata_conn.execute(sql, params).fetchall()[0]
+                (affected_count,) = self._duck.execute_meta(sql, params)[0]
             else:
-                logger.log_sql(sql, params)
-                relation = self._duck_conn.sql(sql, params=params)
-                if relation is not None:
-                    result, columns = _materialize_relation(relation)
-        except duckdb.BinderException as e:
-            msg = expr.decode_ident(e.args[0])
-            if "Duplicate struct entry name" in msg or "Duplicate named argument" in msg:
-                errno, sqlstate = 100103, "22000"
-            elif "duplicate alias" in msg:
-                errno, sqlstate = 2027, "42601"
-            elif (
-                ("Referenced column" in msg and "not found" in msg)
-                or "does not have a column with name" in msg
-                or "Referenced update column" in msg
-            ):
-                errno, sqlstate = 904, "42000"
-            elif "Referenced table" in msg and "not found" in msg:
-                has_qualified_star = any(
-                    isinstance(c.this, exp.Star) and c.table for c in transformed.find_all(exp.Column)
-                )
-                errno, sqlstate = (2001, "02000") if has_qualified_star else (904, "42000")
-            elif "does not exist on left side of join" in msg or "does not exist on right side of join" in msg:
-                errno, sqlstate = 2004, "42601"
-            else:
-                errno, sqlstate = 2043, "02000"
-            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate) from e
-        except duckdb.ResourceInUseException as e:
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=expr.decode_ident(e.args[0]), errno=2002, sqlstate="42710"
-            ) from e
-        except duckdb.CatalogException as e:
-            msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
-            if transformed.args.get("set_schema") or transformed.args.get("set_database"):
-                errno, sqlstate = 2043, "02000"
-            else:
-                errno, sqlstate = 2003, "42S02"
-            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate) from e
+                mat = self._duck.execute_relation(sql, params, transformed=transformed, is_use_op=is_use_op)
+                if mat is not None:
+                    result, columns = mat
         except duckdb.TransactionException as e:
             if "cannot rollback - no transaction is active" in str(
                 e
@@ -772,24 +670,10 @@ class Session:
                 synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
             else:
                 raise e
-        except duckdb.ConnectionException as e:
-            raise snowflake.connector.errors.DatabaseError(msg=e.args[0], errno=250002, sqlstate="08003") from e
-        except duckdb.ParserException as e:
-            raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=1003, sqlstate="42000") from e
-        except duckdb.ConversionException as e:
-            msg = cast(str, e.args[0]).split("\n")[0]
-            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=100035, sqlstate="22007") from e
-        except duckdb.ConstraintException as e:
-            msg = expr.decode_ident(cast(str, e.args[0]).split("\n")[0])
-            if "NOT NULL constraint failed" in msg:
-                raise snowflake.connector.errors.IntegrityError(msg=msg, errno=100072, sqlstate="22000") from e
-            if "violates primary key constraint" in msg:
-                errno = 200001
-            elif "violates unique constraint" in msg:
-                errno = 200006
-            else:
-                errno = 100000
-            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate="22000") from e
+        except Exception as e:
+            if translated := backend.translate_duckdb_error(e, transformed=transformed, is_use_op=is_use_op):
+                raise translated from e
+            raise
 
         if isinstance(transformed, exp.Transaction):
             self._in_transaction = True
@@ -799,14 +683,14 @@ class Session:
         bound.commit(in_transaction=self._in_transaction)
 
         if set_database := transformed.args.get("set_database"):
-            self._database = set_database
+            self._database = decode_ident(set_database)
             self.database_set = True
             if not transformed.args.get("set_schema"):
                 self._reset_schema()
             synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
         if set_schema := transformed.args.get("set_schema"):
-            self._schema = set_schema
+            self._schema = "INFORMATION_SCHEMA" if set_schema == "_FS_INFORMATION_SCHEMA" else decode_ident(set_schema)
             self.schema_set = True
             synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
@@ -814,9 +698,10 @@ class Session:
             self.set_autocommit(set_autocommit)
 
         elif create_db_name := transformed.args.get("create_db_name"):
-            self._init_database(create_db_name)
+            logical_db = decode_ident(create_db_name)
+            self._init_database(logical_db)
             synthetic_result = QueryResult.status(
-                f"Database {expr.decode_ident(create_db_name)} successfully created.",
+                f"Database {logical_db} successfully created.",
                 statement_type=statement_type,
                 transformed=transformed,
             )
@@ -895,18 +780,18 @@ class Session:
             synthetic_result = QueryResult.status(statement_type=statement_type, transformed=transformed)
 
         elif cmd in {"DESCRIBE TABLE", "DESCRIBE VIEW"}:
-            result_sql = self.catalog.describe_sql(bound, self._database, self._logical_schema)
+            result_sql = self.catalog.describe_sql(bound, enc_db, enc_schema)
 
         elif eid := transformed.find(exp.Identifier, bfs=False):
             raw_ident = bound.target.table if bound.target is not None else eid.name
-            ident = expr.decode_ident(raw_ident)
+            ident = decode_ident(raw_ident)
             if cmd == "CREATE SCHEMA" and ident:
                 table = transformed.find(exp.Table)
                 assert table and table.db
-                database = table.catalog or self._database
+                database = decode_ident(table.catalog) if table.catalog else self._database
                 assert database
-                schema = table.db
-                self._duck_conn.execute(f"SET schema='{database}.{schema}'")
+                schema = decode_ident(table.db)
+                self._duck.set_schema(database, schema)
                 self._database = database
                 self.database_set = True
                 self._schema = schema
@@ -938,7 +823,7 @@ class Session:
                     f"{ident} successfully dropped.", statement_type=statement_type, transformed=transformed
                 )
 
-                if cmd == "DROP DATABASE" and raw_ident == self._database:
+                if cmd == "DROP DATABASE" and ident == self._database:
                     self._database = None
                     self._schema = None
                     self.database_set = False
@@ -947,7 +832,8 @@ class Session:
                 elif cmd == "DROP SCHEMA" and self.schema_set:
                     table = transformed.find(exp.Table)
                     assert table and table.db
-                    if (table.catalog or self._database) == self._database and table.db == self._logical_schema:
+                    dropped_db = decode_ident(table.catalog) if table.catalog else self._database
+                    if dropped_db == self._database and decode_ident(table.db) == self._schema:
                         self._reset_schema()
         elif (
             cmd == "CREATE"
@@ -965,10 +851,9 @@ class Session:
             return self._cache(synthetic_result)
 
         if result_sql:
-            logger.log_sql(result_sql)
-            relation = self._duck_conn.sql(result_sql)
-            assert relation is not None
-            result, columns = _materialize_relation(relation)
+            mat = self._duck.execute_relation(result_sql)
+            assert mat is not None
+            result, columns = mat
 
         assert result is not None and columns is not None
         if transformed.args.get("merge_counts"):
@@ -985,18 +870,6 @@ class Session:
                 is_put=bool(transformed.args.get("put_stage_data")),
             )
         )
-
-
-def _materialize_relation(relation: DuckDBPyRelation) -> tuple[pa.Table, tuple[Column, ...]]:
-    decoded_names = [expr.decode_ident(col) for col in relation.columns]
-    columns = tuple(
-        Column(name, SnowflakeType.from_duckdb(str(type_)))
-        for name, type_ in zip(decoded_names, relation.types, strict=True)
-    )
-    table = relation.to_arrow_table()
-    if decoded_names != table.column_names:
-        table = table.rename_columns(decoded_names)
-    return table, columns
 
 
 def _affected_count(table: pa.Table | None) -> int:

@@ -16,7 +16,7 @@ import pyarrow.compute as pc
 from snowflake.connector.constants import FIELD_ID_TO_NAME
 from snowflake.connector.cursor import ResultMetadata
 
-from fakesnow.expr import decode_ident
+from fakesnow.backend import decode_ident
 from fakesnow.types import Column, SnowflakeType, TypeKind
 
 _TYPE_CODE_BY_NAME = {name.lower(): code for code, name in FIELD_ID_TO_NAME.items()}

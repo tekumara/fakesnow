@@ -13,9 +13,9 @@ import snowflake.connector.errors
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
+import fakesnow.backend as backend
 import fakesnow.transforms.stage as stage
-from fakesnow import logger
-from fakesnow.expr import decode_ident, encode_ident
+from fakesnow.backend import decode_ident, encode_ident
 from fakesnow.params import MutableParams, pop_qmark_param
 from fakesnow.session_catalog import LoadHistoryRecord
 from fakesnow.storage import StageStorage, is_table_stage
@@ -119,7 +119,7 @@ def copy_into(
                 first_error_message = "File was loaded before."
             else:
                 sql = i.sql(dialect="duckdb")
-                logger.log_sql(sql, params)
+                backend.log_sql(sql, params)
                 duck_conn.execute(sql, params)
                 (affected_count,) = duck_conn.fetchall()[0]
                 status = "LOADED"
@@ -384,7 +384,7 @@ def _source_glob(source: str, duck_conn: DuckDBPyConnection, storage: StageStora
         scheme, _netloc, _path, _params, _query, _fragment = urlparse(source)
         glob = f"{source}/*" if scheme == "file" else f"{source}*"
         sql = f"SELECT file FROM glob('{glob}')"
-    logger.log_sql(sql)
+    backend.log_sql(sql)
     result = duck_conn.execute(sql).fetchall()
     return [r[0] for r in result]
 
