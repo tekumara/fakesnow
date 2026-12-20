@@ -1,17 +1,22 @@
-"""DuckDB-backed persistence and catalog queries for permanent and temporary table metadata."""
+"""DuckDB-backed persistence and catalog queries for tables, stages, file formats, and users."""
 
 from __future__ import annotations
 
+import datetime
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, cast
 
 import duckdb
+import snowflake.connector.errors
 from duckdb import DuckDBPyConnection
 from sqlglot import exp
 
-from fakesnow import info_schema
-from fakesnow.expr import decode_ident, sql_decode
+from fakesnow.backend import decode_ident, encode_ident, sql_decode
+from fakesnow.catalog.views import columns_projection_sql, tables_projection_sql
+from fakesnow.storage import StageStorage, is_table_stage
+from fakesnow.types import Ident
 
 TEMP_CATALOG = "temp"
 TEMP_SCHEMA = "main"
@@ -25,6 +30,19 @@ TEMP_INFO_COLUMNS_VIEW = "_fs_temp_info_columns"
 TEMP_INFO_LOAD_HISTORY_VIEW = "_fs_temp_info_load_history"
 # Snowflake's maximum VARCHAR byte size is 128 MiB; UTF-8 characters use up to 4 bytes.
 MAX_VARCHAR_OCTET_LENGTH = 134217728
+
+# Defaults for the CSV format options handle_csv (fakesnow/copy_into.py) understands.
+CSV_DEFAULT_OPTIONS: dict[str, Any] = {
+    "FIELD_DELIMITER": ",",
+    "SKIP_HEADER": 0,
+    # Snowflake's real default is \, but DuckDB can't replicate escaping unenclosed
+    # fields, so handle_csv only accepts NONE. Report the value fakesnow honors.
+    "ESCAPE_UNENCLOSED_FIELD": "NONE",
+    "FIELD_OPTIONALLY_ENCLOSED_BY": "NONE",
+    "NULL_IF": ["\\N"],
+    "COMPRESSION": "AUTO",
+    "EMPTY_FIELD_AS_NULL": True,
+}
 
 LogicalName = tuple[str, str, str]
 RelationKind = Literal["TABLE", "VIEW"]
@@ -90,7 +108,7 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HIS
 CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_TABLES_VIEW} AS
 SELECT
 {
-    info_schema.tables_projection_sql(
+    tables_projection_sql(
         table_catalog="r.database_name",
         table_schema="r.schema_name",
         table_name="r.table_name",
@@ -111,7 +129,7 @@ JOIN duckdb_schemas() s
 CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW} AS
 SELECT
 {
-    info_schema.columns_projection_sql(
+    columns_projection_sql(
         table_catalog="r.database_name",
         table_schema="r.schema_name",
         table_name="r.table_name",
@@ -188,7 +206,7 @@ class LoadHistoryRecord(NamedTuple):
 
 @dataclass(frozen=True)
 class PermanentTable:
-    """Resolved permanent table identity."""
+    """Resolved permanent table identity (database/schema/table stored in DuckDB encoded form)."""
 
     database: str
     schema: str
@@ -238,8 +256,41 @@ class TempTable:
 ResolvedTable = PermanentTable | TempTable
 
 
+def stage_not_found_error(fqname: str) -> snowflake.connector.errors.ProgrammingError:
+    """Build a missing-stage error using Snowflake's table-stage identifier quoting."""
+    namespace, _, stage_name = fqname.rpartition(".")
+    if is_table_stage(stage_name):
+        fqname = f"{namespace}.{exp.to_identifier(stage_name, quoted=True).sql(dialect='snowflake')}"
+    return snowflake.connector.errors.ProgrammingError(
+        msg=f"SQL compilation error:\nStage '{fqname}' does not exist or not authorized.",
+        errno=2003,
+        sqlstate="02000",
+    )
+
+
+def _normalise_stage_part(part: str) -> str:
+    if is_table_stage(part):
+        return f"%{Ident.parse(part[1:]).value}"
+    return Ident.parse(part).value
+
+
+def parts_from_var(var: str, current_database: str | None, current_schema: str | None) -> tuple[str, str, str]:
+    """Parse a 1-, 2-, or 3-part stage/file-format name into logical (database, schema, name)."""
+    parts = var.split(".")
+    if len(parts) == 3:
+        return Ident.parse(parts[0]).value, Ident.parse(parts[1]).value, _normalise_stage_part(parts[2])
+    if len(parts) == 2:
+        assert current_database, "Current database must be set when stage name is not fully qualified"
+        return current_database, Ident.parse(parts[0]).value, _normalise_stage_part(parts[1])
+    if len(parts) == 1:
+        assert current_database, "Current database must be set when stage name is not fully qualified"
+        assert current_schema, "Current schema must be set when stage name is not fully qualified"
+        return current_database, current_schema, _normalise_stage_part(parts[0])
+    raise ValueError(f"Invalid stage name: {var}")
+
+
 class TableMetadataStore:
-    """Owns DuckDB metadata tables, overlay views, comments, text lengths, and load history."""
+    """Owns DuckDB metadata tables, overlay views, comments, text lengths, load history, stages, formats, and users."""
 
     def __init__(self, duck_conn: DuckDBPyConnection) -> None:
         self._duck_conn = duck_conn
@@ -303,6 +354,20 @@ class TableMetadataStore:
             LIMIT 1
             """,
             [database, schema, table, database, schema, table],
+        ).fetchall()
+        return bool(rows)
+
+    def permanent_table_exists_exact(self, logical_db: str, logical_schema: str, logical_table: str) -> bool:
+        rows = self._duck_conn.execute(
+            """
+            SELECT 1 FROM duckdb_tables()
+            WHERE NOT temporary
+              AND database_name = ?
+              AND schema_name = ?
+              AND table_name = ?
+            LIMIT 1
+            """,
+            [encode_ident(logical_db), encode_ident(logical_schema), encode_ident(logical_table)],
         ).fetchall()
         return bool(rows)
 
@@ -622,3 +687,166 @@ class TableMetadataStore:
             # Never interfere with an active or aborted transaction; stale rows are already
             # hidden from reads and views by the duckdb_schemas() OID join.
             pass
+
+    # --- Stages, File Formats, Users ---
+
+    def create_stage(
+        self,
+        *,
+        database: str,
+        schema: str,
+        name: str,
+        url: str,
+        is_temp: bool,
+        replace: bool,
+        if_not_exists: bool,
+        storage: StageStorage,
+    ) -> str:
+        """Register a named stage and return the Snowflake status message."""
+        exists = bool(
+            self._duck_conn.execute(
+                """
+                SELECT 1 FROM _fs_global._fs_information_schema._fs_stages
+                WHERE name = ? AND database_name = ? AND schema_name = ?
+                LIMIT 1
+                """,
+                [name, database, schema],
+            ).fetchall()
+        )
+        if exists and not replace:
+            if if_not_exists:
+                return f"{name} already exists, statement succeeded."
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nObject '{name}' already exists.",
+                errno=2002,
+                sqlstate="42710",
+            )
+
+        fqname = f"{database}.{schema}.{name}"
+        if replace:
+            storage.delete_stage(fqname)
+
+        now = datetime.datetime.now(datetime.UTC).isoformat()
+        cloud = "AWS" if url.startswith("s3://") else None
+        stage_type = ("EXTERNAL" if url else "INTERNAL") + (" TEMPORARY" if is_temp else "")
+        self._duck_conn.execute(
+            f"""
+            INSERT {"OR REPLACE" if replace else ""} INTO _fs_global._fs_information_schema._fs_stages
+            (created_on, name, database_name, schema_name, url, has_credentials, has_encryption_key, owner,
+             comment, region, type, cloud, notification_channel, storage_integration, endpoint, owner_role_type,
+             directory_enabled)
+            VALUES (?, ?, ?, ?, ?, 'N', 'N', 'SYSADMIN', '', NULL, ?, ?, NULL, NULL, NULL, 'ROLE', 'N')
+            """,
+            [now, name, database, schema, url, stage_type, cloud],
+        )
+        return f"Stage area {name} successfully created."
+
+    def lookup_named_stage_url(self, database: str, schema: str, name: str) -> str | None:
+        """Return the URL ('' for internal) of a named stage, or None if not found."""
+        rows = self._duck_conn.execute(
+            """
+            SELECT url FROM _fs_global._fs_information_schema._fs_stages
+            WHERE database_name = ? AND schema_name = ? AND name = ?
+            LIMIT 1
+            """,
+            [database, schema, name],
+        ).fetchall()
+        return str(rows[0][0]) if rows else None
+
+    def create_file_format(
+        self,
+        *,
+        database: str,
+        schema: str,
+        name: str,
+        format_type: str,
+        options: dict[str, Any],
+        comment: str,
+        replace: bool,
+        if_not_exists: bool,
+    ) -> str:
+        """Register a named file format on a separate metadata cursor (outside caller's DML transaction)."""
+        with self._duck_conn.cursor() as meta_conn:
+            exists = bool(
+                meta_conn.execute(
+                    """
+                    SELECT 1 FROM _fs_global._fs_information_schema._fs_file_formats
+                    WHERE name = ? AND database_name = ? AND schema_name = ?
+                    LIMIT 1
+                    """,
+                    [name, database, schema],
+                ).fetchall()
+            )
+            if exists and not replace:
+                if if_not_exists:
+                    return f"{name} already exists, statement succeeded."
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=f"SQL compilation error:\nObject '{name}' already exists.",
+                    errno=2002,
+                    sqlstate="42710",
+                )
+
+            now = datetime.datetime.now(datetime.UTC).isoformat()
+            meta_conn.execute(
+                f"""
+                INSERT {"OR REPLACE" if replace else ""} INTO _fs_global._fs_information_schema._fs_file_formats
+                (created_on, name, database_name, schema_name, type, options, comment)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [now, name, database, schema, format_type, json.dumps(options), comment],
+            )
+        return f"File format {name} successfully created."
+
+    def lookup_file_format(
+        self,
+        name: str,
+        current_database: str | None,
+        current_schema: str | None,
+    ) -> dict[str, Any]:
+        """Return the named format's options for COPY, raising if it does not exist."""
+        database_name, schema_name, format_name = parts_from_var(name, current_database, current_schema)
+        rows = self._duck_conn.execute(
+            """
+            SELECT options FROM _fs_global._fs_information_schema._fs_file_formats
+            WHERE database_name = ? AND schema_name = ? AND name = ?
+            """,
+            [database_name, schema_name, format_name],
+        ).fetchall()
+        if rows:
+            return cast(dict[str, Any], json.loads(rows[0][0]))
+
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=f"SQL compilation error:\nFile format '{format_name}' does not exist or not authorized.",
+            errno=2003,
+            sqlstate="02000",
+        )
+
+    def create_user(self, name: str) -> str:
+        """Insert a user row into _fs_users and return the Snowflake status message."""
+        self._duck_conn.execute(
+            """
+            INSERT INTO _fs_global._fs_information_schema._fs_users (name, created_on)
+            VALUES (?, CURRENT_TIMESTAMP)
+            """,
+            [name],
+        )
+        return f"User {name} successfully created."
+
+    def show_database_exists(self, logical_db: str) -> bool:
+        with self._duck_conn.cursor() as cur:
+            return bool(
+                cur.execute(
+                    "SELECT 1 FROM _fs_global._fs_information_schema._fs_show_databases WHERE name = ? LIMIT 1",
+                    [logical_db],
+                ).fetchone()
+            )
+
+    def show_schema_exists(self, logical_db: str, logical_schema: str) -> bool:
+        with self._duck_conn.cursor() as cur:
+            return bool(
+                cur.execute(
+                    "SELECT 1 FROM _fs_global._fs_information_schema._fs_show_schemas "
+                    "WHERE database_name = ? AND name = ? LIMIT 1",
+                    [logical_db, logical_schema],
+                ).fetchone()
+            )

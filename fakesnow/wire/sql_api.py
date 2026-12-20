@@ -19,11 +19,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from fakesnow.converter import from_binding
 from fakesnow.dialect import parse
-from fakesnow.fakes import FakeSnowflakeConnection
-from fakesnow.instance import FakeSnow
-from fakesnow.json_rows import to_json_rows
+from fakesnow.engine import FakeSnow, Session
+from fakesnow.types import QueryResult
+from fakesnow.wire.codec import columns_to_sql_api_rowtype, from_binding, to_json_rows
 
 logger = logging.getLogger("fakesnow.sql_api")
 
@@ -41,7 +40,7 @@ class Statement:
     task: asyncio.Task[None] | None = None
     response: dict[str, Any] | None = None
     status_code: int = 202
-    connection: FakeSnowflakeConnection | None = None
+    session: Session | None = None
     cancelled: bool = False
     timed_out: bool = False
 
@@ -61,8 +60,8 @@ class Statement:
 
     def interrupt(self) -> None:
         self.cancelled = True
-        if connection := self.connection:
-            connection._duck_conn.interrupt()  # noqa: SLF001
+        if session := self.session:
+            session.interrupt()
 
 
 class SqlApi:
@@ -75,6 +74,18 @@ class SqlApi:
             Route("/api/v2/statements/{handle}", self.get, methods=["GET"]),
             Route("/api/v2/statements/{handle}/cancel", self.cancel, methods=["POST"]),
         ]
+
+    async def close(self) -> None:
+        """Cancel and await all running SQL API tasks before shutting down FakeSnow."""
+        tasks: list[asyncio.Task[None]] = []
+        for statement in list(self.statements.values()):
+            if statement.task is not None and not statement.task.done():
+                statement.interrupt()
+                tasks.append(statement.task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.statements.clear()
+        self.requests.clear()
 
     @staticmethod
     def _authorize(request: Request) -> JSONResponse | None:
@@ -148,8 +159,6 @@ class SqlApi:
             await asyncio.wait_for(asyncio.shield(statement.task), timeout=SYNC_WAIT_SECONDS)
         except TimeoutError:
             return JSONResponse(statement.status("333334", "Statement is still running."), status_code=202)
-        # Snowflake reports a timeout on the synchronous submit as 408; polling
-        # the same failed statement instead returns 422.
         if statement.timed_out:
             return JSONResponse(statement.response, status_code=408)
         return self._result(statement, 0)
@@ -231,33 +240,25 @@ class SqlApi:
             )
         if statement.cancelled:
             return {}
-        # Snowflake creates a new session per submission, even when the same bearer token is reused.
-        connection = self.fs.connect(body.get("database"), body.get("schema"))
+        session = self.fs.open_session(body.get("database"), body.get("schema"))
         try:
             if statement.cancelled:
                 return {}
-            statement.connection = connection
-            cursor = connection.cursor()
-            cursor.execute(body["statement"], binding_params=bindings, server=True)
-            sfqid = cursor.sfqid
-            assert sfqid
-            result = connection.results_cache[sfqid]
-            rowtype = result.rowtype()
-            rows = to_json_rows(result.table, rowtype, nullable)
+            statement.session = session
+            result = session.execute_parsed(expressions[0], bindings)
+            if not isinstance(result, QueryResult):
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="PUT is not supported via the SQL API.",
+                    errno=1003,
+                    sqlstate="0A000",
+                )
+            rows = to_json_rows(result.table, result.columns, nullable)
             partitions = [rows[i : i + PARTITION_ROWS] for i in range(0, len(rows), PARTITION_ROWS)] or [[]]
             partition_info = [{"rowCount": len(part), "uncompressedSize": 0} for part in partitions]
             metadata = {
                 "format": "jsonv2",
                 "numRows": len(rows),
-                "rowType": [
-                    {
-                        "name": column["name"],
-                        "type": column["type"],
-                        "nullable": column["nullable"],
-                        **{key: column[key] for key in ("length", "precision", "scale") if column[key] is not None},
-                    }
-                    for column in rowtype
-                ],
+                "rowType": columns_to_sql_api_rowtype(result.columns),
                 "partitionInfo": partition_info,
             }
             status = statement.status("090001", "Statement executed successfully.")
@@ -266,8 +267,6 @@ class SqlApi:
             response = status | {"resultSetMetaData": metadata, "data": partitions[0]}
             for i, part in enumerate(partitions[1:], 1):
                 partition_info[i]["uncompressedSize"] = len(_json_bytes(status | {"data": part}))
-            # The first response includes its own size in the metadata. Iterate until
-            # the number of digits stabilizes so it describes the response on the wire.
             while True:
                 size = len(_json_bytes(response))
                 if partition_info[0]["uncompressedSize"] == size:
@@ -275,8 +274,8 @@ class SqlApi:
                 partition_info[0]["uncompressedSize"] = size
             return response | {"_partitions": partitions}
         finally:
-            statement.connection = None
-            connection.close()
+            statement.session = None
+            session.close()
 
     async def get(self, request: Request) -> Response:
         if error := self._authorize(request):

@@ -5,369 +5,6 @@ import datetime
 
 import pytest
 import snowflake.connector
-import sqlglot
-
-from fakesnow import transforms
-from tests.utils import strip
-
-
-def test_transform_merge() -> None:
-    assert [
-        e.sql(dialect="duckdb")
-        for e in transforms.merge(
-            sqlglot.parse_one(
-                """
-                MERGE INTO t1 USING t2 ON t1.t1Key = t2.t2Key
-                    WHEN MATCHED AND t2.marked = 1 THEN DELETE
-                    WHEN MATCHED AND t2.isNewStatus = 1 THEN UPDATE SET t1.val = t2.newVal, status = 'new'
-                    WHEN MATCHED THEN UPDATE SET val = t2.newVal
-                    WHEN NOT MATCHED THEN INSERT (t1Key, val, status) VALUES (t2.t2Key, 'newVal', t2.newStatus);
-                """
-            )
-        )
-    ] == [
-        strip("""
-            CREATE OR REPLACE TEMPORARY TABLE merge_candidates AS
-            SELECT t2.newStatus, t2.newVal, t2.t2Key,
-                CASE
-                    WHEN t1.t1Key = t2.t2Key AND t2.marked = 1 THEN 0
-                    WHEN t1.t1Key = t2.t2Key AND t2.isNewStatus = 1 THEN 1
-                    WHEN t1.t1Key = t2.t2Key THEN 2
-                    WHEN t1.rowid IS NULL THEN 3
-                    ELSE NULL
-                END AS MERGE_OP
-                FROM t1
-            FULL OUTER JOIN t2 ON t1.t1Key = t2.t2Key
-            WHERE NOT MERGE_OP IS NULL"""),
-        strip("""
-            DELETE FROM t1
-            USING merge_candidates AS t2
-            WHERE t1.t1Key = t2.t2Key
-            AND t2.merge_op = 0"""),
-        strip("""
-            UPDATE t1
-            SET val = t2.newVal, status = 'new'
-            FROM merge_candidates AS t2
-            WHERE t1.t1Key = t2.t2Key
-            AND t2.merge_op = 1"""),
-        strip("""
-            UPDATE t1
-            SET val = t2.newVal
-            FROM merge_candidates AS t2
-            WHERE t1.t1Key = t2.t2Key
-            AND t2.merge_op = 2"""),
-        strip("""
-            INSERT INTO t1 (t1Key, val, status)
-            SELECT t2.t2Key, 'newVal', t2.newStatus
-            FROM merge_candidates AS t2
-            WHERE t2.merge_op = 3"""),
-        strip("""
-            SELECT
-              COALESCE(COUNT_IF(merge_op IN (3)), 0) AS "number of rows inserted",
-              COALESCE(COUNT_IF(merge_op IN (1, 2)), 0) AS "number of rows updated",
-              COALESCE(COUNT_IF(merge_op IN (0)), 0) AS "number of rows deleted"
-            FROM merge_candidates"""),
-    ]
-
-
-def test_transform_merge_table_alias_target() -> None:
-    assert [
-        e.sql(dialect="duckdb")
-        for e in transforms.merge(
-            sqlglot.parse_one(
-                """
-                MERGE INTO table1 as t1 USING t2 ON t1.t1Key = t2.t2Key
-                    WHEN MATCHED AND t2.marked = 1 THEN DELETE
-                    WHEN MATCHED AND t2.isNewStatus = 1 THEN UPDATE SET t1.val = t2.newVal, status = 'new'
-                    WHEN MATCHED THEN UPDATE SET val = t2.newVal
-                    WHEN NOT MATCHED THEN INSERT (t1Key, val, status) VALUES (t2.t2Key, 'newVal', t2.newStatus);
-                """
-            )
-        )
-    ] == [
-        strip("""
-            CREATE OR REPLACE TEMPORARY TABLE merge_candidates AS
-            SELECT t2.newStatus, t2.newVal, t2.t2Key,
-                CASE
-                    WHEN t1.t1Key = t2.t2Key AND t2.marked = 1 THEN 0
-                    WHEN t1.t1Key = t2.t2Key AND t2.isNewStatus = 1 THEN 1
-                    WHEN t1.t1Key = t2.t2Key THEN 2
-                    WHEN t1.rowid IS NULL THEN 3
-                    ELSE NULL
-                END AS MERGE_OP
-                FROM table1 AS t1
-            FULL OUTER JOIN t2 ON t1.t1Key = t2.t2Key
-            WHERE NOT MERGE_OP IS NULL"""),
-        strip("""
-            DELETE FROM table1 AS t1
-            USING merge_candidates AS t2
-            WHERE t1.t1Key = t2.t2Key
-            AND t2.merge_op = 0"""),
-        strip("""
-            UPDATE table1 AS t1
-            SET val = t2.newVal, status = 'new'
-            FROM merge_candidates AS t2
-            WHERE t1.t1Key = t2.t2Key
-            AND t2.merge_op = 1"""),
-        strip("""
-            UPDATE table1 AS t1
-            SET val = t2.newVal
-            FROM merge_candidates AS t2
-            WHERE t1.t1Key = t2.t2Key
-            AND t2.merge_op = 2"""),
-        strip("""
-            INSERT INTO table1 AS t1 (t1Key, val, status)
-            SELECT t2.t2Key, 'newVal', t2.newStatus
-            FROM merge_candidates AS t2
-            WHERE t2.merge_op = 3"""),
-        strip("""
-            SELECT
-              COALESCE(COUNT_IF(merge_op IN (3)), 0) AS "number of rows inserted",
-              COALESCE(COUNT_IF(merge_op IN (1, 2)), 0) AS "number of rows updated",
-              COALESCE(COUNT_IF(merge_op IN (0)), 0) AS "number of rows deleted"
-            FROM merge_candidates"""),
-    ]
-
-
-def test_transform_merge_table_alias_source() -> None:
-    assert [
-        e.sql(dialect="duckdb")
-        for e in transforms.merge(
-            sqlglot.parse_one(
-                """
-                MERGE INTO t1 USING table2 as t2 ON t1.t1Key = t2.t2Key
-                    WHEN MATCHED AND t2.marked = 1 THEN DELETE
-                    WHEN MATCHED AND t2.isNewStatus = 1 THEN UPDATE SET t1.val = t2.newVal, status = 'new'
-                    WHEN MATCHED THEN UPDATE SET val = t2.newVal
-                    WHEN NOT MATCHED THEN INSERT (t1Key, val, status) VALUES (t2.t2Key, 'newVal', t2.newStatus);
-                """
-            )
-        )
-    ] == [
-        strip("""
-            CREATE OR REPLACE TEMPORARY TABLE merge_candidates AS
-            SELECT t2.newStatus, t2.newVal, t2.t2Key,
-                CASE
-                    WHEN t1.t1Key = t2.t2Key AND t2.marked = 1 THEN 0
-                    WHEN t1.t1Key = t2.t2Key AND t2.isNewStatus = 1 THEN 1
-                    WHEN t1.t1Key = t2.t2Key THEN 2
-                    WHEN t1.rowid IS NULL THEN 3
-                    ELSE NULL
-                END AS MERGE_OP
-                FROM t1
-            FULL OUTER JOIN table2 AS t2 ON t1.t1Key = t2.t2Key
-            WHERE NOT MERGE_OP IS NULL"""),
-        strip("""
-            DELETE FROM t1
-            USING merge_candidates AS t2
-            WHERE t1.t1Key = t2.t2Key
-            AND t2.merge_op = 0"""),
-        strip("""
-            UPDATE t1
-            SET val = t2.newVal, status = 'new'
-            FROM merge_candidates AS t2
-            WHERE t1.t1Key = t2.t2Key
-            AND t2.merge_op = 1"""),
-        strip("""
-            UPDATE t1
-            SET val = t2.newVal
-            FROM merge_candidates AS t2
-            WHERE t1.t1Key = t2.t2Key
-            AND t2.merge_op = 2"""),
-        strip("""
-            INSERT INTO t1 (t1Key, val, status)
-            SELECT t2.t2Key, 'newVal', t2.newStatus
-            FROM merge_candidates AS t2
-            WHERE t2.merge_op = 3"""),
-        strip("""
-            SELECT
-              COALESCE(COUNT_IF(merge_op IN (3)), 0) AS "number of rows inserted",
-              COALESCE(COUNT_IF(merge_op IN (1, 2)), 0) AS "number of rows updated",
-              COALESCE(COUNT_IF(merge_op IN (0)), 0) AS "number of rows deleted"
-            FROM merge_candidates"""),
-    ]
-
-
-def test_transform_merge_not_matched_condition() -> None:
-    assert [
-        e.sql(dialect="duckdb")
-        for e in transforms.merge(
-            sqlglot.parse_one(
-                """
-                MERGE INTO t1 USING t2 ON t1.t1Key = t2.t2Key
-                    WHEN NOT MATCHED AND t2.insertable = 1 THEN INSERT (t1Key, val, status) VALUES (t2.t2Key, t2.newVal, t2.newStatus);
-                """
-            )
-        )
-    ] == [
-        strip("""
-            CREATE OR REPLACE TEMPORARY TABLE merge_candidates AS
-            SELECT t2.newStatus, t2.newVal, t2.t2Key,
-                CASE
-                    WHEN t1.rowid IS NULL AND t2.insertable = 1 THEN 0
-                    ELSE NULL
-                END AS MERGE_OP
-                FROM t1
-            FULL OUTER JOIN t2 ON t1.t1Key = t2.t2Key
-            WHERE NOT MERGE_OP IS NULL"""),
-        strip("""
-            INSERT INTO t1 (t1Key, val, status)
-            SELECT t2.t2Key, t2.newVal, t2.newStatus
-            FROM merge_candidates AS t2
-            WHERE t2.merge_op = 0"""),
-        strip("""
-            SELECT
-              COALESCE(COUNT_IF(merge_op IN (0)), 0) AS "number of rows inserted"
-            FROM merge_candidates"""),
-    ]
-
-
-def test_transform_merge_complex_join_keys() -> None:
-    assert [
-        e.sql(dialect="duckdb")
-        for e in transforms.merge(
-            sqlglot.parse_one(
-                # two join keys
-                # same join key names in target and source
-                # no insert values columns
-                """
-                MERGE INTO t1 USING t2 ON t1.id = t2.id AND t1.name = t2.name
-                    WHEN MATCHED AND t1.status = 'old' THEN DELETE
-                    WHEN NOT MATCHED THEN INSERT VALUES (t2.id, t2.name, 'new');
-                """
-            )
-        )
-    ] == [
-        strip("""
-            CREATE OR REPLACE TEMPORARY TABLE merge_candidates AS
-            SELECT t2.id, t2.name,
-                CASE
-                    WHEN t1.id = t2.id AND t1.name = t2.name AND t1.status = 'old' THEN 0
-                    WHEN t1.rowid IS NULL THEN 1
-                    ELSE NULL
-                END AS MERGE_OP
-                FROM t1
-            FULL OUTER JOIN t2 ON t1.id = t2.id AND t1.name = t2.name
-            WHERE NOT MERGE_OP IS NULL
-               """),
-        strip("""
-            DELETE FROM t1
-            USING merge_candidates AS t2
-            WHERE t1.id = t2.id AND t1.name = t2.name
-            AND t2.merge_op = 0"""),
-        strip("""
-            INSERT INTO t1
-            SELECT t2.id, t2.name, 'new'
-            FROM merge_candidates AS t2
-            WHERE t2.merge_op = 1"""),
-        strip("""
-            SELECT
-              COALESCE(COUNT_IF(merge_op IN (1)), 0) AS "number of rows inserted",
-              COALESCE(COUNT_IF(merge_op IN (0)), 0) AS "number of rows deleted"
-            FROM merge_candidates"""),
-    ]
-
-
-def test_transform_merge_source_subquery() -> None:
-    assert [
-        e.sql(dialect="duckdb")
-        for e in transforms.merge(
-            sqlglot.parse_one(
-                # source is a subquery
-                # join key is not used in set clause
-                """
-                MERGE INTO LINE tgt USING (
-                    SELECT BATCH_NUMBER, ID, ACTIVE_STATUS FROM HEADER WHERE ACTIVE_STATUS = 1
-                ) src
-                ON tgt.BATCH_NUMBER = src.BATCH_NUMBER AND tgt.ID = src.ID
-                WHEN MATCHED THEN UPDATE
-                    SET tgt.ACTIVE_STATUS = src.ACTIVE_STATUS, tgt.END_DATE = NULL
-                """
-            )
-        )
-    ] == [
-        strip("""
-            CREATE OR REPLACE TEMPORARY TABLE merge_candidates AS
-            SELECT src.ACTIVE_STATUS, src.BATCH_NUMBER, src.ID,
-                CASE
-                    WHEN tgt.BATCH_NUMBER = src.BATCH_NUMBER AND tgt.ID = src.ID THEN 0
-                    ELSE NULL
-                END AS MERGE_OP
-                FROM LINE AS tgt
-            FULL OUTER JOIN (SELECT BATCH_NUMBER, ID, ACTIVE_STATUS FROM HEADER WHERE ACTIVE_STATUS = 1)
-              AS src ON tgt.BATCH_NUMBER = src.BATCH_NUMBER AND tgt.ID = src.ID
-            WHERE NOT MERGE_OP IS NULL
-               """),
-        strip("""
-            UPDATE LINE AS tgt
-            SET ACTIVE_STATUS = src.ACTIVE_STATUS, END_DATE = NULL
-            FROM merge_candidates AS src
-            WHERE tgt.BATCH_NUMBER = src.BATCH_NUMBER AND tgt.ID = src.ID
-            AND src.merge_op = 0"""),
-        strip("""
-            SELECT
-              COALESCE(COUNT_IF(merge_op IN (0)), 0) AS "number of rows updated"
-            FROM merge_candidates"""),
-    ]
-
-
-def test_transform_merge_join_function() -> None:
-    assert [
-        e.sql(dialect="duckdb")
-        for e in transforms.merge(
-            sqlglot.parse_one(
-                """
-                MERGE INTO t1 USING t2 ON EQUAL_NULL(t1.t1Key, t2.t2Key)
-                    WHEN MATCHED AND t2.marked = 1 THEN DELETE
-                    WHEN MATCHED AND t2.isNewStatus = 1 THEN UPDATE SET t1.val = t2.newVal, status = 'new'
-                    WHEN MATCHED THEN UPDATE SET val = t2.newVal
-                    WHEN NOT MATCHED THEN INSERT (t1Key, val, status) VALUES (t2.t2Key, 'newVal', t2.newStatus);
-                """
-            )
-        )
-    ] == [
-        strip("""
-            CREATE OR REPLACE TEMPORARY TABLE merge_candidates AS
-            SELECT t2.newStatus, t2.newVal, t2.t2Key,
-                CASE
-                    WHEN t1.t1Key IS NOT DISTINCT FROM t2.t2Key AND t2.marked = 1 THEN 0
-                    WHEN t1.t1Key IS NOT DISTINCT FROM t2.t2Key AND t2.isNewStatus = 1 THEN 1
-                    WHEN t1.t1Key IS NOT DISTINCT FROM t2.t2Key THEN 2
-                    WHEN t1.rowid IS NULL THEN 3
-                    ELSE NULL
-                END AS MERGE_OP
-                FROM t1
-            FULL OUTER JOIN t2 ON t1.t1Key IS NOT DISTINCT FROM t2.t2Key
-            WHERE NOT MERGE_OP IS NULL"""),
-        strip("""
-            DELETE FROM t1
-            USING merge_candidates AS t2
-            WHERE t1.t1Key IS NOT DISTINCT FROM t2.t2Key
-            AND t2.merge_op = 0"""),
-        strip("""
-            UPDATE t1
-            SET val = t2.newVal, status = 'new'
-            FROM merge_candidates AS t2
-            WHERE t1.t1Key IS NOT DISTINCT FROM t2.t2Key
-            AND t2.merge_op = 1"""),
-        strip("""
-            UPDATE t1
-            SET val = t2.newVal
-            FROM merge_candidates AS t2
-            WHERE t1.t1Key IS NOT DISTINCT FROM t2.t2Key
-            AND t2.merge_op = 2"""),
-        strip("""
-            INSERT INTO t1 (t1Key, val, status)
-            SELECT t2.t2Key, 'newVal', t2.newStatus
-            FROM merge_candidates AS t2
-            WHERE t2.merge_op = 3"""),
-        strip("""
-            SELECT
-              COALESCE(COUNT_IF(merge_op IN (3)), 0) AS "number of rows inserted",
-              COALESCE(COUNT_IF(merge_op IN (1, 2)), 0) AS "number of rows updated",
-              COALESCE(COUNT_IF(merge_op IN (0)), 0) AS "number of rows deleted"
-            FROM merge_candidates"""),
-    ]
 
 
 # TODO: Also consider nondeterministic config for throwing errors when multiple source criteria match a target row
@@ -452,9 +89,7 @@ def test_merge_not_matched_condition(conn: snowflake.connector.SnowflakeConnecti
         cursor_class=snowflake.connector.cursor.DictCursor,
     )
 
-    # TODO: Check what the python connector actually returns, does include the updates and deletes?
-    # Ours currently returns None values for those columns.
-    # assert dcur.fetchall() == [{"number of rows inserted": 1}]
+    assert dcur.fetchall() == [{"number of rows inserted": 1}]
 
     dcur.execute("select * from t1 order by t1key")
     res = dcur.fetchall()
@@ -573,9 +208,7 @@ def test_merge_with_source_subquery(conn: snowflake.connector.SnowflakeConnectio
         cursor_class=snowflake.connector.cursor.DictCursor,
     )
 
-    # TODO: Check what the python connector actually returns, does include the updates and deletes?
-    # Ours currently returns None values for those columns.
-    # assert dcur.fetchall() == [{"number of rows inserted": 1}]
+    assert dcur.fetchall() == [{"number of rows updated": 1}]
 
     dcur.execute("select * from line order by id")
     res = dcur.fetchall()
@@ -740,3 +373,31 @@ def test_merge_no_rows_affected_returns_integer_counts(dcur: snowflake.connector
     dcur.execute(merge)
     assert dcur.fetchall() == [{"number of rows inserted": 0, "number of rows updated": 0}]
     assert dcur.rowcount == 0
+
+
+def test_merge_qualified_update_and_insert_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE OR REPLACE TABLE t (id INT, val VARCHAR)")
+    cur.execute("INSERT INTO t VALUES (1, 'old')")
+
+    cur.execute("""
+        MERGE INTO db1.schema1.t USING (SELECT 1 AS id, 'new' AS val UNION ALL SELECT 2, 'ins') s
+        ON db1.schema1.t.id = s.id
+        WHEN MATCHED THEN UPDATE SET db1.schema1.t.val = s.val
+        WHEN NOT MATCHED THEN INSERT (t.id, t.val) VALUES (s.id, s.val)
+    """)
+    assert cur.fetchall() == [(1, 1)]
+    cur.execute("SELECT id, val FROM t ORDER BY id")
+    assert cur.fetchall() == [(1, "new"), (2, "ins")]
+
+
+def test_merge_single_op_with_merge_action_column(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE OR REPLACE TABLE t (id INT, merge_action VARCHAR)")
+    cur.execute("INSERT INTO t VALUES (1, 'keep')")
+
+    cur.execute("""
+        MERGE INTO t USING (SELECT 1 AS id, 'updated' AS ma) s ON t.id = s.id
+        WHEN MATCHED THEN UPDATE SET t.merge_action = s.ma
+    """)
+    assert cur.fetchall() == [(1,)]
+    cur.execute("SELECT id, merge_action FROM t")
+    assert cur.fetchall() == [(1, "updated")]

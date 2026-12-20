@@ -19,7 +19,7 @@ from dirty_equals import IsNow
 from mypy_boto3_s3 import S3Client
 from sqlglot import exp
 
-from fakesnow import logger
+from fakesnow import backend
 from fakesnow.copy_into import CopyParams, ReadCSV, _from_source, _params, _source_urls, _strip_json_extract
 from tests.utils import dindent
 
@@ -144,7 +144,7 @@ cases = [
 
 
 @pytest.mark.parametrize("case", cases)
-@patch("fakesnow.copy_into.logger.log_sql", side_effect=logger.log_sql)
+@patch("fakesnow.copy_into.backend.log_sql", side_effect=backend.log_sql)
 def test_copy(
     mock_log_sql: MagicMock, case: Case, dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client
 ) -> None:
@@ -716,7 +716,7 @@ def test_copy_default_quotes_are_literal(dcur: snowflake.connector.cursor.DictCu
         assert dcur.fetchall() == [{"VALUE": '"hello"', "ID": 1}, {"VALUE": "plain", "ID": 2}]
 
 
-@patch("fakesnow.copy_into.logger.log_sql", side_effect=logger.log_sql)
+@patch("fakesnow.copy_into.backend.log_sql", side_effect=backend.log_sql)
 def test_copy_two_files(
     mock_log_sql: MagicMock, dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client
 ) -> None:

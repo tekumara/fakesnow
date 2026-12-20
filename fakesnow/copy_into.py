@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import datetime
-import os
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from glob import escape as glob_escape
@@ -14,18 +12,30 @@ import snowflake.connector.errors
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
-import fakesnow.transforms.stage as stage
-from fakesnow import logger
-from fakesnow.expr import decode_ident, encode_ident
-from fakesnow.params import MutableParams, pop_qmark_param
-from fakesnow.session_catalog import LoadHistoryRecord
-from fakesnow.transforms.file_format import lookup_file_format
-from fakesnow.transforms.options import parse_options
+import fakesnow.backend as backend
+from fakesnow.backend import decode_ident, encode_ident
+from fakesnow.catalog import CSV_DEFAULT_OPTIONS, LoadHistoryRecord
+from fakesnow.dialect import parse_options
+from fakesnow.planner import ParamBinder, Params
+from fakesnow.storage import StageStorage
+from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
 
 if TYPE_CHECKING:
-    from fakesnow.session_catalog import ResolvedTable, SessionCatalog
+    from fakesnow.catalog import Catalog, ResolvedTable
 
-Params = Sequence[Any] | dict[Any, Any]
+
+_COPY_RESULT_COLUMNS = (
+    Column("file", SnowflakeType.text()),
+    Column("status", SnowflakeType.text()),
+    Column("rows_parsed", SnowflakeType.fixed()),
+    Column("rows_loaded", SnowflakeType.fixed()),
+    Column("error_limit", SnowflakeType.fixed()),
+    Column("errors_seen", SnowflakeType.fixed()),
+    Column("first_error", SnowflakeType.text()),
+    Column("first_error_line", SnowflakeType.fixed()),
+    Column("first_error_character", SnowflakeType.fixed()),
+    Column("first_error_column_name", SnowflakeType.text()),
+)
 
 
 def copy_into(
@@ -33,48 +43,40 @@ def copy_into(
     current_database: str | None,
     current_schema: str | None,
     expr: exp.Copy,
-    table_stages: stage.TableStages,
-    catalog: SessionCatalog,
+    catalog: Catalog,
     target: ResolvedTable,
-    params: MutableParams | None = None,
-) -> str:
-    cparams = _params(
-        expr, params, duck_conn=duck_conn, current_database=current_database, current_schema=current_schema
-    )
+    storage: StageStorage,
+    params: Params = None,
+) -> QueryResult:
+    binder = ParamBinder(expr, params)
+    cparams = _params(expr, binder, catalog=catalog, current_database=current_database, current_schema=current_schema)
+    remaining_params = binder.remaining()
 
-    table = _extract_table(expr.this)
     from_source = _from_source(expr)
     source = (
-        stage_url_from_var(
-            from_source[1:],
-            duck_conn,
-            current_database,
-            current_schema,
-            table_stages,
-            target,
-        )
+        catalog.resolve_stage_url_for_copy(from_source[1:], current_database, current_schema, target, storage)
         if from_source.startswith("@")
         else from_source
     )
-    urls = _source_urls(source, cparams.files) if cparams.files else _source_glob(source, duck_conn)
+    urls = _source_urls(source, cparams.files) if cparams.files else _source_glob(source, duck_conn, storage)
     if not cparams.files and not cparams.force:
         # Without an explicit FILES=(...) list, Snowflake silently omits already-loaded files
         # and reports 0 files processed if none remain.
         urls = [url for url in urls if not catalog.has_loaded_file(target, url)]
     if not urls:
-        return "SELECT 'Copy executed with 0 files processed.' AS status"
+        return QueryResult.status("Copy executed with 0 files processed.", statement_type=StatementType.COPY)
 
     parquet_info = None
     if isinstance(cparams.file_format, ReadParquet):
         from_ = expr.args["files"][0]
         if not isinstance(from_, exp.Subquery):
             if cparams.match_by_column_name != MatchByColumnName.NONE:
-                target_cols = _get_table_columns(table, duck_conn, current_database, target.schema)
-                parquet_columns = {url: _get_parquet_column_names(url, duck_conn) for url in urls}
+                target_cols = [col[0] for col in _describe_table(target, duck_conn)]
+                parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls}
                 parquet_info = ParquetLoadInfo(parquet_columns, target_columns=target_cols)
             else:
                 # Parquet without MATCH_BY_COLUMN_NAME or subquery requires a single VARIANT column
-                columns = _describe_table(table, duck_conn, current_database, target.schema)
+                columns = _describe_table(target, duck_conn)
                 is_single_variant = len(columns) == 1 and columns[0][1] == "JSON"
                 if not is_single_variant:
                     raise snowflake.connector.errors.ProgrammingError(
@@ -82,10 +84,10 @@ def copy_into(
                         errno=2019,
                         sqlstate="0A000",
                     )
-                parquet_columns = {url: _get_parquet_column_names(url, duck_conn) for url in urls}
+                parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls}
                 parquet_info = ParquetLoadInfo(parquet_columns, is_single_variant=True)
 
-    inserts = _inserts(expr, cparams, urls, parquet_info)
+    inserts = _inserts(expr, cparams, urls, storage, parquet_info)
 
     histories: list[LoadHistoryRecord] = []
     load_time = datetime.datetime.now(datetime.UTC).isoformat()
@@ -100,17 +102,16 @@ def copy_into(
                 first_error_message = "File was loaded before."
             else:
                 sql = i.sql(dialect="duckdb")
-                logger.log_sql(sql, params)
-                duck_conn.execute(sql, params)
+                backend.log_sql(sql, remaining_params)
+                duck_conn.execute(sql, remaining_params)
                 (affected_count,) = duck_conn.fetchall()[0]
                 status = "LOADED"
                 error_limit = 1
                 error_count = 0
                 first_error_message = None
-                path = stage.file_path(url)
-                if cparams.purge and stage.is_internal(path):
-                    # If the file is internal, we can remove it from the stage
-                    os.remove(path)
+                path = storage.file_path(url)
+                if cparams.purge:
+                    storage.remove_file(path)
 
             history = LoadHistoryRecord(
                 schema_name=decode_ident(target.schema),
@@ -132,92 +133,47 @@ def copy_into(
         if insert_histories := [h for h in histories if h.status != "LOAD_SKIPPED"]:
             catalog.record_load_history(target, insert_histories)
 
-        columns = (
-            "file",
-            "status",
-            "rows_parsed",
-            "rows_loaded",
-            "error_limit",
-            "errors_seen",
-            "first_error",
-            "first_error_line",
-            "first_error_character",
-            "first_error_column_name",
+        rows = [
+            (
+                _result_file_name(h.file_name, storage),
+                h.status,
+                h.row_parsed,
+                h.row_count,
+                h.error_limit,
+                h.error_count,
+                h.first_error_message,
+                h.first_error_line_number,
+                h.first_error_character_position,
+                h.first_error_col_name,
+            )
+            for h in histories
+        ]
+        return QueryResult.from_rows(
+            _COPY_RESULT_COLUMNS,
+            rows,
+            statement_type=StatementType.COPY,
         )
-        values = exp.values(
-            [
-                (
-                    _result_file_name(h.file_name),
-                    h.status,
-                    h.row_parsed,
-                    h.row_count,
-                    h.error_limit,
-                    h.error_count,
-                    h.first_error_message,
-                    h.first_error_line_number,
-                    h.first_error_character_position,
-                    h.first_error_col_name,
-                )
-                for h in histories
-            ],
-            alias="t",
-            columns=columns,
-        )
-        return exp.select("*").from_(values).sql(dialect="duckdb")
     except duckdb.HTTPException as e:
         raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=91016, sqlstate="22000") from None
     except duckdb.ConversionException as e:
         raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=100038, sqlstate="22018") from None
 
 
-def _result_file_name(url: str) -> str:
-    path = stage.file_path(url)
-    return stage.internal_file_name(path) if stage.is_internal(path) else url
+def _result_file_name(url: str, storage: StageStorage) -> str:
+    path = storage.file_path(url)
+    return storage.internal_file_name(path) if storage.is_internal(path) else url
 
 
-def _extract_table(target: Expr) -> exp.Table:
-    """Extract the Table node from a COPY INTO target (which may be Table or Schema)."""
-    if isinstance(target, exp.Table):
-        return target
-    if isinstance(target, exp.Schema) and isinstance(target.this, exp.Table):
-        return target.this
-    raise AssertionError(f"copy into {target.__class__} is not Table or Schema")
-
-
-def _describe_table(
-    table: exp.Table,
-    duck_conn: DuckDBPyConnection,
-    current_database: str | None,
-    current_schema: str | None,
-) -> list[tuple[str, str]]:
-    """Get (column_name, data_type) pairs for a table via DESCRIBE."""
-    catalog = table.catalog or current_database
-    schema = table.db or current_schema
-    qualified_name = exp.Table(
-        catalog=exp.Identifier(this=catalog, quoted=True) if catalog else None,
-        db=exp.Identifier(this=schema, quoted=True) if schema else None,
-        this=exp.Identifier(this=table.name, quoted=True),
-    ).sql(dialect="duckdb")
-
-    result = duck_conn.execute(f"DESCRIBE {qualified_name}").fetchall()
+def _describe_table(target: ResolvedTable, duck_conn: DuckDBPyConnection) -> list[tuple[str, str]]:
+    """Get (column_name, data_type) pairs for a resolved table via DESCRIBE."""
+    result = duck_conn.execute(f"DESCRIBE {target.duckdb_table_sql()}").fetchall()
     return [(decode_ident(row[0]), row[1]) for row in result]
-
-
-def _get_table_columns(
-    table: exp.Table,
-    duck_conn: DuckDBPyConnection,
-    current_database: str | None,
-    current_schema: str | None,
-) -> list[str]:
-    """Get column names for a table."""
-    columns = _describe_table(table, duck_conn, current_database, current_schema)
-    return [col[0] for col in columns]
 
 
 def _params(
     expr: exp.Copy,
-    params: MutableParams | None = None,
-    duck_conn: DuckDBPyConnection | None = None,
+    binder: ParamBinder | None = None,
+    catalog: Catalog | None = None,
     current_database: str | None = None,
     current_schema: str | None = None,
 ) -> CopyParams:
@@ -239,9 +195,9 @@ def _params(
             options = parse_options(param.expressions)
             if format_name := options.pop("FORMAT_NAME", None):
                 # other options in the same FILE_FORMAT clause override the named format's settings
-                assert duck_conn, "duck_conn is required to resolve FORMAT_NAME"
+                assert catalog is not None, "catalog is required to resolve FORMAT_NAME"
                 options = {
-                    **lookup_file_format(duck_conn, str(format_name), current_database, current_schema),
+                    **catalog.lookup_file_format(str(format_name), current_database, current_schema),
                     **options,
                 }
 
@@ -265,7 +221,8 @@ def _params(
             if isinstance(param.expression, (exp.Var, exp.Literal)):
                 on_error = param.expression.name.upper()
             elif isinstance(param.expression, exp.Placeholder):
-                on_error = pop_qmark_param(params, expr, param.expression)
+                assert binder is not None
+                on_error = binder.consume(param.expression)
             else:
                 raise NotImplementedError(f"{param.expression.__class__=}")
 
@@ -325,37 +282,6 @@ def _from_source(expr: exp.Copy) -> str:
     return from_.name
 
 
-def stage_url_from_var(
-    var: str,
-    duck_conn: DuckDBPyConnection,
-    current_database: str | None,
-    current_schema: str | None,
-    table_stages: stage.TableStages,
-    target: ResolvedTable,
-) -> str:
-    # a stage reference can include a path suffix, eg: @stage1/dir/file.csv.gz
-    stage_var, _, path = var.partition("/")
-    database_name, schema_name, name = stage.parts_from_var(stage_var, current_database, current_schema)
-    fqname = f"{database_name}.{schema_name}.{name}"
-
-    if stage.is_table_stage(name):
-        url = stage.internal_dir(table_stages.resolve_for_copy(database_name, schema_name, name, target.logical_name))
-    else:
-        rows = duck_conn.execute(
-            """
-            SELECT url FROM _fs_global._fs_information_schema._fs_stages
-            WHERE database_name = ? and schema_name  = ? and name = ?
-            """,
-            (database_name, schema_name, name),
-        ).fetchall()
-        if not rows:
-            raise stage.not_found_error(fqname)
-        # if no URL is found, it is an internal stage ie: local directory
-        url = rows[0][0] or stage.internal_dir(fqname)
-
-    return f"{url.rstrip('/')}/{path}" if path else url
-
-
 def _source_urls(source: str, files: list[str]) -> list[str]:
     """Convert from_source to a list of URLs."""
     scheme, netloc, path, params, query, fragment = urlparse(source)
@@ -368,15 +294,15 @@ def _source_urls(source: str, files: list[str]) -> list[str]:
     return [_urlunparse(scheme, netloc, path, params, query, fragment, file) for file in files] or [source]
 
 
-def _source_glob(source: str, duck_conn: DuckDBPyConnection) -> list[str]:
+def _source_glob(source: str, duck_conn: DuckDBPyConnection, storage: StageStorage) -> list[str]:
     """List files from the source using duckdb glob."""
-    if stage.is_internal(source):
-        sql = stage.internal_files_sql(source)
+    if storage.is_internal(source):
+        sql = storage.internal_files_sql(source)
     else:
         scheme, _netloc, _path, _params, _query, _fragment = urlparse(source)
         glob = f"{source}/*" if scheme == "file" else f"{source}*"
         sql = f"SELECT file FROM glob('{glob}')"
-    logger.log_sql(sql)
+    backend.log_sql(sql)
     result = duck_conn.execute(sql).fetchall()
     return [r[0] for r in result]
 
@@ -398,6 +324,7 @@ def _inserts(
     expr: exp.Copy,
     params: CopyParams,
     urls: list[str],
+    storage: StageStorage,
     parquet_info: ParquetLoadInfo | None = None,
 ) -> list[Expr]:
     """Generate INSERT statements for COPY INTO."""
@@ -414,7 +341,7 @@ def _inserts(
             exp.Insert(
                 this=target,
                 expression=exp.Select(expressions=columns).from_(
-                    exp.Table(this=params.file_format.read_expression(url))
+                    exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
                 ),
                 by_name=False,
             )
@@ -439,7 +366,7 @@ def _inserts(
                 exp.Insert(
                     this=target,
                     expression=exp.Select(expressions=[select_expr]).from_(
-                        exp.Table(this=params.file_format.read_expression(url))
+                        exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
                     ),
                     by_name=False,
                 )
@@ -477,7 +404,7 @@ def _inserts(
                 exp.Insert(
                     this=target,
                     expression=exp.Select(expressions=select_exprs).from_(
-                        exp.Table(this=params.file_format.read_expression(url))
+                        exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
                     ),
                     by_name=True,
                 )
@@ -491,16 +418,18 @@ def _inserts(
     return [
         exp.Insert(
             this=target,
-            expression=exp.Select(expressions=columns).from_(exp.Table(this=params.file_format.read_expression(url))),
+            expression=exp.Select(expressions=columns).from_(
+                exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
+            ),
             by_name=False,
         )
         for url in urls
     ]
 
 
-def _get_parquet_column_names(url: str, duck_conn: DuckDBPyConnection) -> list[str]:
+def _get_parquet_column_names(url: str, duck_conn: DuckDBPyConnection, storage: StageStorage) -> list[str]:
     """Get column names from a parquet file."""
-    read = ReadParquet().read_expression(url).sql(dialect="duckdb")
+    read = ReadParquet().read_expression(url, is_internal=storage.is_internal(url)).sql(dialect="duckdb")
     result = duck_conn.execute(f"DESCRIBE SELECT * FROM {read}").fetchall()
     return [r[0] for r in result]
 
@@ -556,14 +485,15 @@ def _strip_json_extract(expr: exp.Select) -> exp.Select:
 
 def handle_csv(options: dict[str, Any]) -> ReadCSV:
     """Translate Snowflake FILE_FORMAT options into DuckDB read_csv settings."""
-    skip_header = ReadCSV.skip_header
-    quote = ReadCSV.quote
-    sep = ReadCSV.sep
-    null_if = ["\\N"]  # Snowflake's default NULL_IF; explicit NULL_IF replaces it.
-    compression = ReadCSV.compression
+    merged = {**CSV_DEFAULT_OPTIONS, **options}
+    skip_header = 0
+    quote: str | None = ""
+    sep = ","
+    null_if: list[str] = []
+    compression: str | None = None
     empty_field_as_null = True
 
-    for name, value in options.items():
+    for name, value in merged.items():
         if name == "TYPE":
             continue
 
@@ -610,11 +540,11 @@ def handle_csv(options: dict[str, Any]) -> ReadCSV:
 
 
 class FileTypeHandler(Protocol):
-    def read_expression(self, url: str) -> Expr: ...
+    def read_expression(self, url: str, *, is_internal: bool = False) -> Expr: ...
 
     @staticmethod
-    def file_literal(url: str) -> exp.Literal:
-        return exp.Literal.string(glob_escape(url) if stage.is_internal(url) else url)
+    def file_literal(url: str, *, is_internal: bool = False) -> exp.Literal:
+        return exp.Literal.string(glob_escape(url) if is_internal else url)
 
     @staticmethod
     def make_eq(name: str, value: list | str | int | bool) -> exp.EQ:
@@ -643,7 +573,7 @@ class ReadCSV(FileTypeHandler):
     )
     compression: str | None = None  # when unspecified, DuckDB auto-detects based on file extension
 
-    def read_expression(self, url: str) -> Expr:
+    def read_expression(self, url: str, *, is_internal: bool = False) -> Expr:
         # don't parse header and use as column names, keep them as column0, column1, etc
         args = [self.make_eq("header", False)]
 
@@ -664,18 +594,18 @@ class ReadCSV(FileTypeHandler):
         if self.compression:
             args.append(self.make_eq("compression", self.compression))
 
-        return exp.func("read_csv", self.file_literal(url), *args)
+        return exp.func("read_csv", self.file_literal(url, is_internal=is_internal), *args)
 
 
 @dataclass
 class ReadParquet(FileTypeHandler):
-    def read_expression(self, url: str) -> Expr:
-        return exp.func("read_parquet", self.file_literal(url))
+    def read_expression(self, url: str, *, is_internal: bool = False) -> Expr:
+        return exp.func("read_parquet", self.file_literal(url, is_internal=is_internal))
 
 
 @dataclass
 class ReadJSON(FileTypeHandler):
-    def read_expression(self, url: str) -> Expr:
+    def read_expression(self, url: str, *, is_internal: bool = False) -> Expr:
         # Snowflake loads each newline delimited JSON value as a row in a single VARIANT column
         return exp.func("read_json_objects", exp.Literal(this=url, is_string=True))
 

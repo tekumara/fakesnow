@@ -3,7 +3,7 @@ import re
 import snowflake.connector.cursor
 import sqlglot
 
-from fakesnow.transforms import create_table_autoincrement, sequence_nextval
+from fakesnow.lowering import create_table_autoincrement, sequence_nextval
 
 
 def test_autoincrement(cur: snowflake.connector.cursor.SnowflakeCursor):

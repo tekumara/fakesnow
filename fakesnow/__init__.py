@@ -11,8 +11,8 @@ from contextlib import contextmanager
 import snowflake.connector
 import snowflake.connector.pandas_tools
 
-import fakesnow.fakes as fakes
-from fakesnow.instance import FakeSnow
+import fakesnow.dbapi as dbapi
+from fakesnow.engine import FakeSnow
 
 
 @contextmanager
@@ -59,38 +59,37 @@ def patch(
     )
 
     fake_fns = {
-        snowflake.connector.connect: fs.connect,
-        snowflake.connector.pandas_tools.write_pandas: fakes.write_pandas,
+        snowflake.connector.connect: lambda *args, **kwargs: dbapi.connect_dbapi(fs, *args, **kwargs),
+        snowflake.connector.pandas_tools.write_pandas: dbapi.write_pandas,
     }
 
     std_targets = ["snowflake.connector.connect", "snowflake.connector.pandas_tools.write_pandas"]
 
     stack = contextlib.ExitStack()
-
-    for im in std_targets + list([extra_targets] if isinstance(extra_targets, str) else extra_targets):
-        module_name = ".".join(im.split(".")[:-1])
-        fn_name = im.split(".")[-1]
-        # get module or try to import it if not loaded yet
-        module = sys.modules.get(module_name) or importlib.import_module(module_name)
-        fn = module.__dict__.get(fn_name)
-        assert fn, f"No module var {im}"
-
-        # if we imported the module above, it'll already be mocked because
-        # it'll reference the standard targets which are mocked first
-        if isinstance(fn, mock.MagicMock):
-            continue
-
-        fake = fake_fns.get(fn)
-        assert fake, f"Module var {im} is {fn} and not one of {fake_fns.keys()}"
-
-        p = mock.patch(im, side_effect=fake)
-        stack.enter_context(p)
-
     try:
+        for im in std_targets + list([extra_targets] if isinstance(extra_targets, str) else extra_targets):
+            module_name = ".".join(im.split(".")[:-1])
+            fn_name = im.split(".")[-1]
+            # get module or try to import it if not loaded yet
+            module = sys.modules.get(module_name) or importlib.import_module(module_name)
+            fn = module.__dict__.get(fn_name)
+            assert fn, f"No module var {im}"
+
+            # if we imported the module above, it'll already be mocked because
+            # it'll reference the standard targets which are mocked first
+            if isinstance(fn, mock.MagicMock):
+                continue
+
+            fake = fake_fns.get(fn)
+            assert fake, f"Module var {im} is {fn} and not one of {fake_fns.keys()}"
+
+            p = mock.patch(im, side_effect=fake)
+            stack.enter_context(p)
+
         yield None
     finally:
         stack.close()
-        fs.duck_conn.close()
+        fs.close()
 
 
 @contextmanager
@@ -121,7 +120,8 @@ def server(
             port = sock.getsockname()[1]
 
     assert port
-    server = uvicorn.Server(uvicorn.Config(fakesnow.server.app, host=host, port=port, log_level="info"))
+    app = fakesnow.server.create_app()
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
     thread = threading.Thread(target=server.run, name="fakesnow server", daemon=True)
     thread.start()
 
@@ -129,6 +129,7 @@ def server(
         sleep(0.1)
 
     if not server.started:
+        app.state.cleanup()
         raise RuntimeError("Failed to start server")
 
     try:

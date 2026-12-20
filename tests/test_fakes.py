@@ -1033,3 +1033,34 @@ def test_insert_overwrite(dcur: snowflake.connector.cursor.DictCursor):
 
     dcur.execute("SELECT a FROM example")
     assert dcur.fetchall() == [{"A": 3}]
+
+
+def test_ctas_star_duckdb_dialect_and_params(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("CREATE TABLE src (x INT, y VARCHAR)")
+        cur.execute("INSERT INTO src VALUES (1, 'a'), (2, 'b')")
+        cur.execute(
+            "CREATE TABLE dst (a INT, b VARCHAR) AS SELECT * FROM src WHERE TRY_PARSE_JSON('{}') IS NOT NULL AND x = ?",
+            [2],
+        )
+        cur.execute("SELECT a, b FROM dst")
+        assert cur.fetchall() == [(2, "b")]
+
+
+def test_ctas_star_missing_source_raises_programming_error(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("CREATE TABLE dst (a INT) AS SELECT * FROM nonexistent_source")
+    assert excinfo.value.errno == 2003
+
+
+def test_identifier_fully_qualified_without_active_db(_fakesnow: None) -> None:
+    with snowflake.connector.connect(database="db1", schema="schema1") as conn, conn.cursor() as cur:
+        cur.execute("CREATE TABLE t1 (id INT)")
+        cur.execute("INSERT INTO t1 VALUES (42)")
+
+    with snowflake.connector.connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT id FROM IDENTIFIER('db1.schema1.t1')")
+        assert cur.fetchall() == [(42,)]

@@ -323,6 +323,21 @@ def test_list_quoted_stage_name_with_single_quote(dcur: snowflake.connector.curs
     assert dcur.fetchall() == []
 
 
+def test_list_stage_name_with_glob_metacharacters(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    with tempfile.NamedTemporaryFile(suffix=".csv") as temp_file:
+        temp_file.write(b"1,2\n")
+        temp_file.flush()
+        basename = os.path.basename(temp_file.name)
+
+        dcur.execute('CREATE STAGE "stage[1]"')
+        dcur.execute('CREATE STAGE "stage1"')
+        dcur.execute(f"PUT 'file://{temp_file.name}' @\"stage1\" AUTO_COMPRESS=FALSE")
+        dcur.execute(f"PUT 'file://{temp_file.name}' @\"stage[1]\" AUTO_COMPRESS=FALSE")
+        dcur.execute("""LIST '@"stage[1]"'""")
+        results = dcur.fetchall()
+        assert [r["name"] for r in results] == [f"stage[1]/{basename}"]
+
+
 def test_list_stage_name_resembling_sql_does_not_exist(dcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur.execute("CREATE STAGE stage1")
 

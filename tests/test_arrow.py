@@ -7,26 +7,32 @@ import pandas as pd
 import pyarrow as pa
 import pytz
 
-from fakesnow.arrow import timestamp_to_sf_struct, to_ipc, to_sf, to_sf_schema
-from fakesnow.rowtype import ColumnInfo, describe_as_rowtype
+from fakesnow.backend import describe_rows_to_columns
+from fakesnow.types import Column
+from fakesnow.wire.codec import (
+    timestamp_to_sf_struct,
+    to_arrow_ipc,
+    to_sf_arrow,
+    to_sf_schema,
+)
 
 
-def rowtype(types: list[str]) -> list[ColumnInfo]:
-    return describe_as_rowtype([("test", type_, None, None, None, None) for type_ in types])
+def columns(types: list[str]) -> tuple[Column, ...]:
+    return describe_rows_to_columns([("test", type_, None, None, None, None) for type_ in types])
 
 
 def test_with_sf_schema() -> None:
     # see https://arrow.apache.org/docs/python/api/datatypes.html
-    def f(t: pa.DataType, rowtype: list[ColumnInfo]) -> dict[bytes, bytes] | None:
-        return to_sf_schema(pa.schema([pa.field(str(t), t)]), rowtype).field(0).metadata
+    def f(t: pa.DataType, cols: tuple[Column, ...]) -> dict[bytes, bytes] | None:
+        return to_sf_schema(pa.schema([pa.field(str(t), t)]), cols).field(0).metadata
 
-    assert f(pa.string(), rowtype(["VARCHAR"])) == {
+    assert f(pa.string(), columns(["VARCHAR"])) == {
         b"logicalType": b"TEXT",
         b"precision": b"38",
         b"scale": b"0",
         b"charLength": b"16777216",
     }
-    assert f(pa.decimal128(10, 2), rowtype(["DECIMAL(10,2)"])) == {
+    assert f(pa.decimal128(10, 2), columns(["DECIMAL(10,2)"])) == {
         b"logicalType": b"FIXED",
         b"precision": b"10",
         b"scale": b"2",
@@ -36,7 +42,7 @@ def test_with_sf_schema() -> None:
 
 def test_to_sf_casts_all_null_column_to_text() -> None:
     table = pa.table({"NULL_ONLY": pa.nulls(2)})
-    result = to_sf(table, rowtype(['"NULL"']))
+    result = to_sf_arrow(table, columns(['"NULL"']))
 
     assert result.schema.field(0).type == pa.string()
     metadata = result.schema.field(0).metadata
@@ -53,7 +59,7 @@ def test_ipc() -> None:
     )
 
     table = pa.Table.from_pandas(df)
-    table_bytes = to_ipc(table)
+    table_bytes = to_arrow_ipc(table)
 
     batch = next(iter(pa.ipc.open_stream(table_bytes)))
 
@@ -61,7 +67,7 @@ def test_ipc() -> None:
 
 
 def test_ipc_multiple_batches() -> None:
-    # to_sf combines timestamp chunks but not other columns, so columns can be chunked differently
+    # to_sf_arrow combines timestamp chunks but not other columns, so columns can be chunked differently
     schema = pa.schema(
         [
             pa.field("ID", pa.int64(), metadata={"logicalType": "FIXED"}),
@@ -72,7 +78,7 @@ def test_ipc_multiple_batches() -> None:
         [pa.chunked_array([[0, 1], [2, 3, 4]]), pa.chunked_array([["a", None, "é", "c", "d"]])], schema=schema
     )
 
-    result = pa.ipc.open_stream(to_ipc(table)).read_all()
+    result = pa.ipc.open_stream(to_arrow_ipc(table)).read_all()
 
     assert result.equals(table, check_metadata=True)
 

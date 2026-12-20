@@ -1,50 +1,39 @@
-from pathlib import Path
-
+import duckdb
 import pytest
 import sqlglot
 from sqlglot import Expr, exp
 
+from fakesnow.catalog.show import build_show_query, describe_table_sql
+from fakesnow.catalog.store import TableMetadataStore
 from fakesnow.dialect import parse_one
-from fakesnow.transforms import (
-    SUCCESS_NOP,
+from fakesnow.lowering import (
     alias_in_join,
     array_agg,
     array_agg_within_group,
     array_flatten,
     array_size,
     create_clone,
-    create_database,
-    create_file_format,
     date_trunc_date,
     dateadd_date_cast,
     dateadd_string_literal_timestamp_cast,
     datediff_string_literal_timestamp_cast,
-    describe_table,
     drop_schema_cascade,
-    extract_comment_on_columns,
-    float_to_double,
-    identifier,
+    get_to_number_args,
     indices_to_json_extract,
     information_schema_fs,
-    integer_precision,
     json_extract_cased_as_varchar,
     json_extract_cast_as_varchar,
     json_extract_precedence,
+    lower_data_type,
+    numeric_agg_implicit_cast,
     object_agg,
     object_construct,
     random,
     regex_replace,
     regex_substr,
-    result_scan,
     sample,
-    semi_structured_types,
-    set_schema,
     sha256,
-    show_schemas,
-    show_tables_etc,
     split,
-    tag,
-    timestamp_ntz,
     to_date,
     to_decimal,
     to_timestamp,
@@ -54,7 +43,16 @@ from fakesnow.transforms import (
     upper_case_unquoted_identifiers,
     values_columns,
 )
-from fakesnow.transforms.transforms import _get_to_number_args
+from fakesnow.planner import (
+    CreateDatabasePlan,
+    CreateFileFormatPlan,
+    NopPlan,
+    ResultScanPlan,
+    SqlPlan,
+    UseDatabasePlan,
+    UseSchemaPlan,
+    plan_statement,
+)
 
 
 def assert_unique_nodes_with_correct_parents(expression: Expr) -> None:
@@ -217,30 +215,32 @@ def test_create_clone() -> None:
 
 
 def test_create_database() -> None:
-    e = sqlglot.parse_one("create database foobar").transform(create_database)
-    assert e.sql() == "ATTACH DATABASE ':memory:' AS foobar"
-    assert e.args["create_db_name"] == "foobar"
-
-    assert (
-        sqlglot.parse_one("create database foobar").transform(create_database, db_path=Path("/tmp")).sql()
-        == "ATTACH DATABASE '/tmp/foobar.db' AS foobar"
+    plan = plan_statement(
+        parse_one("create database foobar"),
+        current_database=None,
+        current_schema=None,
+        database_set=False,
+        schema_set=False,
+        variables={},
+        params=None,
     )
+    assert plan == CreateDatabasePlan(database="FOOBAR", if_not_exists=False)
 
-    assert (
-        sqlglot.parse_one("create database foobar").transform(create_database, db_path=Path(".databases/")).sql()
-        == "ATTACH DATABASE '.databases/foobar.db' AS foobar"
+    plan_if_not_exists = plan_statement(
+        parse_one("create database if not exists foobar"),
+        current_database=None,
+        current_schema=None,
+        database_set=False,
+        schema_set=False,
+        variables={},
+        params=None,
     )
-
-    assert (
-        sqlglot.parse_one("create database if not exists foobar")
-        .transform(create_database, db_path=Path(".databases/"))
-        .sql()
-        == "ATTACH IF NOT EXISTS DATABASE '.databases/foobar.db' AS foobar"
-    )
+    assert plan_if_not_exists == CreateDatabasePlan(database="FOOBAR", if_not_exists=True)
 
 
 def test_describe_table() -> None:
-    assert "SELECT" in sqlglot.parse_one("describe table db1.schema1.table1").transform(describe_table).sql()
+    sql = describe_table_sql("DB1", "SCHEMA1", "TABLE1")
+    assert "SELECT" in sql and "WHERE table_catalog = 'DB1'" in sql
 
 
 def test_drop_schema_cascade() -> None:
@@ -436,53 +436,51 @@ def test_datediff_string_literal_timestamp_cast() -> None:
 
 
 def test_extract_comment_on_columns() -> None:
-    e = sqlglot.parse_one("ALTER TABLE ingredients ALTER amount COMMENT 'tablespoons'").transform(
-        extract_comment_on_columns
+    plan = plan_statement(
+        parse_one("ALTER TABLE ingredients ALTER amount COMMENT 'tablespoons'"),
+        current_database="DB1",
+        current_schema="SCHEMA1",
+        database_set=True,
+        schema_set=True,
+        variables={},
+        params=None,
     )
-    assert e.sql() == "SELECT 'Statement executed successfully.' AS status"
-    assert e.args["col_comments"] == [("amount", "tablespoons")]
-
-    # TODO
-    # e = sqlglot.parse_one(
-    #     "ALTER TABLE ingredients ALTER name DROP DEFAULT ALTER amount COMMENT 'tablespoons'"
-    # ).transform(extract_comment_on_columns)
-    # assert e.sql() == "ALTER TABLE ingredients ALTER name DROP DEFAULT"
-    # assert e.args["col_comments"] == [("amount", "tablespoons")]
+    assert isinstance(plan, NopPlan)
+    assert plan.commits_tx
 
 
 def test_float_to_double() -> None:
     assert (
         sqlglot.parse_one("create table example (f float, f4 float4, f8 float8, d double, r real)")
-        .transform(float_to_double)
+        .transform(lower_data_type)
         .sql()
         == "CREATE TABLE example (f DOUBLE, f4 DOUBLE, f8 DOUBLE, d DOUBLE, r DOUBLE)"
     )
 
 
 def test_identifier() -> None:
-    assert (
-        sqlglot.parse_one("select * from identifier('example')").transform(lambda e: identifier(e, [])).sql()
-        == "SELECT * FROM example"
-    )
+    def planned_expr(sql: str, params: list[str] | None = None) -> Expr:
+        plan = plan_statement(
+            parse_one(sql),
+            current_database="DB1",
+            current_schema="SCHEMA1",
+            database_set=True,
+            schema_set=True,
+            variables={},
+            params=params,
+        )
+        assert isinstance(plan, SqlPlan)
+        return plan.steps[0].expression
 
-    # verify the AST is correctly transformed, not just the SQL output, because the AST needs to be correct
-    # for other transforms
-    assert sqlglot.parse_one("""select * from identifier('foo.bar."baz"')""").transform(
-        lambda e: identifier(e, [])
-    ) == sqlglot.parse_one("""SELECT * FROM foo.bar."baz" """)
-
-    assert sqlglot.parse_one("""select * from identifier('"foo.bar.baz"')""").transform(
-        lambda e: identifier(e, [])
-    ) == sqlglot.parse_one("""SELECT * FROM "foo.bar.baz" """)
-
-    assert (
-        sqlglot.parse_one("select * from identifier(?)").transform(lambda e: identifier(e, ["example"])).sql()
-        == "SELECT * FROM example"
+    assert planned_expr("select * from identifier('example')").sql() == "SELECT * FROM example"
+    assert planned_expr("""select * from identifier('foo.bar."baz"')""") == sqlglot.parse_one(
+        """SELECT * FROM foo.bar."baz" """
     )
-    assert (
-        sqlglot.parse_one("select * from identifier(?)").transform(lambda e: identifier(e, ['"example"'])).sql()
-        == 'SELECT * FROM "example"'
+    assert planned_expr("""select * from identifier('"foo.bar.baz"')""") == sqlglot.parse_one(
+        """SELECT * FROM "foo.bar.baz" """
     )
+    assert planned_expr("select * from identifier(?)", ["example"]).sql() == "SELECT * FROM example"
+    assert planned_expr("select * from identifier(?)", ['"example"']).sql() == 'SELECT * FROM "example"'
 
 
 def test_indices_to_object() -> None:
@@ -525,7 +523,7 @@ def test_integer_precision() -> None:
             """,
             read="snowflake",
         )
-        .transform(integer_precision)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "CREATE TABLE example (XNUMBER82 DECIMAL(8, 2), XNUMBER BIGINT, XDECIMAL BIGINT, XNUMERIC BIGINT, XINT BIGINT, XINTEGER BIGINT, XBIGINT BIGINT, XSMALLINT BIGINT, XTINYINT BIGINT, XBYTEINT BIGINT)"  # noqa: E501
     )
@@ -684,10 +682,19 @@ def test_object_construct_star() -> None:
 
 
 def test_random() -> None:
-    e = sqlglot.parse_one("select random(420)").transform(random)
-
+    plan = plan_statement(
+        parse_one("select random(420)"),
+        current_database="DB1",
+        current_schema="SCHEMA1",
+        database_set=True,
+        schema_set=True,
+        variables={},
+        params=None,
+    )
+    assert isinstance(plan, SqlPlan)
+    assert plan.steps[0].seed == "420/2147483647-0.5"
+    e = plan.steps[0].expression.transform(random)
     assert e.sql(dialect="duckdb") == """SELECT CAST(((RANDOM() - 0.5) * 9223372036854775807) AS BIGINT)"""
-    assert e.args["seed"] == "420/2147483647-0.5"
 
 
 def test_regex_replace() -> None:
@@ -730,17 +737,17 @@ def test_sample() -> None:
 
 def test_semi_structured_types() -> None:
     assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name object)").transform(semi_structured_types).sql()
+        sqlglot.parse_one("CREATE TABLE table1 (name object)").transform(lower_data_type).sql()
         == "CREATE TABLE table1 (name JSON)"
     )
 
     assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name array)").transform(semi_structured_types).sql(dialect="duckdb")
+        sqlglot.parse_one("CREATE TABLE table1 (name array)").transform(lower_data_type).sql(dialect="duckdb")
         == "CREATE TABLE table1 (name JSON)"
     )
 
     assert (
-        sqlglot.parse_one("CREATE TABLE table1 (name variant)").transform(semi_structured_types).sql()
+        sqlglot.parse_one("CREATE TABLE table1 (name variant)").transform(lower_data_type).sql()
         == "CREATE TABLE table1 (name JSON)"
     )
 
@@ -753,67 +760,67 @@ def test_semi_structured_types_structured() -> None:
         "CREATE TABLE table1 (name OBJECT(a INT, b VARCHAR))",
     ]:
         assert (
-            sqlglot.parse_one(sql, read="snowflake").transform(semi_structured_types).sql(dialect="duckdb")
+            sqlglot.parse_one(sql, read="snowflake").transform(lower_data_type).sql(dialect="duckdb")
             == "CREATE TABLE table1 (name JSON)"
         )
 
     # structured types nested inside a type that isn't itself converted
     assert (
         sqlglot.parse_one("CREATE TABLE table1 (name MAP(VARCHAR, ARRAY(INT)))", read="snowflake")
-        .transform(semi_structured_types)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "CREATE TABLE table1 (name MAP(TEXT, JSON))"
     )
 
     assert (
         sqlglot.parse_one("CREATE TABLE table1 (name OBJECT(a INT NOT NULL) NOT NULL)", read="snowflake")
-        .transform(semi_structured_types)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "CREATE TABLE table1 (name JSON NOT NULL)"
     )
 
     assert (
         sqlglot.parse_one("SELECT col::ARRAY(VARCHAR)", read="snowflake")
-        .transform(semi_structured_types)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "SELECT CAST(col AS JSON)"
     )
     assert (
         sqlglot.parse_one("SELECT col::OBJECT(a INT)", read="snowflake")
-        .transform(semi_structured_types)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "SELECT CAST(col AS JSON)"
     )
 
 
 def test_show_tables_etc() -> None:
-    def _show_tables_etc(e: Expr) -> Expr:
-        return show_tables_etc(e, None, None)
+    store = TableMetadataStore(duckdb.connect())
 
-    assert (
-        sqlglot.parse_one("show objects in database", read="snowflake").transform(_show_tables_etc).sql()
-        == """SELECT * FROM _fs_global._fs_information_schema._fs_show_objects WHERE 1 = 1"""
+    q1 = build_show_query(sqlglot.parse_one("show objects in database", read="snowflake"), None, None, store)
+    assert q1.sql == "SELECT * FROM _fs_global._fs_information_schema._fs_show_objects"
+    assert q1.params == ()
+
+    q2 = build_show_query(sqlglot.parse_one("show objects in db1.schema1", read="snowflake"), None, None, store)
+    assert q2.sql == (
+        "SELECT * FROM _fs_global._fs_information_schema._fs_show_objects WHERE database_name = ? AND schema_name = ?"
+    )
+    assert q2.params == ("DB1", "SCHEMA1")
+
+    q3 = build_show_query(
+        sqlglot.parse_one("show terse objects in database db1 limit 10", read="snowflake"), None, None, store
     )
     assert (
-        sqlglot.parse_one("show objects in db1.schema1", read="snowflake").transform(_show_tables_etc).sql()
-        == """SELECT * FROM _fs_global._fs_information_schema._fs_show_objects WHERE 1 = 1 AND database_name = 'db1' AND schema_name = 'schema1'"""  # noqa: E501
+        q3.sql == "SELECT created_on, name, kind, database_name, schema_name "
+        "FROM _fs_global._fs_information_schema._fs_show_objects WHERE database_name = ? LIMIT 10"
     )
-    assert (
-        sqlglot.parse_one("show terse objects in database db1 limit 10", read="snowflake")
-        .transform(_show_tables_etc)
-        .sql()
-        == """SELECT created_on, name, kind, database_name, schema_name FROM _fs_global._fs_information_schema._fs_show_objects WHERE 1 = 1 AND database_name = 'db1' LIMIT 10"""  # noqa: E501
-    )
+    assert q3.params == ("DB1",)
 
 
 def test_show_schemas() -> None:
-    def _show_schemas(e: Expr) -> Expr:
-        return show_schemas(e, None)
-
-    assert (
-        sqlglot.parse_one("show terse schemas in database db1", read="snowflake").transform(_show_schemas).sql()
-        == "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas WHERE database_name = 'db1'"
-    )
+    store = TableMetadataStore(duckdb.connect())
+    q = build_show_query(sqlglot.parse_one("show terse schemas in database db1", read="snowflake"), None, None, store)
+    assert q.sql == "SELECT * FROM _fs_global._fs_information_schema._fs_show_schemas WHERE database_name = ?"
+    assert q.params == ("DB1",)
 
 
 def test_split() -> None:
@@ -823,26 +830,30 @@ def test_split() -> None:
 
 
 def test_tag() -> None:
-    assert sqlglot.parse_one("ALTER TABLE table1 SET TAG foo='bar'", read="snowflake").transform(tag) == SUCCESS_NOP
-    assert (
-        sqlglot.parse_one("ALTER TABLE db1.schema1.table1 SET TAG foo.bar='baz'", read="snowflake").transform(tag)
-        == SUCCESS_NOP
-    )
-    assert (
-        sqlglot.parse_one("ALTER TABLE table1 MODIFY COLUMN name1 SET TAG foo='bar'", read="snowflake").transform(tag)
-        == SUCCESS_NOP
-    )
-    assert (
-        sqlglot.parse_one("CREATE TAG cost_center COMMENT = 'cost_center tag'", read="snowflake").transform(tag)
-        == SUCCESS_NOP
-    )
-    assert sqlglot.parse_one("DROP TAG test_tag", read="snowflake").transform(tag) == SUCCESS_NOP
+    for sql in (
+        "ALTER TABLE table1 SET TAG foo='bar'",
+        "ALTER TABLE db1.schema1.table1 SET TAG foo.bar='baz'",
+        "ALTER TABLE table1 MODIFY COLUMN name1 SET TAG foo='bar'",
+        "CREATE TAG cost_center COMMENT = 'cost_center tag'",
+        "DROP TAG test_tag",
+    ):
+        plan = plan_statement(
+            parse_one(sql),
+            current_database="DB1",
+            current_schema="SCHEMA1",
+            database_set=True,
+            schema_set=True,
+            variables={},
+            params=None,
+        )
+        assert isinstance(plan, NopPlan)
+        assert plan.commits_tx
 
 
 def test_timestamp_ntz_ns() -> None:
     assert (
         sqlglot.parse_one("CREATE TABLE table1(ts TIMESTAMP_NTZ(9))", read="snowflake")
-        .transform(timestamp_ntz)
+        .transform(lower_data_type)
         .sql(dialect="duckdb")
         == "CREATE TABLE table1 (ts TIMESTAMP)"
     )
@@ -898,31 +909,22 @@ def test_to_variant() -> None:
 
 
 def test_use() -> None:
-    assert (
-        sqlglot.parse_one("use database marts").transform(set_schema, current_database=None).sql()
-        == "SET schema = 'marts.main'"
-    )
+    def plan_use(sql: str, db: str | None = "MARTS") -> object:
+        return plan_statement(
+            parse_one(sql),
+            current_database=db,
+            current_schema=None,
+            database_set=db is not None,
+            schema_set=False,
+            variables={},
+            params=None,
+        )
 
-    assert (
-        sqlglot.parse_one("use schema bar").transform(set_schema, current_database="foo").sql()
-        == "SET schema = 'foo.bar'"
-    )
-
-    assert (
-        sqlglot.parse_one("use schema foo.bar").transform(set_schema, current_database="marts").sql()
-        == "SET schema = 'foo.bar'"
-    )
-
-    # roles and warehouses have no duckdb equivalent, so they're a NOP rather than an error
-    assert (
-        sqlglot.parse_one("use role analyst").transform(set_schema, current_database="marts").sql()
-        == "SELECT 'Statement executed successfully.' AS status"
-    )
-
-    assert (
-        sqlglot.parse_one("use warehouse compute_wh").transform(set_schema, current_database="marts").sql()
-        == "SELECT 'Statement executed successfully.' AS status"
-    )
+    assert plan_use("use database marts", db=None) == UseDatabasePlan(database="MARTS")
+    assert plan_use("use schema bar", db="FOO") == UseSchemaPlan(database=None, schema="BAR")
+    assert plan_use("use schema foo.bar", db="MARTS") == UseSchemaPlan(database="FOO", schema="BAR")
+    assert isinstance(plan_use("use role analyst"), NopPlan)
+    assert isinstance(plan_use("use warehouse compute_wh"), NopPlan)
 
 
 def test__get_to_number_args() -> None:
@@ -930,18 +932,18 @@ def test__get_to_number_args() -> None:
     default_scale = exp.Literal(this="0", is_string=False)
 
     # SQLGlot normalizes omitted TO_NUMBER precision/scale arguments to Snowflake's
-    # defaults, so _get_to_number_args sees 38/0 even when they are not explicit.
+    # defaults, so get_to_number_args sees 38/0 even when they are not explicit.
     e = sqlglot.parse_one("to_number('100')", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (None, default_precision, default_scale)
+    assert get_to_number_args(e) == (None, default_precision, default_scale)
 
     e = sqlglot.parse_one("to_number('100', 10)", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (None, exp.Literal(this="10", is_string=False), default_scale)
+    assert get_to_number_args(e) == (None, exp.Literal(this="10", is_string=False), default_scale)
 
     e = sqlglot.parse_one("to_number('100', 10,2)", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (
+    assert get_to_number_args(e) == (
         None,
         exp.Literal(this="10", is_string=False),
         exp.Literal(this="2", is_string=False),
@@ -949,11 +951,11 @@ def test__get_to_number_args() -> None:
 
     e = sqlglot.parse_one("to_number('100', 'TM9')", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (exp.Literal(this="TM9", is_string=True), default_precision, default_scale)
+    assert get_to_number_args(e) == (exp.Literal(this="TM9", is_string=True), default_precision, default_scale)
 
     e = sqlglot.parse_one("to_number('100', 'TM9', 10)", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (
+    assert get_to_number_args(e) == (
         exp.Literal(this="TM9", is_string=True),
         exp.Literal(this="10", is_string=False),
         default_scale,
@@ -961,7 +963,7 @@ def test__get_to_number_args() -> None:
 
     e = sqlglot.parse_one("to_number('100', 'TM9', 10, 2)", read="snowflake")
     assert isinstance(e, exp.ToNumber)
-    assert _get_to_number_args(e) == (
+    assert get_to_number_args(e) == (
         exp.Literal(this="TM9", is_string=True),
         exp.Literal(this="10", is_string=False),
         exp.Literal(this="2", is_string=False),
@@ -1189,17 +1191,19 @@ def test_sha256_binary() -> None:
 
 
 def test_result_scan() -> None:
-    assert (
-        sqlglot.parse_one("SELECT * FROM TABLE(RESULT_SCAN('12345'))", read="snowflake")
-        .transform(result_scan)
-        .args.get("result_scan_sfqid")
-        == "12345"
+    plan = plan_statement(
+        parse_one("SELECT * FROM TABLE(RESULT_SCAN('12345'))"),
+        current_database="DB1",
+        current_schema="SCHEMA1",
+        database_set=True,
+        schema_set=True,
+        variables={},
+        params=None,
     )
+    assert plan == ResultScanPlan(sfqid="12345")
 
 
 def test_numeric_agg_implicit_cast() -> None:
-    from fakesnow.transforms.transforms import numeric_agg_implicit_cast
-
     # Cast SUM(amount) with column name preserved
     assert (
         sqlglot.parse_one("SELECT SUM(amount) FROM t").transform(numeric_agg_implicit_cast).sql()
@@ -1258,10 +1262,15 @@ def test_numeric_agg_implicit_cast() -> None:
     )
 
 
-def test_create_file_format_escapes_single_quotes_in_qualified_identifiers() -> None:
-    transformed = parse_one("""CREATE FILE FORMAT "db'1"."sch'1"."o'brien" TYPE = CSV""").transform(
-        lambda e: create_file_format(e, "DB1", "SCHEMA1")
+def test_create_file_format_preserves_single_quotes_in_qualified_identifiers() -> None:
+    plan = plan_statement(
+        parse_one("""CREATE FILE FORMAT "db'1"."sch'1"."o'brien" TYPE = CSV"""),
+        current_database="DB1",
+        current_schema="SCHEMA1",
+        database_set=True,
+        schema_set=True,
+        variables={},
+        params=None,
     )
-    sql = transformed.sql(dialect="duckdb")
-    assert "'o''brien', 'db''1', 'sch''1'" in sql
-    assert "name = 'o''brien' AND database_name = 'db''1' AND schema_name = 'sch''1'" in sql
+    assert isinstance(plan, CreateFileFormatPlan)
+    assert (plan.database, plan.schema, plan.name) == ("db'1", "sch'1", "o'brien")

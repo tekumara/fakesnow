@@ -288,3 +288,31 @@ def test_autocommit_false_runtime_failure_keeps_transaction(
         commit(conn, cur)
         conn.rollback()
         assert cur.execute("SELECT count(*) FROM runtime_failure").fetchone() == (1,)
+
+
+def test_set_autocommit_commits_explicit_begin_transaction(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute("CREATE OR REPLACE TABLE explicit_begin (id int)")
+        cur.execute("BEGIN")
+        cur.execute("INSERT INTO explicit_begin VALUES (1)")
+        conn.autocommit(False)
+        conn.rollback()
+        assert cur.execute("SELECT count(*) FROM explicit_begin").fetchone() == (1,)
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "ALTER TABLE nop_ddl ALTER id COMMENT 'column comment'",
+        "ALTER TABLE nop_ddl CLUSTER BY (id)",
+        "ALTER TABLE nop_ddl SET TAG foo='bar'",
+    ],
+)
+def test_nop_ddl_commits_active_transaction(conn: snowflake.connector.SnowflakeConnection, ddl: str) -> None:
+    conn.autocommit(False)
+    with conn.cursor() as cur:
+        cur.execute("CREATE OR REPLACE TABLE nop_ddl (id int)")
+        cur.execute("INSERT INTO nop_ddl VALUES (1)")
+        cur.execute(ddl)
+        conn.rollback()
+        assert cur.execute("SELECT count(*) FROM nop_ddl").fetchone() == (1,)

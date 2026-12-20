@@ -1,4 +1,4 @@
-"""Per-connection AST binder and table metadata coordinator for permanent and temporary tables."""
+"""Unified session catalog: AST name binding, metadata persistence, stages, file formats, users, SHOW, DESCRIBE."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import snowflake.connector.errors
 import sqlglot
@@ -13,7 +14,9 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
-from fakesnow.catalog_store import (
+from fakesnow.backend import decode_ident, encode_ident
+from fakesnow.catalog.show import ShowQuery, build_show_query, describe_info_schema_sql, describe_table_sql
+from fakesnow.catalog.store import (
     TEMP_CATALOG,
     TEMP_CONSTRAINTS_TABLE,
     TEMP_INFO_COLUMNS_VIEW,
@@ -29,19 +32,14 @@ from fakesnow.catalog_store import (
     ResolvedTable,
     TableMetadataStore,
     TempTable,
+    parts_from_var,
+    stage_not_found_error,
 )
-from fakesnow.expr import decode_ident
-from fakesnow.transforms.transforms import SUCCESS_NOP, describe_table, describe_table_sql
+from fakesnow.catalog.views import per_db_init_sql
+from fakesnow.storage import StageStorage, is_table_stage
 
-__all__ = [
-    "BoundStatement",
-    "LoadHistoryRecord",
-    "LogicalName",
-    "PermanentTable",
-    "ResolvedTable",
-    "SessionCatalog",
-    "TempTable",
-]
+if TYPE_CHECKING:
+    from fakesnow.backend import DuckDBSession
 
 
 @dataclass(frozen=True)
@@ -51,6 +49,7 @@ class BoundStatement:
     expression: Expr
     target: ResolvedTable | None
     _commit: Callable[[bool], None]
+    no_op: bool = False
 
     def commit(self, *, in_transaction: bool) -> None:
         self._commit(in_transaction)
@@ -94,30 +93,24 @@ class _PendingEffects:
     post_commit: list[Callable[[], None]] = field(default_factory=list)
 
 
-class SessionCatalog:
-    """Unified per-connection binder and table metadata owner for permanent and temporary tables.
+class Catalog:
+    """Unified per-session catalog owning all Snowflake namespaces, metadata, stages, formats, users, SHOW & DESCRIBE.
 
-    Snowflake scopes temporary tables to (session, database, schema, table) and resolves
-    unqualified query/DML/DESCRIBE names along SEARCH_PATH ($current, $public), checking
-    temporary before permanent within each schema, while unqualified DDL (CREATE, ALTER,
-    DROP, TRUNCATE, COMMENT ON TABLE) targets only $current.
-
-    DuckDB stores session temporary tables in a single flat temp.main namespace and does
-    not persist Snowflake-only metadata (VARCHAR(N) lengths or load history). SessionCatalog
-    owns statement binding and delegates post-execution metadata writes to TableMetadataStore:
-      - Table comments: DuckDB native COMMENT ON TABLE for both permanent and temporary tables.
-      - Temporary tables: temp.main overlay tables/views keyed by temp_id, cleaned up
-        automatically when the connection closes.
-      - Permanent tables: _fs_global._fs_information_schema._fs_columns_ext and per-database
-        _fs_information_schema._fs_load_history.
+    Public methods take logical (decoded) Snowflake database/schema/object names; DuckDB PUA
+    identifier encoding is handled strictly inside the catalog and backend layers.
     """
 
     def __init__(self, duck_conn: DuckDBPyConnection) -> None:
         self._store = TableMetadataStore(duck_conn)
+        self._session_id = uuid.uuid4().hex
 
-    def resolve_qualified(self, database: str, schema: str, table: str) -> TempTable | None:
-        """Resolve an explicit (database, schema, table) against live session temp tables."""
-        return self._store.resolve_qualified_temp(database, schema, table)
+    def init_database(self, duck: DuckDBSession, logical_db: str) -> None:
+        """Initialize a newly attached database with PUBLIC and Snowflake INFORMATION_SCHEMA views."""
+        if not duck.has_exact_schema(logical_db, "_fs_information_schema"):
+            duck.create_schema(logical_db, "PUBLIC")
+        duck.execute_raw(per_db_init_sql(logical_db))
+
+    # --- Load history ---
 
     def has_loaded_file(self, target: ResolvedTable, file_name: str) -> bool:
         """Return whether file_name was previously loaded into this table instance."""
@@ -126,6 +119,161 @@ class SessionCatalog:
     def record_load_history(self, target: ResolvedTable, records: Sequence[LoadHistoryRecord]) -> None:
         """Persist COPY INTO load-history rows for either a temporary or permanent table."""
         self._store.record_load_history(target, records)
+
+    # --- Stages, file formats, users ---
+
+    def create_stage(
+        self,
+        *,
+        database: str,
+        schema: str,
+        name: str,
+        url: str,
+        is_temp: bool,
+        replace: bool,
+        if_not_exists: bool,
+        storage: StageStorage,
+    ) -> str:
+        return self._store.create_stage(
+            database=database,
+            schema=schema,
+            name=name,
+            url=url,
+            is_temp=is_temp,
+            replace=replace,
+            if_not_exists=if_not_exists,
+            storage=storage,
+        )
+
+    def create_file_format(
+        self,
+        *,
+        database: str,
+        schema: str,
+        name: str,
+        format_type: str,
+        options: dict[str, Any],
+        comment: str,
+        replace: bool,
+        if_not_exists: bool,
+    ) -> str:
+        return self._store.create_file_format(
+            database=database,
+            schema=schema,
+            name=name,
+            format_type=format_type,
+            options=options,
+            comment=comment,
+            replace=replace,
+            if_not_exists=if_not_exists,
+        )
+
+    def lookup_file_format(
+        self,
+        name: str,
+        current_database: str | None,
+        current_schema: str | None,
+    ) -> dict[str, Any]:
+        return self._store.lookup_file_format(name, current_database, current_schema)
+
+    def create_user(self, name: str) -> str:
+        return self._store.create_user(name)
+
+    def resolve_stage_storage(self, database: str, schema: str, stage_name: str) -> str:
+        """Resolve a named or table stage to its storage key (for PUT / LIST)."""
+        fqname = f"{database}.{schema}.{stage_name}"
+        if is_table_stage(stage_name):
+            table_name = stage_name[1:]
+            if temp := self._store.resolve_qualified_temp(
+                encode_ident(database), encode_ident(schema), encode_ident(table_name)
+            ):
+                return f"{self._session_id}.{temp.temp_id}.%"
+            if self._store.permanent_table_exists_exact(database, schema, table_name):
+                return fqname
+            raise stage_not_found_error(fqname)
+
+        if self._store.lookup_named_stage_url(database, schema, stage_name) is None:
+            raise stage_not_found_error(fqname)
+        return fqname
+
+    def resolve_stage_url_for_copy(
+        self,
+        var: str,
+        current_database: str | None,
+        current_schema: str | None,
+        target: ResolvedTable,
+        storage: StageStorage,
+    ) -> str:
+        """Resolve a stage reference (without leading '@') to a concrete URL/directory for COPY INTO."""
+        stage_var, _, path = var.partition("/")
+        database, schema, stage_name = parts_from_var(stage_var, current_database, current_schema)
+        fqname = f"{database}.{schema}.{stage_name}"
+
+        if is_table_stage(stage_name):
+            storage_key = self.resolve_stage_storage(database, schema, stage_name)
+            owner = (database, schema, stage_name[1:])
+            decoded_target = (
+                decode_ident(target.database),
+                decode_ident(target.schema),
+                decode_ident(target.table),
+            )
+            if owner != decoded_target:
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=(
+                        f"SQL compilation error:\nAccess to the stage area of a table ({owner[2]}) "
+                        f"with the schema of another table ({decoded_target[2]}) is not allowed."
+                    ),
+                    errno=1023,
+                    sqlstate="42601",
+                )
+            url = storage.internal_dir(storage_key)
+        else:
+            named_url = self._store.lookup_named_stage_url(database, schema, stage_name)
+            if named_url is None:
+                raise stage_not_found_error(fqname)
+            url = named_url or storage.internal_dir(fqname)
+
+        return f"{url.rstrip('/')}/{path}" if path else url
+
+    # --- SHOW and DESCRIBE ---
+
+    def build_show_query(
+        self,
+        expression: Expr,
+        current_database: str | None,
+        current_schema: str | None,
+    ) -> ShowQuery:
+        return build_show_query(expression, current_database, current_schema, self._store)
+
+    def describe_sql(
+        self,
+        bound: BoundStatement,
+        current_database: str | None,
+        current_schema: str | None,
+    ) -> str:
+        """Build the Snowflake-compatible DESCRIBE TABLE/VIEW SQL for a bound statement."""
+        if isinstance(bound.target, TempTable):
+            t = bound.target
+            return describe_table_sql(
+                t.database,
+                t.schema,
+                t.table,
+                source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}",
+                constraint_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}",
+                constraint_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
+            )
+
+        table = bound.expression.find(exp.Table)
+        assert table is not None
+        enc_db = encode_ident(current_database) if current_database else None
+        enc_schema = encode_ident(current_schema) if current_schema else None
+        catalog = table.catalog or enc_db
+        schema = table.db or enc_schema
+        if schema == "_FS_INFORMATION_SCHEMA":
+            return describe_info_schema_sql(schema, table.name)
+        return describe_table_sql(catalog, schema, table.name)
+
+    # --- AST binding & metadata lifecycle ---
 
     def _search_path(self, current_schema: str | None) -> list[str]:
         schemas: list[str] = []
@@ -185,30 +333,33 @@ class SessionCatalog:
     def prepare(
         self,
         expression: Expr,
-        current_database: str | None,
-        current_schema: str | None,
+        logical_database: str | None,
+        logical_schema: str | None,
     ) -> BoundStatement:
-        """Bind a normalized Snowflake AST and capture pending metadata effects."""
+        """Bind a normalized (PUA-encoded) Snowflake AST and capture pending metadata effects."""
+        current_database = encode_ident(logical_database) if logical_database else None
+        current_schema = encode_ident(logical_schema) if logical_schema else None
+
         effects = _PendingEffects()
         resolved_target: ResolvedTable | None = None
         bound_expr = expression
 
-        def make_bound(expr_out: Expr, target: ResolvedTable | None) -> BoundStatement:
+        def make_bound(expr_out: Expr, target: ResolvedTable | None, *, no_op: bool = False) -> BoundStatement:
             return BoundStatement(
                 expression=expr_out,
                 target=target,
                 _commit=lambda in_tx: self._apply_effects(effects, in_transaction=in_tx),
+                no_op=no_op,
             )
 
         live = self._store.live_temp_tables()
         skip_ids: set[int] = set()
 
         # 1. Statement targets (must be classified distinctly from query sources).
-        if isinstance(expression, exp.Create) and not expression.args.get("merge_internal"):
+        if isinstance(expression, exp.Create):
             create_kind = str(expression.args.get("kind") or "").upper()
             is_temporary = bool(expression.find(exp.TemporaryProperty))
             if create_kind == "TABLE" or (create_kind == "VIEW" and is_temporary):
-                # A temporary view is named like a temporary table: DuckDB keeps both in its temp catalog.
                 resolved_target = self._prepare_create_table(
                     expression,
                     current_database,
@@ -222,11 +373,11 @@ class SessionCatalog:
             elif create_kind == "VIEW":
                 self._prepare_create_view(expression, skip_ids)
         elif isinstance(expression, exp.Comment) and str(expression.args.get("kind") or "").upper() == "TABLE":
-            replaced_expr, resolved_target = self._prepare_comment_on_table(
+            is_noop, resolved_target = self._prepare_comment_on_table(
                 expression, current_database, current_schema, live, effects
             )
-            if replaced_expr is not None:
-                return make_bound(replaced_expr, resolved_target)
+            if is_noop:
+                return make_bound(expression, resolved_target, no_op=True)
         elif isinstance(expression, exp.Drop) and (drop_kind := str(expression.args.get("kind") or "").upper()) in (
             "TABLE",
             "VIEW",
@@ -241,11 +392,11 @@ class SessionCatalog:
                 skip_ids,
             )
         elif isinstance(expression, exp.Alter) and str(expression.args.get("kind") or "").upper() == "TABLE":
-            replaced_expr, resolved_target = self._prepare_alter(
+            is_noop, resolved_target = self._prepare_alter(
                 expression, current_database, current_schema, live, effects, skip_ids
             )
-            if replaced_expr is not None:
-                return make_bound(replaced_expr, resolved_target)
+            if is_noop:
+                return make_bound(expression, resolved_target, no_op=True)
         elif isinstance(expression, exp.TruncateTable):
             self._prepare_truncate(expression, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Describe) and str(expression.args.get("kind") or "").upper() in (
@@ -257,34 +408,13 @@ class SessionCatalog:
             resolved_target = self._prepare_copy(expression, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Insert):
             self._prepare_dml_target(expression, current_database, current_schema, live, skip_ids, allow_alias=False)
-        elif isinstance(expression, (exp.Update, exp.Delete)):
+        elif isinstance(expression, (exp.Update, exp.Delete, exp.Merge)):
             self._prepare_dml_target(expression, current_database, current_schema, live, skip_ids, allow_alias=True)
 
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
         if self._store.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
             self._rewrite_references(bound_expr, current_database, current_schema, live, skip_ids)
         return make_bound(bound_expr, resolved_target)
-
-    def describe_sql(
-        self,
-        bound: BoundStatement,
-        current_database: str | None,
-        current_schema: str | None,
-    ) -> str:
-        """Build the Snowflake-compatible DESCRIBE TABLE/VIEW SQL for a bound statement."""
-        if isinstance(bound.target, TempTable):
-            t = bound.target
-            return describe_table_sql(
-                t.database,
-                t.schema,
-                t.table,
-                source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}",
-                constraint_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}",
-                constraint_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
-            )
-        return bound.expression.transform(lambda e: describe_table(e, current_database, current_schema)).sql(
-            dialect="duckdb"
-        )
 
     def _prepare_create_table(
         self,
@@ -408,11 +538,11 @@ class SessionCatalog:
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
         effects: _PendingEffects,
-    ) -> tuple[Expr | None, ResolvedTable | None]:
+    ) -> tuple[bool, ResolvedTable | None]:
         target = expression.this
         comment_expr = expression.args.get("expression")
         if not isinstance(target, exp.Table) or not isinstance(comment_expr, (exp.Literal, exp.RawString, exp.Var)):
-            return None, None
+            return False, None
 
         return self._prepare_table_comment(
             target,
@@ -434,17 +564,17 @@ class SessionCatalog:
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
         effects: _PendingEffects,
-    ) -> tuple[Expr | None, ResolvedTable | None]:
+    ) -> tuple[bool, ResolvedTable | None]:
         # DDL operates only in $current when unqualified (never falls back to $public).
         resolved = self._resolve_table(target, current_database, current_schema, live, allow_public_fallback=False)
         if resolved is None:
-            return None, None
+            return False, None
 
         if isinstance(resolved, PermanentTable) and not self._store.permanent_relation_exists(
             resolved.database, resolved.schema, resolved.table
         ):
             if if_exists:
-                return SUCCESS_NOP.copy(), None
+                return True, None
             raise snowflake.connector.errors.ProgrammingError(
                 msg=(
                     "SQL compilation error:\n"
@@ -460,7 +590,7 @@ class SessionCatalog:
             comment=comment,
             touch_last_altered=isinstance(resolved, TempTable),
         )
-        return SUCCESS_NOP.copy(), resolved
+        return True, resolved
 
     def _prepare_drop(
         self,
@@ -497,7 +627,7 @@ class SessionCatalog:
                     )
                 _rewrite_to_temp(table, resolved.physical_name, alias=None)
             elif drop_kind == "VIEW":
-                # a permanent view is dropped by DuckDB as it is, and a table of that name is not touched
+                # A permanent view is dropped by DuckDB as-is, and a table of that name is not touched.
                 continue
             effects.drops.append(resolved)
             if first_target is None:
@@ -512,11 +642,11 @@ class SessionCatalog:
         live: dict[LogicalName, TempTable],
         effects: _PendingEffects,
         skip_ids: set[int],
-    ) -> tuple[Expr | None, ResolvedTable | None]:
-        """Prepare ALTER TABLE, returning (replacement_expr, target) for catalog-only operations."""
+    ) -> tuple[bool, ResolvedTable | None]:
+        """Prepare ALTER TABLE, returning (is_noop, target) for catalog-only operations."""
         target = expression.this
         if not isinstance(target, exp.Table):
-            return None, None
+            return False, None
         skip_ids.add(id(target))
 
         if (
@@ -536,13 +666,13 @@ class SessionCatalog:
 
         resolved = self._resolve_table(target, current_database, current_schema, live, allow_public_fallback=False)
         if resolved is None:
-            return None, None
+            return False, None
 
         self._prepare_alter_constraints(expression, resolved, effects)
         actions = expression.args.get("actions") or []
         if not actions:
             # every action only declared a constraint, which Snowflake records without enforcing
-            return SUCCESS_NOP.copy(), resolved
+            return True, resolved
         if isinstance(resolved, PermanentTable):
             if (
                 len(actions) == 1
@@ -550,21 +680,20 @@ class SessionCatalog:
                 and isinstance(actions[0].this, exp.Table)
                 and (new_name := _ident_name(actions[0].this.this))
             ):
-                # DuckDB's ALTER TABLE RENAME keeps permanent tables in the same database and schema.
                 new_target = PermanentTable(resolved.database, resolved.schema, new_name)
                 if new_target.logical_name != resolved.logical_name:
                     effects.rename_perm = _PendingRenamePerm(old=resolved, new=new_target)
-                return None, new_target
+                return False, new_target
 
             if text_lengths := _extract_text_lengths(expression):
                 effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
-            return None, resolved
+            return False, resolved
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
             new_tbl = actions[0].this
             new_name = _ident_name(new_tbl.this)
             if not new_name:
-                return None, resolved
+                return False, resolved
             new_db = _ident_name(new_tbl.args.get("catalog")) or resolved.database
             new_schema = _ident_name(new_tbl.args.get("db")) or resolved.schema
             new_schema_oid = self._store.schema_oid(new_db, new_schema)
@@ -594,13 +723,13 @@ class SessionCatalog:
                 kind=resolved.kind,
             )
             effects.rename_temp = renamed
-            return SUCCESS_NOP.copy(), renamed
+            return True, renamed
 
         _rewrite_to_temp(target, resolved.physical_name, alias=None)
         effects.altered_temp = resolved
         if text_lengths := _extract_text_lengths(expression):
             effects.text_lengths = _PendingTextLengths(target=resolved, lengths=text_lengths)
-        return None, resolved
+        return False, resolved
 
     def _prepare_alter_constraints(
         self, expression: exp.Alter, target: ResolvedTable, effects: _PendingEffects
@@ -697,7 +826,7 @@ class SessionCatalog:
 
     def _prepare_dml_target(
         self,
-        expression: exp.Insert | exp.Update | exp.Delete,
+        expression: exp.Insert | exp.Update | exp.Delete | exp.Merge,
         current_database: str | None,
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
@@ -722,19 +851,13 @@ class SessionCatalog:
         live: dict[LogicalName, TempTable],
         skip_ids: set[int],
     ) -> None:
-        is_merge_internal = bool(expression.args.get("merge_internal"))
-
         # 1. Scope-based query sources (SELECT, JOIN, subqueries, CTE bodies).
         for scope in traverse_scope(expression):
-            self._rewrite_scope_sources(
-                scope, expression, current_database, current_schema, live, skip_ids, is_merge_internal
-            )
+            self._rewrite_scope_sources(scope, expression, current_database, current_schema, live, skip_ids)
 
-        # 2. Non-SELECT table sources not exposed by traverse_scope (DELETE USING, LIKE, CLONE).
+        # 2. Non-SELECT table sources not exposed by traverse_scope (DELETE USING, MERGE USING, LIKE, CLONE).
         for table in list(expression.find_all(exp.Table)):
             if id(table) in skip_ids or not isinstance(table.this, exp.Identifier):
-                continue
-            if is_merge_internal and _ident_name(table.this) == "MERGE_CANDIDATES":
                 continue
             parent = table.parent
             if isinstance(parent, (exp.Clone, exp.LikeProperty)):
@@ -754,15 +877,11 @@ class SessionCatalog:
         current_schema: str | None,
         live: dict[LogicalName, TempTable],
         skip_ids: set[int],
-        is_merge_internal: bool,
     ) -> None:
         tables = [
             source
             for source in scope.sources.values()
-            if isinstance(source, exp.Table)
-            and id(source) not in skip_ids
-            and isinstance(source.this, exp.Identifier)
-            and not (is_merge_internal and _ident_name(source.this) == "MERGE_CANDIDATES")
+            if isinstance(source, exp.Table) and id(source) not in skip_ids and isinstance(source.this, exp.Identifier)
         ]
         if not tables:
             return
