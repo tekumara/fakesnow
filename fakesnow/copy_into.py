@@ -503,15 +503,13 @@ class ReadCSV(FileTypeHandler):
             args.append(self.make_eq("skip", self.skip_header))
 
         if self.quote is not None:
-            quote = self.quote.replace("'", "''")
-            args.append(self.make_eq("quote", quote))
+            args.append(self.make_eq("quote", self.quote))
 
         if self.sep and self.sep != ",":
-            delimiter = self.sep.replace("'", "''")
-            args.append(self.make_eq("sep", delimiter))
+            args.append(self.make_eq("sep", self.sep))
 
         if self.null_if is not None:
-            args.append(self.make_eq("nullstr", [v.replace("'", "''") for v in self.null_if]))
+            args.append(self.make_eq("nullstr", self.null_if))
 
         if self.compression:
             args.append(self.make_eq("compression", self.compression))
