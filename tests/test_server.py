@@ -879,6 +879,24 @@ def test_server_put_rejects_path_outside_stage(server: dict) -> None:
         assert "While putting file(s) there was an error:" in str(excinfo.value)
 
 
+def test_server_array_bound_put_returns_upload_instructions(server_query: ServerQuery, tmp_path: Path) -> None:
+    server_file = tmp_path / "secret.csv"
+    server_file.write_text("1,2\n")
+    assert server_query("CREATE STAGE arr_stage")["success"]
+
+    result = server_query(
+        f"PUT 'file://{server_file}' @arr_stage",
+        bindings={"1": {"type": "TEXT", "value": ["dummy"]}},
+    )
+    assert result["success"] is True
+    assert result["data"]["command"] == "UPLOAD"
+    assert "stageInfo" in result["data"]
+
+    listed = server_query("LIST @arr_stage")
+    assert listed["success"] is True
+    assert listed["data"]["total"] == 0
+
+
 def test_server_bucket_upload_rejects_path_outside_bucket(server: dict) -> None:
     response = requests.put(f"http://{server['host']}:{server['port']}/fs_bucket//etc/passwd", data=b"x", timeout=5)
 

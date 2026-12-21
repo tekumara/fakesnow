@@ -369,18 +369,24 @@ class Session:
         rows: Iterable[Any],
         *,
         aggregate_all_dml: bool = True,
-    ) -> tuple[QueryResult | None, int | None]:
+        complete_local_puts: bool = False,
+    ) -> tuple[QueryResult | UploadSpec | None, int | None]:
         """Execute a statement across a sequence of parameter sets."""
         if fast := self._try_batch_insert(command, rows, is_batch=aggregate_all_dml):
             return fast
-        return self.execute_statements(((command, p) for p in rows), aggregate_all_dml=aggregate_all_dml)
+        return self.execute_statements(
+            ((command, p) for p in rows),
+            aggregate_all_dml=aggregate_all_dml,
+            complete_local_puts=complete_local_puts,
+        )
 
     def execute_statements(
         self,
         statements: Iterable[tuple[str, Sequence[Any] | dict[Any, Any] | None]],
         *,
         aggregate_all_dml: bool = True,
-    ) -> tuple[QueryResult | None, int | None]:
+        complete_local_puts: bool = False,
+    ) -> tuple[QueryResult | UploadSpec | None, int | None]:
         """Execute a sequence of (command, params) pairs, aggregating DML counts."""
         batch_counts: list[int] | None = None
         affected_count: int | None = None
@@ -389,7 +395,10 @@ class Session:
         for command, p in statements:
             outcome = self.execute(command, p)
             if isinstance(outcome, UploadSpec):
-                outcome = self.complete_local_put(outcome)
+                if complete_local_puts:
+                    outcome = self.complete_local_put(outcome)
+                else:
+                    return outcome, affected_count
             last_result = outcome
 
             if outcome.statement_type.is_dml:

@@ -275,6 +275,8 @@ class ConnectorApi:
                 batch_result, _ = await run_in_threadpool(
                     eng_session.execute_batch, sql_text, batch, aggregate_all_dml=True
                 )
+                if isinstance(batch_result, UploadSpec):
+                    return self._upload_response(request, sess.storage, batch_result)
                 if batch_result is None:
                     batch_result = QueryResult.from_rows((), (), statement_type=StatementType.UNKNOWN, rowcount=0)
                 return self._query_result_response(sess, batch_result)

@@ -231,10 +231,15 @@ class FakeSnowflakeCursor:
         self._reset()
         try:
             if self._paramstyle == "qmark":
-                result, affected_count = self._session.execute_batch(command, seqparams, aggregate_all_dml=False)
+                result, affected_count = self._session.execute_batch(
+                    command, seqparams, aggregate_all_dml=False, complete_local_puts=True
+                )
             else:
                 statements = (self._rewrite_with_params(command, p) for p in seqparams)
-                result, affected_count = self._session.execute_statements(statements, aggregate_all_dml=False)
+                result, affected_count = self._session.execute_statements(
+                    statements, aggregate_all_dml=False, complete_local_puts=True
+                )
+            assert not isinstance(result, UploadSpec)
             self._result = result
             self._rowcount_override = affected_count
             return self
