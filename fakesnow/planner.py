@@ -631,19 +631,16 @@ def _prepare_native_merge(expression: exp.Merge) -> tuple[exp.Merge, tuple[str, 
     for when in expression.args["whens"]:
         then = when.args.get("then")
         if isinstance(then, exp.Update):
-            # DuckDB rejects qualified column names on the LHS of UPDATE SET.
-            for eq in then.expressions:
-                if isinstance(eq, exp.EQ) and isinstance(eq.this, exp.Column):
-                    eq.this.set("catalog", None)
-                    eq.this.set("db", None)
-                    eq.this.set("table", None)
+            target_cols = [eq.this for eq in then.expressions if isinstance(eq, exp.EQ)]
         elif isinstance(then, exp.Insert) and isinstance(then.this, exp.Tuple):
-            # DuckDB rejects qualified column names in WHEN NOT MATCHED THEN INSERT (t.col, ...).
-            for col in then.this.expressions:
-                if isinstance(col, exp.Column):
-                    col.set("catalog", None)
-                    col.set("db", None)
-                    col.set("table", None)
+            target_cols = then.this.expressions
+        else:
+            continue
+        # Snowflake allows only 1-part table/alias qualifiers on MERGE target columns;
+        # leave catalog/db qualifiers intact so DuckDB rejects them as errno 1003.
+        for col in target_cols:
+            if isinstance(col, exp.Column) and not col.args.get("catalog") and not col.args.get("db"):
+                col.set("table", None)
     if len(ops) > 1:
         expression.set("returning", exp.Returning(expressions=[exp.var("merge_action")]))
     return expression, ops

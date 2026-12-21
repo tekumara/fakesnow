@@ -382,12 +382,31 @@ def test_merge_qualified_update_and_insert_columns(cur: snowflake.connector.curs
     cur.execute("""
         MERGE INTO db1.schema1.t USING (SELECT 1 AS id, 'new' AS val UNION ALL SELECT 2, 'ins') s
         ON db1.schema1.t.id = s.id
-        WHEN MATCHED THEN UPDATE SET db1.schema1.t.val = s.val
+        WHEN MATCHED THEN UPDATE SET t.val = s.val
         WHEN NOT MATCHED THEN INSERT (t.id, t.val) VALUES (s.id, s.val)
     """)
     assert cur.fetchall() == [(1, 1)]
     cur.execute("SELECT id, val FROM t ORDER BY id")
     assert cur.fetchall() == [(1, "new"), (2, "ins")]
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "WHEN MATCHED THEN UPDATE SET schema1.t.val = s.val",
+        "WHEN NOT MATCHED THEN INSERT (schema1.t.id, schema1.t.val) VALUES (s.id, s.val)",
+    ],
+)
+def test_merge_rejects_multi_part_qualified_target_columns(
+    cur: snowflake.connector.cursor.SnowflakeCursor, clause: str
+) -> None:
+    cur.execute("CREATE OR REPLACE TABLE t (id INT, val VARCHAR)")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(
+            f"MERGE INTO db1.schema1.t USING (SELECT 1 AS id, 'new' AS val) s ON db1.schema1.t.id = s.id {clause}"
+        )
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
 
 
 def test_merge_single_op_with_merge_action_column(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
