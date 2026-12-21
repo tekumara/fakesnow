@@ -79,7 +79,7 @@ class ServerSession:
 
 shared_fs = FakeSnow()
 sessions: dict[str, ServerSession] = {}
-
+_path_fs: dict[str, FakeSnow] = {}
 
 @dataclass
 class ServerError(Exception):
@@ -113,7 +113,10 @@ async def login_request(request: Request) -> JSONResponse:
     if db_path := session_params.get("FAKESNOW_DB_PATH"):
         # isolated creates a new in-memory database, rather than using the shared in-memory database
         # so this connection won't share any tables with other connections
-        fs = FakeSnow() if db_path == ":isolated:" else FakeSnow(db_path=db_path)
+        if db_path == ":isolated:":
+            fs = FakeSnow()
+        else:
+            fs = _path_fs.setdefault(str(db_path), FakeSnow(db_path=db_path))
     else:
         # share the in-memory database across connections
         fs = shared_fs

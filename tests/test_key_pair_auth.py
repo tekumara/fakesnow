@@ -11,6 +11,7 @@ import base64
 import json
 import time
 from collections.abc import Callable, Generator, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,6 +22,7 @@ from duckdb import DuckDBPyConnection
 from snowflake.connector.cursor import SnowflakeCursorBase
 from snowflake.connector.errors import DatabaseError
 
+import fakesnow
 from fakesnow import users
 from fakesnow.instance import FakeSnow
 from tests import keys
@@ -301,3 +303,17 @@ def test_expired_key_pair_cannot_authenticate(with_key_pair: DuckDBPyConnection)
         394304,
         "JWT_TOKEN_INVALID_PUBLIC_KEY_FINGERPRINT_MISMATCH",
     )
+
+
+# Persistent mode. db_path persists each user database to its own file, but _fs_global, which
+# holds the account-level users and key pairs, is always attached as :memory:. The server builds
+# a new FakeSnow per login whenever FAKESNOW_DB_PATH is set.
+def test_login_with_key_registered_through_an_earlier_connection(tmp_path: Path) -> None:
+    with fakesnow.server(session_parameters={"FAKESNOW_DB_PATH": str(tmp_path)}) as server:
+        with (
+            snowflake.connector.connect(**server, database="db1", schema="schema1") as conn,
+            conn.cursor() as cur,
+        ):
+            cur.execute(f"CREATE USER persisted RSA_PUBLIC_KEY = '{keys.public_key()}'")
+
+        assert connect(server, "persisted") == [(1,)]
