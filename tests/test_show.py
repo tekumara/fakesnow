@@ -411,6 +411,13 @@ def test_show_schemas(dcur: snowflake.connector.cursor.SnowflakeCursor):
     assert dcur.fetchall() == [
         {
             "created_on": datetime.datetime(1970, 1, 1, 0, 0, tzinfo=pytz.utc),
+            "name": "INFORMATION_SCHEMA",
+            "kind": None,
+            "database_name": "DB1",
+            "schema_name": None,
+        },
+        {
+            "created_on": datetime.datetime(1970, 1, 1, 0, 0, tzinfo=pytz.utc),
             "name": "PUBLIC",
             "kind": None,
             "database_name": "DB1",
@@ -419,13 +426,6 @@ def test_show_schemas(dcur: snowflake.connector.cursor.SnowflakeCursor):
         {
             "created_on": datetime.datetime(1970, 1, 1, 0, 0, tzinfo=pytz.utc),
             "name": "SCHEMA1",
-            "kind": None,
-            "database_name": "DB1",
-            "schema_name": None,
-        },
-        {
-            "created_on": datetime.datetime(1970, 1, 1, 0, 0, tzinfo=pytz.utc),
-            "name": "information_schema",
             "kind": None,
             "database_name": "DB1",
             "schema_name": None,
@@ -961,9 +961,9 @@ def test_show_schemas_in_database_without_keyword(dcur: snowflake.connector.curs
 
     dcur.execute("show schemas in db2")
     assert [(r["database_name"], r["name"]) for r in dcur.fetchall()] == [
+        ("DB2", "INFORMATION_SCHEMA"),
         ("DB2", "PUBLIC"),
         ("DB2", "SS_B"),
-        ("DB2", "information_schema"),
     ]
 
 

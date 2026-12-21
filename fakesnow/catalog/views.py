@@ -488,7 +488,7 @@ create view if not exists _fs_global._fs_information_schema._fs_show_schemas as
 select
     to_timestamp(0)::timestamptz as 'created_on',
     case
-        when schema_name = '_fs_information_schema' then 'information_schema'
+        when schema_name = '_fs_information_schema' then 'INFORMATION_SCHEMA'
         else {sql_decode("schema_name")}
     end as 'name',
     NULL as 'kind',
@@ -496,7 +496,8 @@ select
     NULL as 'schema_name'
 from information_schema.schemata
 where not catalog_name in ('memory', 'system', 'temp', '_fs_global')
-  and not schema_name in ('main', 'pg_catalog');
+  and not schema_name in ('main', 'pg_catalog')
+order by database_name, name;
 
 create view if not exists _fs_global._fs_information_schema._fs_show_procedures as
 SELECT
