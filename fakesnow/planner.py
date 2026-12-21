@@ -20,6 +20,8 @@ from fakesnow.types import StatementType
 
 Params = Sequence[Any] | dict[Any, Any] | None
 
+MAX_IDENTIFIER_LENGTH = 255
+
 
 @dataclass(frozen=True)
 class NopPlan:
@@ -300,6 +302,19 @@ def _missing_qualifiers(node: exp.Table) -> tuple[bool, bool]:
         return False, False
 
     return not node.args.get("catalog"), not node.args.get("db")
+
+
+def check_identifier_lengths(expression: Expr) -> None:
+    """Enforce Snowflake's 255-character limit on identifiers."""
+    for ident in expression.find_all(exp.Identifier):
+        name = ident.this
+        if isinstance(name, str) and len(name) > MAX_IDENTIFIER_LENGTH:
+            display = name if ident.quoted else name.upper()
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nIdentifier '{display}' exceeds maximum length limit of 255 characters.",
+                errno=2025,
+                sqlstate="42602",
+            )
 
 
 def check_db_and_schema(expression: Expr, *, database_set: bool, schema_set: bool) -> None:
@@ -796,8 +811,9 @@ def plan_statement(
     binder = ParamBinder(expression, params)
     expression = _resolve_dynamic_identifiers(expression, binder)
 
-    # 5. Validate unqualified table/schema references.
+    # 5. Validate unqualified table/schema references and identifier length limits.
     check_db_and_schema(expression, database_set=database_set, schema_set=schema_set)
+    check_identifier_lengths(expression)
 
     # 6. Classify into closed typed Plan union.
     if (

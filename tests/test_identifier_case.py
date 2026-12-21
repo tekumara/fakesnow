@@ -679,3 +679,34 @@ def test_copy_into_parquet_single_variant_with_lowercase_columns(
 
     dcur.execute('SELECT "payload":event_id::INT AS id, "payload":label::VARCHAR AS label FROM "events"')
     assert dcur.fetchall() == [{"ID": 1, "LABEL": "click"}]
+
+
+def test_identifier_max_length_255_allowed(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    name = "a" * 255
+    cur.execute(f"CREATE SCHEMA {name}")
+    cur.execute(f"CREATE TABLE {name}.{name} ({name} INT)")
+    assert cur.execute(f"SELECT {name} FROM {name}.{name}").fetchall() == []
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"CREATE SCHEMA {'s' * 256}",
+        f"CREATE TABLE {'t' * 256} (a INT)",
+        f"CREATE TABLE t_ok ({'c' * 256} INT)",
+    ],
+)
+def test_identifier_exceeding_255_chars_rejected(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    sql: str,
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(sql)
+    assert "exceeds maximum length limit of 255 characters" in str(excinfo.value)
+
+
+def test_alter_table_rename_exceeding_255_chars_rejected(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TABLE t_short (a INT)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"ALTER TABLE t_short RENAME TO {'t' * 256}")
+    assert "exceeds maximum length limit of 255 characters" in str(excinfo.value)
