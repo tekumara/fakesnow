@@ -17,7 +17,7 @@ def test_patch_nop_regexes():
 
 def test_patch_nop_regexes_execute_string() -> None:
     with fakesnow.patch(nop_regexes=["^CALL.*"]), snowflake.connector.connect() as conn:
-        cursors = list(conn.execute_string("CALL this_procedure_does_not_exist();"))
+        cursors = list(conn.execute_string("call this_procedure_does_not_exist('foo', 'bar);"))
         assert len(cursors) == 1
         assert cursors[0].fetchall() == [("Statement executed successfully.",)]
 

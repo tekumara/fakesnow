@@ -6,6 +6,7 @@ import importlib
 import json
 import struct
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from io import StringIO
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, Self
 
@@ -14,9 +15,8 @@ import snowflake.connector
 import snowflake.connector.errors
 from snowflake.connector.cursor import DictCursor, ResultMetadata, SnowflakeCursor
 from snowflake.connector.result_batch import ResultBatch
-from sqlglot import Expr, exp
+from snowflake.connector.util_text import split_statements
 
-from fakesnow.dialect import parse
 from fakesnow.engine import FakeSnow, Session
 from fakesnow.types import Column, QueryResult, UploadSpec
 from fakesnow.wire.codec import columns_to_result_metadata
@@ -106,9 +106,9 @@ class FakeSnowflakeConnection:
         **kwargs: Any,
     ) -> Iterable[FakeSnowflakeCursor]:
         cursors = [
-            self.cursor(cursor_class).execute_parsed(e)
-            for e in parse(sql_text)
-            if e and not isinstance(e, exp.Semicolon)
+            self.cursor(cursor_class).execute(sql)
+            for sql, is_put_or_get in split_statements(StringIO(sql_text), remove_comments=remove_comments)
+            if is_put_or_get is not None
         ]
         return cursors if return_cursors else []
 
@@ -213,9 +213,6 @@ class FakeSnowflakeCursor:
     ) -> FakeSnowflakeCursor:
         command, params = self._rewrite_with_params(command, params)
         return self._execute_single(lambda: self._session.execute(command, params))
-
-    def execute_parsed(self, expression: Expr) -> FakeSnowflakeCursor:
-        return self._execute_single(lambda: self._session.execute_parsed(expression))
 
     def execute_async(
         self,

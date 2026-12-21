@@ -300,22 +300,15 @@ class Session:
                 stmt_type = StatementType.UNKNOWN
             return self._cache(QueryResult.status(statement_type=stmt_type))
 
-        return self.execute_parsed(parse_one(command), params, check_nop=False)
+        return self._execute_parsed(parse_one(command), params)
 
-    def execute_parsed(
+    def _execute_parsed(
         self,
         expression: Expr,
         params: Sequence[Any] | dict[Any, Any] | None = None,
-        *,
-        check_nop: bool = True,
     ) -> QueryResult | UploadSpec:
         """Plan and execute an already-parsed Snowflake AST."""
         try:
-            if check_nop and self.nop_regexes:
-                sql_text = expression.sql(dialect="snowflake")
-                if any(re.match(p, sql_text, re.IGNORECASE) for p in self.nop_regexes):
-                    return self._cache(QueryResult.status(statement_type=statement_type_of(expression)))
-
             plan = plan_statement(
                 expression,
                 current_database=self._database,
@@ -370,7 +363,7 @@ class Session:
         expression.set("expression", exp.select(exp.Star()).from_(exp.table_(batch_name, db="main", catalog="temp")))
         self._duck.raw.register(batch_name, pa.Table.from_arrays(columns, names=[f"_c{i}" for i in range(num_cols)]))
         try:
-            outcome = self.execute_parsed(expression, check_nop=False)
+            outcome = self._execute_parsed(expression)
         finally:
             self._duck.raw.unregister(batch_name)
         assert isinstance(outcome, QueryResult)

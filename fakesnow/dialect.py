@@ -477,18 +477,24 @@ def raw_identifier(name: str, *, quoted: bool | None = None) -> exp.Identifier:
     return ident
 
 
-def parse(command: str) -> list[Expr | None]:
-    try:
-        return sqlglot.parse(command, read=_Snowflake)
-    except ParseError as error:
-        raise syntax_error(error) from None
-
-
 def parse_one(command: str) -> Expr:
     try:
-        return sqlglot.parse_one(command, read=_Snowflake)
+        expressions = [
+            e for e in sqlglot.parse(command, read=_Snowflake) if e is not None and not isinstance(e, exp.Semicolon)
+        ]
     except ParseError as error:
         raise syntax_error(error) from None
+    if not expressions:
+        raise snowflake.connector.errors.ProgrammingError(
+            msg="SQL compilation error:\nEmpty SQL statement.", errno=900, sqlstate="42601"
+        )
+    if len(expressions) > 1:
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=f"Actual statement count {len(expressions)} did not match the desired statement count 1.",
+            errno=8,
+            sqlstate="0A000",
+        )
+    return expressions[0]
 
 
 def statement_type_of(expression: Expr) -> StatementType:

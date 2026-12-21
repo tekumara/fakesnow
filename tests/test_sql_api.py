@@ -361,3 +361,20 @@ def test_sql_api_shutdown_interrupts_running_async_statement() -> None:
         srv.should_exit = True
         thread.join(timeout=10)
         assert not thread.is_alive()
+
+
+def test_sql_api_logs_raw_sql(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], api: tuple[str, dict[str, str], str]
+) -> None:
+    monkeypatch.setenv("FAKESNOW_DEBUG", "snowflake")
+    assert submit(api, "SELECT 1;").status_code == 200
+    assert "SELECT 1;" in capsys.readouterr().err
+
+
+def test_sql_api_rejects_multiple_statements(api: tuple[str, dict[str, str], str]) -> None:
+    response = submit(api, "select 1; select 2")
+    assert response.status_code == 422
+    error = response.json()
+    assert error["code"] == "000008"
+    assert error["sqlState"] == "0A000"
+    assert "Actual statement count 2 did not match the desired statement count 1." in error["message"]

@@ -19,7 +19,6 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from fakesnow.dialect import parse
 from fakesnow.engine import FakeSnow, Session
 from fakesnow.types import QueryResult
 from fakesnow.wire.codec import columns_to_sql_api_rowtype, from_binding, to_json_rows
@@ -215,11 +214,6 @@ class SqlApi:
     def _execute(
         self, statement: Statement, body: dict[str, Any], bindings: dict[str, Any] | None, nullable: bool
     ) -> dict[str, Any]:
-        expressions = [expression for expression in parse(body["statement"]) if expression is not None]
-        if len(expressions) != 1:
-            raise snowflake.connector.errors.ProgrammingError(
-                msg="Exactly one SQL statement is supported.", errno=1003, sqlstate="42000"
-            )
         if statement.cancelled:
             return {}
         session = self.fs.open_session(body.get("database"), body.get("schema"))
@@ -227,7 +221,7 @@ class SqlApi:
             if statement.cancelled:
                 return {}
             statement.session = session
-            result = session.execute_parsed(expressions[0], bindings)
+            result = session.execute(body["statement"], bindings)
             if not isinstance(result, QueryResult):
                 raise snowflake.connector.errors.ProgrammingError(
                     msg="PUT is not supported via the SQL API.",
