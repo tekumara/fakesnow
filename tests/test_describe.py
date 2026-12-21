@@ -69,6 +69,22 @@ def test_describe(cur: snowflake.connector.cursor.SnowflakeCursor):
     assert cur.description == expected_metadata
 
 
+def test_describe_clears_previous_result(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("SELECT 1 AS old_col")
+    old_sfqid = cur.sfqid
+    desc = cur.describe("SELECT 'new' AS new_col")
+
+    assert desc is not None
+    assert [d.name for d in desc] == ["NEW_COL"]
+    assert cur.description is not None
+    assert [d.name for d in cur.description] == ["NEW_COL"]
+    assert cur.sfqid is not None
+    assert cur.sfqid != old_sfqid
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.fetchone()
+    assert excinfo.value.errno == 252009
+
+
 def test_describe_semi_structured_access(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     # test semi-structured ops return variant ie: type_code=5
     # fmt: off

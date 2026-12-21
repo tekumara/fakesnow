@@ -266,12 +266,14 @@ class Session:
             array_bind_supported=stmt_type == StatementType.INSERT,
         )
 
-    def describe_query(self, command: str, params: Sequence[Any] | dict[Any, Any] | None = None) -> tuple[Column, ...]:
+    def describe_query(
+        self, command: str, params: Sequence[Any] | dict[Any, Any] | None = None
+    ) -> tuple[str, tuple[Column, ...]]:
         """Describe a query's result columns via DESCRIBE (DB-API cursor.describe)."""
         res = self.execute(f"DESCRIBE {command}", params)
         assert isinstance(res, QueryResult)
         rows = list(zip(*(col.to_pylist() for col in res.table.columns), strict=True))
-        return describe_rows_to_columns(rows)
+        return res.sfqid, describe_rows_to_columns(rows)
 
     def execute(
         self,

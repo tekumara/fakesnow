@@ -18,7 +18,7 @@ from sqlglot import Expr, exp
 
 from fakesnow.dialect import parse
 from fakesnow.engine import FakeSnow, Session
-from fakesnow.types import QueryResult, UploadSpec
+from fakesnow.types import Column, QueryResult, UploadSpec
 from fakesnow.wire.codec import columns_to_result_metadata
 
 if TYPE_CHECKING:
@@ -138,6 +138,7 @@ class FakeSnowflakeCursor:
         self._paramstyle = paramstyle
         self._use_dict_result = use_dict_result
         self._result: QueryResult | None = None
+        self._described: tuple[str, tuple[Column, ...]] | None = None
         self._fetch_index = 0
         self._rowcount_override: int | None = None
         self._sqlstate: str | None = None
@@ -158,6 +159,7 @@ class FakeSnowflakeCursor:
 
     def close(self) -> bool:
         self._result = None
+        self._described = None
         self._fetch_index = 0
         self._rowcount_override = None
         return True
@@ -166,6 +168,7 @@ class FakeSnowflakeCursor:
         self._sqlstate = None
         self._prefetch_hook = None
         self._result = None
+        self._described = None
         self._fetch_index = 0
         self._rowcount_override = None
 
@@ -182,17 +185,21 @@ class FakeSnowflakeCursor:
             raise
 
     def describe(self, command: str, *args: Any, **kwargs: Any) -> list[ResultMetadata]:
+        self._reset()
         params = args[0] if args else kwargs.get("params")
         command, params = self._rewrite_with_params(command, params)
         try:
-            self._sqlstate = None
-            return columns_to_result_metadata(self._session.describe_query(command, params))
+            sfqid, cols = self._session.describe_query(command, params)
+            self._described = (sfqid, cols)
+            return columns_to_result_metadata(cols)
         except snowflake.connector.errors.ProgrammingError as e:
             self._sqlstate = e.sqlstate
             raise
 
     @property
     def description(self) -> list[ResultMetadata] | None:
+        if self._described is not None:
+            return columns_to_result_metadata(self._described[1])
         if self._result is None:
             return None
         return columns_to_result_metadata(self._result.columns)
@@ -258,18 +265,26 @@ class FakeSnowflakeCursor:
             if result.is_put:
                 raise snowflake.connector.errors.ProgrammingError(msg="Result not found", errno=612, sqlstate="02000")
             self._result = result
+            self._described = None
             self._fetch_index = 0
             self._rowcount_override = None
             self._prefetch_hook = None
 
         self._prefetch_hook = prefetch
 
-    def fetchall(self) -> list[tuple] | list[dict]:
+    def _open_result(self) -> QueryResult:
         if self._prefetch_hook is not None:
             self._prefetch_hook()
         if self._result is None:
+            if self._described is not None:
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg="No results available (not produced by this query)", errno=252009
+                )
             raise TypeError("No open result set")
-        return self.fetchmany(self._result.table.num_rows)
+        return self._result
+
+    def fetchall(self) -> list[tuple] | list[dict]:
+        return self.fetchmany(self._open_result().table.num_rows)
 
     def fetch_pandas_all(self, **kwargs: Any) -> pd.DataFrame:
         if self._prefetch_hook is not None:
@@ -284,12 +299,7 @@ class FakeSnowflakeCursor:
 
     def fetchmany(self, size: int | None = None) -> list[tuple] | list[dict]:
         size = size or self.arraysize
-        if self._prefetch_hook is not None:
-            self._prefetch_hook()
-        if self._result is None:
-            raise TypeError("No open result set")
-
-        tslice = self._result.table.slice(offset=self._fetch_index, length=size)
+        tslice = self._open_result().table.slice(offset=self._fetch_index, length=size)
         self._fetch_index += size
         return tslice.to_pylist() if self._use_dict_result else list(_iter_arrow_tuples(tslice))
 
@@ -306,6 +316,8 @@ class FakeSnowflakeCursor:
 
     @property
     def sfqid(self) -> str | None:
+        if self._described is not None:
+            return self._described[0]
         return self._result.sfqid if self._result is not None else None
 
     @property
