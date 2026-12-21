@@ -1031,3 +1031,23 @@ def test_show_databases_like_qmark(qdcur: snowflake.connector.cursor.DictCursor)
 
     qdcur.execute("show databases like ?", ("ALPHA_%",))
     assert [r["name"] for r in qdcur.fetchall()] == ["ALPHA_DB"]
+
+
+@pytest.fixture
+def ndcur(_fakesnow: None) -> Iterator[snowflake.connector.cursor.DictCursor]:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="numeric") as conn,
+        conn.cursor(snowflake.connector.cursor.DictCursor) as cur,
+    ):
+        yield cur
+
+
+def test_show_tables_like_and_limit_numeric_reversed(ndcur: snowflake.connector.cursor.DictCursor) -> None:
+    ndcur.execute("create table t1 (id int)")
+    ndcur.execute("create table t2 (id int)")
+    ndcur.execute("create table other (id int)")
+
+    ndcur.execute("show tables like :2 limit :1", (1, "T%"))
+    rows = ndcur.fetchall()
+    assert len(rows) == 1
+    assert rows[0]["name"].startswith("T")

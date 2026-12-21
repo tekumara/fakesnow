@@ -194,13 +194,15 @@ def _take_show_param(
     if isinstance(client_params, dict):
         if name is not None and name in client_params:
             return client_params[name]
-    elif (
-        isinstance(client_params, Sequence)
-        and not isinstance(client_params, (str, bytes))
-        and pos_index < len(client_params)
-    ):
-        return client_params[pos_index]
-    missing = name if isinstance(client_params, dict) and name is not None else pos_index + 1
+        missing: str | int = name if name is not None else pos_index + 1
+    elif isinstance(client_params, Sequence) and not isinstance(client_params, (str, bytes)):
+        is_numeric = name is not None and name.isascii() and name.isdigit()
+        index = int(name) - 1 if is_numeric else pos_index
+        if 0 <= index < len(client_params):
+            return client_params[index]
+        missing = name if is_numeric else pos_index + 1
+    else:
+        missing = pos_index + 1
     raise snowflake.connector.errors.ProgrammingError(
         msg=f"Invalid Input Error: Values were not provided for the following parameters: {missing}",
         errno=2049,
