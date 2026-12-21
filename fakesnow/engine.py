@@ -296,7 +296,9 @@ class Session:
         if self.nop_regexes and any(re.match(p, command, re.IGNORECASE) for p in self.nop_regexes):
             try:
                 stmt_type = statement_type_of(parse_one(command))
-            except (snowflake.connector.errors.ProgrammingError, TokenError):
+            except (snowflake.connector.errors.ProgrammingError, TokenError) as e:
+                if isinstance(e, snowflake.connector.errors.ProgrammingError) and e.errno == 8:
+                    raise
                 stmt_type = StatementType.UNKNOWN
             return self._cache(QueryResult.status(statement_type=stmt_type))
 

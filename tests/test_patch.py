@@ -22,6 +22,19 @@ def test_patch_nop_regexes_execute_string() -> None:
         assert cursors[0].fetchall() == [("Statement executed successfully.",)]
 
 
+def test_patch_nop_regexes_rejects_multiple_statements() -> None:
+    with (
+        fakesnow.patch(nop_regexes=["^SELECT"]),
+        snowflake.connector.connect() as conn,
+        conn.cursor() as cur,
+        pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo,
+    ):
+        cur.execute("select 1; select 2")
+
+    assert excinfo.value.errno == 8
+    assert excinfo.value.sqlstate == "0A000"
+
+
 def test_patch_invalid_extra_target_cleans_up() -> None:
     with pytest.raises(ModuleNotFoundError):  # noqa: SIM117
         with fakesnow.patch(extra_targets="nonexistent_module_xyz.connect"):
