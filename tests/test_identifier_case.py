@@ -638,7 +638,7 @@ def test_quoted_lowercase_sequence_nextval(
 
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         dcur.execute("SELECT my_seq.nextval")
-    assert excinfo.value.errno == 2003
+    assert (excinfo.value.errno, excinfo.value.sqlstate) == (904, "42000")
 
 
 def test_quoted_lowercase_ctas_select_star(

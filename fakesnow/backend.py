@@ -200,7 +200,12 @@ def translate_duckdb_error(
 
     if isinstance(error, duckdb.CatalogException):
         msg = decode_ident(cast(str, error.args[0]).split("\n")[0])
-        errno, sqlstate = (2043, "02000") if is_use_op else (2003, "42S02")
+        if is_use_op:
+            errno, sqlstate = 2043, "02000"
+        elif "Sequence with name" in msg and not isinstance(transformed, (exp.Drop, exp.Alter)):
+            errno, sqlstate = 904, "42000"
+        else:
+            errno, sqlstate = 2003, "42S02"
         return snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate)
 
     if isinstance(error, duckdb.ConnectionException):
