@@ -1014,3 +1014,20 @@ def test_show_tables_like_missing_binding_raises(qdcur: snowflake.connector.curs
 def test_show_parameters_like_qmark(qdcur: snowflake.connector.cursor.DictCursor) -> None:
     qdcur.execute("show parameters like ?", ("TIME%",))
     assert qdcur.fetchall() == [TIMEZONE_PARAMETER]
+
+
+def test_show_schemas_like_and_limit_qmark(qdcur: snowflake.connector.cursor.DictCursor) -> None:
+    qdcur.execute("create schema ss_a")
+    qdcur.execute("create schema ss_b")
+    qdcur.execute("create schema other")
+
+    qdcur.execute("show schemas like ? limit ?", ("SS_%", 1))
+    assert [r["name"] for r in qdcur.fetchall()] == ["SS_A"]
+
+
+def test_show_databases_like_qmark(qdcur: snowflake.connector.cursor.DictCursor) -> None:
+    qdcur.execute("create database alpha_db")
+    qdcur.execute("create database beta_db")
+
+    qdcur.execute("show databases like ?", ("ALPHA_%",))
+    assert [r["name"] for r in qdcur.fetchall()] == ["ALPHA_DB"]

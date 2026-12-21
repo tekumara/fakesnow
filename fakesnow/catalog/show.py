@@ -208,6 +208,32 @@ def _take_show_param(
     )
 
 
+def _extract_like_and_limit(
+    expression: exp.Show,
+    client_params: Sequence[Any] | dict[Any, Any] | None,
+) -> tuple[tuple[str, Any] | None, str, list[Any]]:
+    next_param = 0
+    like_node = expression.args.get("like")
+    like: tuple[str, Any] | None = None
+    if isinstance(like_node, (exp.Literal, exp.RawString)):
+        like = ("name", str(like_node.this))
+    elif isinstance(like_node, exp.Placeholder):
+        like = ("name", _take_show_param(client_params, next_param, like_node.name or None))
+        next_param += 1
+
+    limit_node = expression.args.get("limit")
+    limit_sql = ""
+    limit_params: list[Any] = []
+    if isinstance(limit_node, Expr):
+        limit_copy = limit_node.copy() if limit_node.find(exp.Placeholder) else limit_node
+        for ph in limit_copy.find_all(exp.Placeholder, bfs=False):
+            limit_params.append(_take_show_param(client_params, next_param, ph.name or None))
+            next_param += 1
+            ph.replace(exp.Placeholder())
+        limit_sql = f" {limit_copy.sql(dialect='duckdb')}"
+    return like, limit_sql, limit_params
+
+
 def _show_parameters(
     expression: exp.Command,
     client_params: Sequence[Any] | dict[Any, Any] | None = None,
@@ -396,6 +422,10 @@ def build_show_query(
     show = expression.name.upper()
 
     if sql := _STATIC_SHOW_SQL.get(show):
+        if show == "DATABASES":
+            like, limit_sql, limit_params = _extract_like_and_limit(expression, client_params)
+            where_sql, params = _build_where([], like=like)
+            return ShowQuery(sql=f"{sql}{where_sql}{limit_sql}", params=(*params, *limit_params))
         return ShowQuery(sql=sql)
     if show == "INDEXES":
         return _show_indexes(expression, current_database, store)
@@ -413,15 +443,11 @@ def build_show_query(
             table_is_database=table_is_database,
             allow_table=allow_table,
         )
-        next_param = 0
-        like_node = expression.args.get("like")
-        like: tuple[str, Any] | None = None
-        if has_terse_limit or show == "SCHEMAS":
-            if isinstance(like_node, (exp.Literal, exp.RawString)):
-                like = ("name", str(like_node.this))
-            elif isinstance(like_node, exp.Placeholder):
-                like = ("name", _take_show_param(client_params, next_param, like_node.name or None))
-                next_param += 1
+        like, limit_sql, limit_params = (
+            _extract_like_and_limit(expression, client_params)
+            if has_terse_limit or show == "SCHEMAS"
+            else (None, "", [])
+        )
         where_sql, params = _build_where(
             [("database_name", catalog), ("schema_name", schema), ("table_name", table)],
             like=like,
@@ -434,18 +460,9 @@ def build_show_query(
             )
         else:
             columns_clause = "*"
-        limit_node = expression.args.get("limit") if has_terse_limit else None
-        limit_sql = ""
-        if isinstance(limit_node, Expr):
-            limit_copy = limit_node.copy() if limit_node.find(exp.Placeholder) else limit_node
-            for ph in limit_copy.find_all(exp.Placeholder, bfs=False):
-                params.append(_take_show_param(client_params, next_param, ph.name or None))
-                next_param += 1
-                ph.replace(exp.Placeholder())
-            limit_sql = f" {limit_copy.sql(dialect='duckdb')}"
         return ShowQuery(
             sql=f"SELECT {columns_clause} FROM _fs_global._fs_information_schema.{view_name}{where_sql}{limit_sql}",
-            params=tuple(params),
+            params=(*params, *limit_params),
         )
 
     raise NotImplementedError(expression.sql(dialect="snowflake"))
