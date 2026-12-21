@@ -52,6 +52,7 @@ def _parse_show_scope(
     current_schema: str | None,
     *,
     table_is_schema: bool = False,
+    table_is_database: bool = False,
     default_schema: bool = True,
     allow_table: bool = False,
 ) -> tuple[str | None, str | None, str | None]:
@@ -61,7 +62,7 @@ def _parse_show_scope(
 
     if scope_kind == "ACCOUNT":
         return None, None, None
-    if scope_kind == "DATABASE":
+    if scope_kind == "DATABASE" or (table_is_database and scope_kind == "TABLE"):
         catalog = (ident_logical(table.this) if table else None) or current_database
         return catalog, None, None
     if scope_kind == "SCHEMA" or (table_is_schema and scope_kind == "TABLE"):
@@ -341,16 +342,16 @@ _KEY_SHOW_KINDS: dict[str, Literal["PRIMARY", "UNIQUE", "FOREIGN"]] = {
     "IMPORTED KEYS": "FOREIGN",
 }
 
-# (view_name, default_schema, table_is_schema, allow_table, supports_like_and_terse)
-_SCOPED_SHOW: dict[str, tuple[str, bool, bool, bool, bool]] = {
-    "SCHEMAS": ("_fs_show_schemas", False, False, False, False),
-    "COLUMNS": ("_fs_show_columns", True, False, True, False),
-    "STAGES": ("_fs_stages", True, True, False, False),
-    "SEQUENCES": ("_fs_show_sequences", True, False, False, False),
-    "OBJECTS": ("_fs_show_objects", True, False, False, True),
-    "TABLES": ("_fs_show_tables", True, False, False, True),
-    "VIEWS": ("_fs_show_views", True, False, False, True),
-    "FILE FORMATS": ("_fs_show_file_formats", True, True, False, True),
+# (view_name, default_schema, table_is_schema, table_is_database, allow_table, supports_like_and_terse)
+_SCOPED_SHOW: dict[str, tuple[str, bool, bool, bool, bool, bool]] = {
+    "SCHEMAS": ("_fs_show_schemas", False, False, True, False, False),
+    "COLUMNS": ("_fs_show_columns", True, False, False, True, False),
+    "STAGES": ("_fs_stages", True, True, False, False, False),
+    "SEQUENCES": ("_fs_show_sequences", True, False, False, False, False),
+    "OBJECTS": ("_fs_show_objects", True, False, False, False, True),
+    "TABLES": ("_fs_show_tables", True, False, False, False, True),
+    "VIEWS": ("_fs_show_views", True, False, False, False, True),
+    "FILE FORMATS": ("_fs_show_file_formats", True, True, False, False, True),
 }
 
 
@@ -377,13 +378,14 @@ def build_show_query(
         return _show_keys(expression, current_database, current_schema, kind=key_kind)
 
     if spec := _SCOPED_SHOW.get(show):
-        view_name, default_schema, table_is_schema, allow_table, has_terse_limit = spec
+        view_name, default_schema, table_is_schema, table_is_database, allow_table, has_terse_limit = spec
         catalog, schema, table = _parse_show_scope(
             expression,
             current_database,
             current_schema,
             default_schema=default_schema,
             table_is_schema=table_is_schema,
+            table_is_database=table_is_database,
             allow_table=allow_table,
         )
         like_node = expression.args.get("like")

@@ -951,3 +951,16 @@ def test_show_indexes_errors(
 
     assert excinfo.value.errno == errno
     assert excinfo.value.sqlstate == sqlstate
+
+
+def test_show_schemas_in_database_without_keyword(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create schema ss_a")
+    dcur.execute("create database db2")
+    dcur.execute("create schema db2.ss_b")
+
+    dcur.execute("show schemas in db2")
+    assert [(r["database_name"], r["name"]) for r in dcur.fetchall()] == [
+        ("DB2", "PUBLIC"),
+        ("DB2", "SS_B"),
+        ("DB2", "information_schema"),
+    ]
