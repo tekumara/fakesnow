@@ -167,6 +167,7 @@ class Session:
         self.variables: dict[str, Expr] = {}
         self.catalog = Catalog(duck.raw)
         self.results_cache = results_cache
+        self._cache_results = True
         self.storage = storage
         self._autocommit = autocommit
         self._in_transaction = False
@@ -237,6 +238,20 @@ class Session:
             self._duck.raw.begin()
             self._in_transaction = True
 
+    def _describe_columns(
+        self, command: str, params: Sequence[Any] | dict[Any, Any] | None = None
+    ) -> tuple[str, tuple[Column, ...]]:
+        """Execute an internal DESCRIBE without inserting it into the shared results cache."""
+        prev = self._cache_results
+        self._cache_results = False
+        try:
+            res = self.execute(f"DESCRIBE {command}", params)
+        finally:
+            self._cache_results = prev
+        assert isinstance(res, QueryResult)
+        rows = list(zip(*(col.to_pylist() for col in res.table.columns), strict=True))
+        return res.sfqid, describe_rows_to_columns(rows)
+
     def describe(self, command: str) -> DescribeResult:
         """Describe a statement without executing it when possible (Snowflake describeOnly)."""
         expression = parse_one(command)
@@ -253,10 +268,7 @@ class Session:
             describe = expression.transform(lambda e: exp.Null() if isinstance(e, exp.Placeholder) else e).sql(
                 dialect="snowflake"
             )
-            res = self.execute(f"DESCRIBE {describe}")
-            assert isinstance(res, QueryResult)
-            rows = list(zip(*(col.to_pylist() for col in res.table.columns), strict=True))
-            sfqid, cols = res.sfqid, describe_rows_to_columns(rows)
+            sfqid, cols = self._describe_columns(describe)
 
         return DescribeResult(
             sfqid=sfqid,
@@ -270,10 +282,7 @@ class Session:
         self, command: str, params: Sequence[Any] | dict[Any, Any] | None = None
     ) -> tuple[str, tuple[Column, ...]]:
         """Describe a query's result columns via DESCRIBE (DB-API cursor.describe)."""
-        res = self.execute(f"DESCRIBE {command}", params)
-        assert isinstance(res, QueryResult)
-        rows = list(zip(*(col.to_pylist() for col in res.table.columns), strict=True))
-        return res.sfqid, describe_rows_to_columns(rows)
+        return self._describe_columns(command, params)
 
     def execute(
         self,
@@ -459,7 +468,8 @@ class Session:
             self._duck.raw.unregister(df_view)
 
     def _cache(self, result: QueryResult) -> QueryResult:
-        self.results_cache[result.sfqid] = result
+        if self._cache_results:
+            self.results_cache[result.sfqid] = result
         return result
 
     def _cache_table(

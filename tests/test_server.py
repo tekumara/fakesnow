@@ -1256,6 +1256,24 @@ def test_server_describe_only(server: dict) -> None:
         assert cur.fetchall() == [(1, "old")]
 
 
+def test_server_describe_only_result_not_retrievable(server: dict) -> None:
+    base = f"http://{server['host']}:{server['port']}"
+    login = requests.post(f"{base}/session/v1/login-request", json={"data": {"SESSION_PARAMETERS": {}}}, timeout=5)
+    headers = {"Authorization": f'Snowflake Token="{login.json()["data"]["token"]}"'}
+    described = requests.post(
+        f"{base}/queries/v1/query-request",
+        headers=headers,
+        json={"sqlText": "SELECT 42 AS answer", "describeOnly": True},
+        timeout=5,
+    )
+    assert described.status_code == 200
+    qid = described.json()["data"]["queryId"]
+
+    result = requests.get(f"{base}/queries/{qid}/result", headers=headers, timeout=5)
+    assert result.status_code == 404
+    assert result.json()["code"] == "000709"
+
+
 def test_server_fetch_multiple_arrow_batches(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     # with more than one thread duckdb 2 returns large results as several arrow batches
     scur.execute(
