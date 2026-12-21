@@ -305,7 +305,12 @@ def _missing_qualifiers(node: exp.Table) -> tuple[bool, bool]:
 
 
 def check_identifier_lengths(expression: Expr) -> None:
-    """Enforce Snowflake's 255-character limit on object names, CTEs, and column references."""
+    """Enforce Snowflake's 255-character limit on object names, CTEs, and column references.
+
+    Snowflake allows >255-character names in column definitions (CREATE TABLE /
+    ALTER TABLE ADD COLUMN) and non-CTE aliases, even though referencing those
+    columns by name fails with errno 2068.
+    """
     for ident in expression.find_all(exp.Identifier):
         name = ident.this
         if not isinstance(name, str) or len(name) <= MAX_IDENTIFIER_LENGTH:
@@ -313,6 +318,7 @@ def check_identifier_lengths(expression: Expr) -> None:
         parent = ident.parent
         if (
             isinstance(parent, (exp.Table, exp.Column))
+            or (isinstance(parent, exp.Join) and ident.arg_key == "using")
             or (isinstance(parent, exp.TableAlias) and isinstance(parent.parent, exp.CTE))
             or (isinstance(parent, exp.Schema) and isinstance(parent.parent, exp.Insert))
         ):

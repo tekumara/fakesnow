@@ -693,10 +693,16 @@ def test_identifier_max_length_255_allowed(cur: snowflake.connector.cursor.Snowf
     [
         (None, f"CREATE SCHEMA {'s' * 256}", "S" * 256),
         (None, f'CREATE TABLE "{"qB" * 128}" (a INT)', "qB" * 128),
+        (None, f"CREATE TAG {'s' * 256}.short_tag", "S" * 256),
         (None, f"WITH {'w' * 256} AS (SELECT 1) SELECT 1", "W" * 256),
         ("CREATE TABLE t_short (a INT)", f"ALTER TABLE t_short RENAME TO {'t' * 256}", "T" * 256),
         (f"CREATE TABLE t_ok ({'c' * 256} INT)", f"SELECT {'c' * 256} FROM t_ok", "C" * 256),
         (f"CREATE TABLE t_ins ({'c' * 256} INT)", f"INSERT INTO t_ins ({'c' * 256}) VALUES (1)", "C" * 256),
+        (
+            f"CREATE TABLE t_join ({'c' * 256} INT)",
+            f"SELECT * FROM t_join JOIN t_join AS t_r USING ({'c' * 256})",
+            "C" * 256,
+        ),
     ],
 )
 def test_identifier_exceeding_255_chars_rejected(
@@ -712,6 +718,31 @@ def test_identifier_exceeding_255_chars_rejected(
     assert excinfo.value.errno == 2068
     assert excinfo.value.sqlstate == "42601"
     assert f"Object name '{expected_name}' exceeds maximum length limit of 255 characters." in str(excinfo.value)
+
+
+def test_rejected_create_tag_does_not_commit_transaction(
+    conn: snowflake.connector.SnowflakeConnection,
+) -> None:
+    conn.autocommit(False)
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE t_tx (a INT)")
+        conn.commit()
+        cur.execute("INSERT INTO t_tx VALUES (1)")
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            cur.execute(f"CREATE TAG {'s' * 256}.short_tag")
+        assert excinfo.value.errno == 2068
+        conn.rollback()
+        assert cur.execute("SELECT COUNT(*) FROM t_tx").fetchall() == [(0,)]
+
+
+def test_alter_table_add_column_exceeding_255_chars_allowed(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    col = "d" * 256
+    cur.execute("CREATE TABLE t_add (a INT)")
+    cur.execute(f"ALTER TABLE t_add ADD COLUMN {col} INT")
+    rows = cur.execute("DESCRIBE TABLE t_add").fetchall()
+    assert [row[0] for row in rows] == ["A", col.upper()]
 
 
 def test_aliases_exceeding_255_chars_allowed(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:

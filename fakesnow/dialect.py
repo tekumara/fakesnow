@@ -60,6 +60,9 @@ class _Snowflake(Snowflake):
         ID_VAR_TOKENS: ClassVar[set[TokenType]] = Snowflake.Parser.ID_VAR_TOKENS - {TokenType.ROWS}
         TABLE_ALIAS_TOKENS: ClassVar[set[TokenType]] = Snowflake.Parser.TABLE_ALIAS_TOKENS - {TokenType.ROWS}
         ALIAS_TOKENS: ClassVar[set[TokenType]] = Snowflake.Parser.ALIAS_TOKENS - {TokenType.ROWS}
+        # SQLGlot strips the exp.Table wrapper for NON_TABLE_CREATABLES, dropping
+        # schema/database qualifiers and bypassing _resolve_dynamic_identifiers on CREATE TAG.
+        NON_TABLE_CREATABLES: ClassVar[set[str]] = Snowflake.Parser.NON_TABLE_CREATABLES - {"TAG"}
 
         def _parse_show_snowflake(self, this: str, terse: bool = False, iceberg: bool = False) -> exp.Show:
             start = self._index
