@@ -61,7 +61,7 @@ def copy_into(
     if not cparams.files and not cparams.force:
         # Without an explicit FILES=(...) list, Snowflake silently omits already-loaded files
         # and reports 0 files processed if none remain.
-        urls = [url for url in urls if not catalog.has_loaded_file(target, url)]
+        urls = [url for url in urls if not catalog.has_loaded_file(target, storage.load_history_key(url))]
     if not urls:
         return QueryResult.status("Copy executed with 0 files processed.", statement_type=StatementType.COPY)
 
@@ -88,8 +88,9 @@ def copy_into(
     load_time = datetime.datetime.now(datetime.UTC).isoformat()
     try:
         for i, url in zip(inserts, urls, strict=False):
+            history_key = storage.load_history_key(url)
             # Check if file has been loaded into this table before
-            if catalog.has_loaded_file(target, url) and not cparams.force:
+            if catalog.has_loaded_file(target, history_key) and not cparams.force:
                 affected_count = 0
                 status = "LOAD_SKIPPED"
                 error_limit = None
@@ -110,7 +111,7 @@ def copy_into(
 
             history = LoadHistoryRecord(
                 schema_name=target.schema,
-                file_name=url,
+                file_name=history_key,
                 table_name=target.table,
                 last_load_time=load_time,
                 status=status,
@@ -130,7 +131,7 @@ def copy_into(
 
         rows = [
             (
-                _result_file_name(h.file_name, storage),
+                _result_file_name(url, storage),
                 h.status,
                 h.row_parsed,
                 h.row_count,
@@ -141,7 +142,7 @@ def copy_into(
                 h.first_error_character_position,
                 h.first_error_col_name,
             )
-            for h in histories
+            for h, url in zip(histories, urls, strict=True)
         ]
         return QueryResult.from_rows(
             _COPY_RESULT_COLUMNS,

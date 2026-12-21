@@ -19,6 +19,7 @@ from dirty_equals import IsNow
 from mypy_boto3_s3 import S3Client
 from sqlglot import exp
 
+import fakesnow
 from fakesnow import backend
 from fakesnow.copy_into import CopyParams, ReadCSV, _from_source, _params, _source_urls, _strip_json_extract
 from tests.utils import dindent
@@ -1568,6 +1569,34 @@ def test__strip_json_extract():
         .sql()
         == "SELECT CAST((A) AS BIGINT), CAST((B) AS BIGINT) FROM @stage1"
     )
+
+
+def test_copy_into_skips_loaded_internal_file_after_db_path_reopen(tmp_path: Path) -> None:
+    db_path = tmp_path / "db"
+    db_path.mkdir()
+    csv_file = tmp_path / "data.csv"
+    csv_file.write_text("1,2\n")
+
+    with (
+        fakesnow.patch(db_path=db_path),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("CREATE TABLE target (a INT, b INT)")
+        cur.execute(f"PUT 'file://{csv_file}' @%target AUTO_COMPRESS=FALSE")
+        cur.execute("COPY INTO target FROM @%target")
+        assert cur.fetchall()[0][0] == "data.csv"
+
+    with (
+        fakesnow.patch(db_path=db_path),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(f"PUT 'file://{csv_file}' @%target AUTO_COMPRESS=FALSE")
+        cur.execute("COPY INTO target FROM @%target")
+        assert cur.fetchall() == [("Copy executed with 0 files processed.",)]
+        cur.execute("SELECT COUNT(*) FROM target")
+        assert cur.fetchone() == (1,)
 
 
 def captured_inserts(mock_log_sql: MagicMock) -> list[str]:

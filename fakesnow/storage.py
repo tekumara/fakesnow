@@ -48,6 +48,11 @@ class StageStorage:
         """Return a POSIX path relative to the bucket root for HTTP upload routing."""
         return os.path.relpath(full_path, self.root).replace(os.sep, "/")
 
+    def load_history_key(self, url: str) -> str:
+        """Return a stable load-history key: bucket-relative for internal files, unchanged for external URLs."""
+        path = self.file_path(url)
+        return self.rel_path(path) if self.is_internal(path) else url
+
     def internal_dir(self, fqname: str, path: str = "") -> str:
         """Return a directory within a stage, rejecting paths that escape its root."""
         catalog, schema, stage_name = fqname.split(".")
