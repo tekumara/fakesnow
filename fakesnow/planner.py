@@ -860,8 +860,11 @@ def plan_statement(
     if is_show_statement(expression):
         return ShowPlan(expression=expression)
 
-    if _is_tag_nop(expression) or _is_cluster_nop(expression):
+    if _is_tag_nop(expression):
         return NopPlan(statement_type=StatementType.DDL, commits_tx=True)
+
+    if _is_cluster_nop(expression):
+        return NopPlan(statement_type=StatementType.DDL, commits_tx=False)
 
     stripped_expr = _strip_alter_column_comments(expression)
     if stripped_expr is None:
