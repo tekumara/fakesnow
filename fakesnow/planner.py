@@ -373,8 +373,16 @@ def _resolve_dynamic_identifiers(expression: Expr, binder: ParamBinder) -> Expr:
         else:
             val = str(arg)
 
-        if val.startswith('"') and val.endswith('"'):
-            return exp.Table(this=exp.Identifier(this=val[1:-1], quoted=True))
+        is_single_quoted = val.startswith('"') and val.endswith('"')
+        inner = val[1:-1] if is_single_quoted else val
+        if (is_single_quoted or "." not in val) and len(inner) > MAX_IDENTIFIER_LENGTH:
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\ninvalid identifier ''{val}''",
+                errno=904,
+                sqlstate="42000",
+            )
+        if is_single_quoted:
+            return exp.Table(this=exp.Identifier(this=inner, quoted=True))
 
         parts: list[exp.Identifier] = []
         for p in val.split("."):

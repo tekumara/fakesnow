@@ -720,6 +720,17 @@ def test_identifier_exceeding_255_chars_rejected(
     assert f"Object name '{expected_name}' exceeds maximum length limit of 255 characters." in str(excinfo.value)
 
 
+def test_single_part_dynamic_identifier_exceeding_255_chars_rejected(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    name = "t" * 256
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"SELECT * FROM IDENTIFIER('{name}')")
+    assert excinfo.value.errno == 904
+    assert excinfo.value.sqlstate == "42000"
+    assert f"invalid identifier ''{name}''" in str(excinfo.value)
+
+
 def test_rejected_create_tag_does_not_commit_transaction(
     conn: snowflake.connector.SnowflakeConnection,
 ) -> None:
