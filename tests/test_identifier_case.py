@@ -679,3 +679,46 @@ def test_copy_into_parquet_single_variant_with_lowercase_columns(
 
     dcur.execute('SELECT "payload":event_id::INT AS id, "payload":label::VARCHAR AS label FROM "events"')
     assert dcur.fetchall() == [{"ID": 1, "LABEL": "click"}]
+
+
+def test_identifier_max_length_255_allowed(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    name = "a" * 255
+    cur.execute(f"CREATE SCHEMA {name}")
+    cur.execute(f"CREATE TABLE {name}.{name} ({name} INT)")
+    assert cur.execute(f"SELECT {name} FROM {name}.{name}").fetchall() == []
+
+
+@pytest.mark.parametrize(
+    ("setup_sql", "sql", "expected_name"),
+    [
+        (None, f"CREATE SCHEMA {'s' * 256}", "S" * 256),
+        (None, f'CREATE TABLE "{"qB" * 128}" (a INT)', "qB" * 128),
+        (None, f"WITH {'w' * 256} AS (SELECT 1) SELECT 1", "W" * 256),
+        ("CREATE TABLE t_short (a INT)", f"ALTER TABLE t_short RENAME TO {'t' * 256}", "T" * 256),
+        (f"CREATE TABLE t_ok ({'c' * 256} INT)", f"SELECT {'c' * 256} FROM t_ok", "C" * 256),
+        (f"CREATE TABLE t_ins ({'c' * 256} INT)", f"INSERT INTO t_ins ({'c' * 256}) VALUES (1)", "C" * 256),
+    ],
+)
+def test_identifier_exceeding_255_chars_rejected(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    setup_sql: str | None,
+    sql: str,
+    expected_name: str,
+) -> None:
+    if setup_sql is not None:
+        cur.execute(setup_sql)
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(sql)
+    assert excinfo.value.errno == 2068
+    assert excinfo.value.sqlstate == "42601"
+    assert f"Object name '{expected_name}' exceeds maximum length limit of 255 characters." in str(excinfo.value)
+
+
+def test_aliases_exceeding_255_chars_allowed(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    alias = "x" * 256
+    assert cur.execute(f"SELECT 1 AS {alias}").fetchall() == [(1,)]
+    assert cur.description is not None
+    assert cur.description[0].name == alias.upper()
+
+    cur.execute("CREATE TABLE t_alias (a INT)")
+    assert cur.execute(f"SELECT 1 FROM t_alias AS {'a' * 256}").fetchall() == []

@@ -20,6 +20,8 @@ from fakesnow.types import StatementType
 
 Params = Sequence[Any] | dict[Any, Any] | None
 
+MAX_IDENTIFIER_LENGTH = 255
+
 
 @dataclass(frozen=True)
 class NopPlan:
@@ -300,6 +302,26 @@ def _missing_qualifiers(node: exp.Table) -> tuple[bool, bool]:
         return False, False
 
     return not node.args.get("catalog"), not node.args.get("db")
+
+
+def check_identifier_lengths(expression: Expr) -> None:
+    """Enforce Snowflake's 255-character limit on object names, CTEs, and column references."""
+    for ident in expression.find_all(exp.Identifier):
+        name = ident.this
+        if not isinstance(name, str) or len(name) <= MAX_IDENTIFIER_LENGTH:
+            continue
+        parent = ident.parent
+        if (
+            isinstance(parent, (exp.Table, exp.Column))
+            or (isinstance(parent, exp.TableAlias) and isinstance(parent.parent, exp.CTE))
+            or (isinstance(parent, exp.Schema) and isinstance(parent.parent, exp.Insert))
+        ):
+            display = name if ident.quoted else name.upper()
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nObject name '{display}' exceeds maximum length limit of {MAX_IDENTIFIER_LENGTH} characters.",  # noqa: E501
+                errno=2068,
+                sqlstate="42601",
+            )
 
 
 def check_db_and_schema(expression: Expr, *, database_set: bool, schema_set: bool) -> None:
@@ -796,8 +818,9 @@ def plan_statement(
     binder = ParamBinder(expression, params)
     expression = _resolve_dynamic_identifiers(expression, binder)
 
-    # 5. Validate unqualified table/schema references.
+    # 5. Validate unqualified table/schema references and identifier length limits.
     check_db_and_schema(expression, database_set=database_set, schema_set=schema_set)
+    check_identifier_lengths(expression)
 
     # 6. Classify into closed typed Plan union.
     if (
