@@ -481,3 +481,18 @@ def test_user_ddl_implicitly_commits_transaction_writing_another_database(
 
         conn.rollback()
         assert cur.execute("SELECT count(*) FROM user_ddl_commit").fetchone() == (1,)
+
+
+def test_create_user_ignore_comments(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("CREATE USER foo")
+
+    with pytest.raises(ProgrammingError, match="Object 'FOO' already exists"):
+        cur.execute("CREATE USER foo COMMENT = 'CREATE USER IF NOT EXISTS'")
+
+
+def test_create_user_named_if_not_exists(cur: snowflake.connector.cursor.SnowflakeCursor):
+    # a quoted name reaches the duplicate check as the words it contains, not as the clause
+    cur.execute('CREATE USER "CREATE USER IF NOT EXISTS"')
+
+    with pytest.raises(ProgrammingError, match="Object 'CREATE USER IF NOT EXISTS' already exists"):
+        cur.execute('CREATE USER "CREATE USER IF NOT EXISTS"')

@@ -58,9 +58,12 @@ _UPPER_CASE_PROPERTIES = {"LOGIN_NAME"}
 
 _IDENTIFIER = r'"(?:[^"]|"")*"|[A-Za-z_][\w$]*'
 
+# The clauses are captured rather than searched for again later, because a property value or a
+# quoted user name can contain the words OR REPLACE or IF NOT EXISTS.
 _CREATE_USER = re.compile(
-    rf"""(?:OR\s+REPLACE\s+)?USER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?P<name>{_IDENTIFIER})(?P<properties>.*)""",
-    re.IGNORECASE | re.DOTALL,
+    rf"""(?P<or_replace>OR\s+REPLACE\s+)?USER\s+(?P<if_not_exists>IF\s+NOT\s+EXISTS\s+)?
+        (?P<name>{_IDENTIFIER})(?P<properties>.*)""",
+    re.IGNORECASE | re.DOTALL | re.VERBOSE,
 )
 
 _ALTER_USER = re.compile(
@@ -265,10 +268,9 @@ def create_user(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
         raise _unparsed(statement)
 
     name = _unquote_identifier(match["name"])
-    upper = statement.upper()
-    or_replace = bool(re.match(r"OR\s+REPLACE\b", upper))
+    or_replace = bool(match["or_replace"])
     if _exists(duck_conn, name) and not or_replace:
-        if re.search(r"\bIF\s+NOT\s+EXISTS\b", upper):
+        if match["if_not_exists"]:
             return _with_status(SUCCESS_NOP.copy(), f"User {name} already exists, statement succeeded.")
         raise _already_exists(name)
 
