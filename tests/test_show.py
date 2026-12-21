@@ -1051,3 +1051,24 @@ def test_show_tables_like_and_limit_numeric_reversed(ndcur: snowflake.connector.
     rows = ndcur.fetchall()
     assert len(rows) == 1
     assert rows[0]["name"].startswith("T")
+
+
+def test_show_schemas_in_table_raises(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create database db2")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("show schemas in table db2")
+
+    assert excinfo.value.errno == 2041
+    assert excinfo.value.sqlstate == "42601"
+    assert "Cannot show objects of type SCHEMA in TABLE" in str(excinfo.value)
+
+
+def test_show_schemas_in_multipart_name_raises(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create database db2")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("show schemas in db1.db2")
+
+    assert excinfo.value.errno == 2043
+    assert excinfo.value.sqlstate == "02000"

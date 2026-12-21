@@ -61,6 +61,19 @@ class _Snowflake(Snowflake):
         TABLE_ALIAS_TOKENS: ClassVar[set[TokenType]] = Snowflake.Parser.TABLE_ALIAS_TOKENS - {TokenType.ROWS}
         ALIAS_TOKENS: ClassVar[set[TokenType]] = Snowflake.Parser.ALIAS_TOKENS - {TokenType.ROWS}
 
+        def _parse_show_snowflake(self, this: str, terse: bool = False, iceberg: bool = False) -> exp.Show:
+            start = self._index
+            show = super()._parse_show_snowflake(this, terse=terse, iceberg=iceberg)
+            # sqlglot reports scope_kind="TABLE" both for explicit `IN TABLE <x>` and for
+            # the bare shorthand `IN <db>`. Re-tag bare `SHOW SCHEMAS IN <db>` as DATABASE
+            # so explicit table scopes stay distinguishable and can be rejected.
+            if this.upper() == "SCHEMAS" and show.args.get("scope_kind") == "TABLE":
+                tokens = self._tokens[start : self._index]
+                in_idx = next((i for i, t in enumerate(tokens[:-1]) if t.token_type == TokenType.IN), None)
+                if in_idx is not None and tokens[in_idx + 1].token_type != TokenType.TABLE:
+                    show.set("scope_kind", "DATABASE")
+            return show
+
 
 # Snowflake rejects these as unquoted names, and so does DuckDB unless sqlglot quotes them.
 SNOWFLAKE_RESERVED_NAMES = frozenset(
