@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -185,17 +186,42 @@ _SHOW_INDEXES_IN_TABLE_SQL = """
 """
 
 
-def _show_parameters(expression: exp.Command) -> ShowQuery:
+def _take_show_param(
+    client_params: Sequence[Any] | dict[Any, Any] | None,
+    pos_index: int,
+    name: str | None = None,
+) -> Any:  # noqa: ANN401
+    if isinstance(client_params, dict):
+        if name is not None and name in client_params:
+            return client_params[name]
+    elif (
+        isinstance(client_params, Sequence)
+        and not isinstance(client_params, (str, bytes))
+        and pos_index < len(client_params)
+    ):
+        return client_params[pos_index]
+    missing = name if isinstance(client_params, dict) and name is not None else pos_index + 1
+    raise snowflake.connector.errors.ProgrammingError(
+        msg=f"Invalid Input Error: Values were not provided for the following parameters: {missing}",
+        errno=2049,
+        sqlstate="42601",
+    )
+
+
+def _show_parameters(
+    expression: exp.Command,
+    client_params: Sequence[Any] | dict[Any, Any] | None = None,
+) -> ShowQuery:
     tokens = sqlglot.tokenize(str(expression.expression), read="snowflake")
     tokens = tokens[1:]
-    like_val: str | None = None
-    if (
-        len(tokens) >= 2
-        and tokens[0].token_type == TokenType.LIKE
-        and tokens[1].token_type in (TokenType.STRING, TokenType.RAW_STRING)
-    ):
-        like_val = tokens[1].text
-        tokens = tokens[2:]
+    like_params: tuple[Any, ...] = ()
+    if len(tokens) >= 2 and tokens[0].token_type == TokenType.LIKE:
+        if tokens[1].token_type in (TokenType.STRING, TokenType.RAW_STRING):
+            like_params, tokens = (tokens[1].text,), tokens[2:]
+        elif tokens[1].token_type == TokenType.PLACEHOLDER:
+            like_params, tokens = (_take_show_param(client_params, 0),), tokens[2:]
+        elif len(tokens) >= 3 and tokens[1].token_type == TokenType.COLON and tokens[2].token_type == TokenType.VAR:
+            like_params, tokens = (_take_show_param(client_params, 0, tokens[2].text),), tokens[3:]
     if tokens and [t.token_type for t in tokens] not in (
         [TokenType.IN, TokenType.SESSION],
         [TokenType.FOR, TokenType.SESSION],
@@ -209,9 +235,7 @@ def _show_parameters(expression: exp.Command) -> ShowQuery:
             ('TIMEZONE', 'Etc/UTC', 'America/Los_Angeles', 'ACCOUNT', 'time zone', 'STRING')
         ) AS parameters("key", "value", "default", "level", "description", "type")
     """
-    if like_val is not None:
-        return ShowQuery(sql=f'{sql} WHERE "key" ILIKE ?', params=(like_val,))
-    return ShowQuery(sql=sql)
+    return ShowQuery(sql=f'{sql} WHERE "key" ILIKE ?', params=like_params) if like_params else ShowQuery(sql=sql)
 
 
 def _show_keys(
@@ -360,12 +384,13 @@ def build_show_query(
     current_database: str | None,
     current_schema: str | None,
     store: TableMetadataStore,
+    client_params: Sequence[Any] | dict[Any, Any] | None = None,
 ) -> ShowQuery:
     """Compile any Snowflake SHOW statement into a DuckDB ShowQuery."""
     if isinstance(expression, exp.Command):
         if str(expression.expression).upper().lstrip().startswith("USER FUNCTIONS"):
             return ShowQuery(sql=_STATIC_SHOW_SQL["FUNCTIONS"])
-        return _show_parameters(expression)
+        return _show_parameters(expression, client_params)
 
     assert isinstance(expression, exp.Show)
     show = expression.name.upper()
@@ -388,12 +413,15 @@ def build_show_query(
             table_is_database=table_is_database,
             allow_table=allow_table,
         )
+        next_param = 0
         like_node = expression.args.get("like")
-        like = (
-            ("name", str(like_node.this))
-            if (has_terse_limit or show == "SCHEMAS") and isinstance(like_node, (exp.Literal, exp.RawString))
-            else None
-        )
+        like: tuple[str, Any] | None = None
+        if has_terse_limit or show == "SCHEMAS":
+            if isinstance(like_node, (exp.Literal, exp.RawString)):
+                like = ("name", str(like_node.this))
+            elif isinstance(like_node, exp.Placeholder):
+                like = ("name", _take_show_param(client_params, next_param, like_node.name or None))
+                next_param += 1
         where_sql, params = _build_where(
             [("database_name", catalog), ("schema_name", schema), ("table_name", table)],
             like=like,
@@ -407,7 +435,14 @@ def build_show_query(
         else:
             columns_clause = "*"
         limit_node = expression.args.get("limit") if has_terse_limit else None
-        limit_sql = f" {limit_node.sql(dialect='duckdb')}" if isinstance(limit_node, Expr) else ""
+        limit_sql = ""
+        if isinstance(limit_node, Expr):
+            limit_copy = limit_node.copy() if limit_node.find(exp.Placeholder) else limit_node
+            for ph in limit_copy.find_all(exp.Placeholder, bfs=False):
+                params.append(_take_show_param(client_params, next_param, ph.name or None))
+                next_param += 1
+                ph.replace(exp.Placeholder())
+            limit_sql = f" {limit_copy.sql(dialect='duckdb')}"
         return ShowQuery(
             sql=f"SELECT {columns_clause} FROM _fs_global._fs_information_schema.{view_name}{where_sql}{limit_sql}",
             params=tuple(params),

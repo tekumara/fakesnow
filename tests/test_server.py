@@ -897,6 +897,20 @@ def test_server_array_bound_put_returns_upload_instructions(server_query: Server
     assert listed["data"]["total"] == 0
 
 
+def test_server_show_tables_like_and_limit_named_bindings(server_query: ServerQuery) -> None:
+    assert server_query("CREATE TABLE other (id INT)")["success"]
+    assert server_query("CREATE TABLE t1 (id INT)")["success"]
+    assert server_query("CREATE TABLE t2 (id INT)")["success"]
+
+    result = server_query(
+        "SHOW TABLES LIKE :pat LIMIT :lim",
+        bindings={"pat": {"type": "TEXT", "value": "T%"}, "lim": {"type": "FIXED", "value": "1"}},
+    )
+    assert result["success"] is True
+    assert result["data"]["total"] == 1
+    assert [row[1] for row in result["data"]["rowset"]] == ["T1"]
+
+
 def test_server_bucket_upload_rejects_path_outside_bucket(server: dict) -> None:
     response = requests.put(f"http://{server['host']}:{server['port']}/fs_bucket//etc/passwd", data=b"x", timeout=5)
 

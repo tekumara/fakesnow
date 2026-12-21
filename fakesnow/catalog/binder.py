@@ -127,8 +127,9 @@ class Catalog(TableMetadataStore):
         expression: Expr,
         current_database: str | None,
         current_schema: str | None,
+        params: Sequence[object] | dict[object, object] | None = None,
     ) -> ShowQuery:
-        return build_show_query(expression, current_database, current_schema, self)
+        return build_show_query(expression, current_database, current_schema, self, params)
 
     def describe_sql(
         self,

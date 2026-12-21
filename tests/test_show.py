@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 
 import datetime
+from collections.abc import Iterator
 from typing import cast
 
 import pytest
@@ -964,3 +965,52 @@ def test_show_schemas_in_database_without_keyword(dcur: snowflake.connector.curs
         ("DB2", "SS_B"),
         ("DB2", "information_schema"),
     ]
+
+
+@pytest.fixture
+def qdcur(_fakesnow: None) -> Iterator[snowflake.connector.cursor.DictCursor]:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor(snowflake.connector.cursor.DictCursor) as cur,
+    ):
+        yield cur
+
+
+def test_show_tables_like_qmark(qdcur: snowflake.connector.cursor.DictCursor) -> None:
+    qdcur.execute("create table t1 (id int)")
+    qdcur.execute("create table t2 (id int)")
+
+    qdcur.execute("show tables like ?", ("T1",))
+    assert [r["name"] for r in qdcur.fetchall()] == ["T1"]
+
+
+def test_show_tables_limit_qmark(qdcur: snowflake.connector.cursor.DictCursor) -> None:
+    qdcur.execute("create table t1 (id int)")
+    qdcur.execute("create table t2 (id int)")
+
+    qdcur.execute("show tables limit ?", (1,))
+    assert len(qdcur.fetchall()) == 1
+
+
+def test_show_tables_like_and_limit_qmark(qdcur: snowflake.connector.cursor.DictCursor) -> None:
+    qdcur.execute("create table t1 (id int)")
+    qdcur.execute("create table t2 (id int)")
+    qdcur.execute("create table other (id int)")
+
+    qdcur.execute("show tables like ? limit ?", ("T%", 1))
+    assert [r["name"] for r in qdcur.fetchall()] == ["T1"]
+
+
+def test_show_tables_like_missing_binding_raises(qdcur: snowflake.connector.cursor.DictCursor) -> None:
+    qdcur.execute("create table t1 (id int)")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        qdcur.execute("show tables like ?")
+
+    assert excinfo.value.errno == 2049
+    assert excinfo.value.sqlstate == "42601"
+
+
+def test_show_parameters_like_qmark(qdcur: snowflake.connector.cursor.DictCursor) -> None:
+    qdcur.execute("show parameters like ?", ("TIME%",))
+    assert qdcur.fetchall() == [TIMEZONE_PARAMETER]

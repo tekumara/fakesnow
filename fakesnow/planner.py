@@ -125,6 +125,7 @@ class TxPlan:
 @dataclass(frozen=True)
 class ShowPlan:
     expression: Expr
+    params: list[Any] | dict[Any, Any] | None = None
 
 
 ResultKind = Literal["rows", "status", "insert", "update", "delete", "merge", "describe_table"]
@@ -858,7 +859,7 @@ def plan_statement(
         return CopyIntoPlan(expression=expression, params=binder.remaining())
 
     if is_show_statement(expression):
-        return ShowPlan(expression=expression)
+        return ShowPlan(expression=expression, params=binder.remaining())
 
     if _is_tag_nop(expression):
         return NopPlan(statement_type=StatementType.DDL, commits_tx=True)

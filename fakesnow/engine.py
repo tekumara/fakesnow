@@ -579,8 +579,8 @@ class Session:
             case CopyIntoPlan(expression=copy_expr, params=copy_params):
                 return self._execute_copy_into(copy_expr, copy_params)
 
-            case ShowPlan(expression=show_expr):
-                return self._execute_show(show_expr)
+            case ShowPlan(expression=show_expr, params=show_params):
+                return self._execute_show(show_expr, show_params)
 
             case SqlPlan(statement_type=stmt_type, steps=steps, params=sql_params):
                 last: QueryResult | None = None
@@ -616,8 +616,8 @@ class Session:
         self.catalog.init_database(self._duck, logical_db)
         return self._cache(QueryResult.status(f"Database {logical_db} successfully created."))
 
-    def _execute_show(self, show_expr: Expr) -> QueryResult:
-        query = self.catalog.build_show_query(show_expr, self._database, self._schema)
+    def _execute_show(self, show_expr: Expr, params: list[Any] | dict[Any, Any] | None = None) -> QueryResult:
+        query = self.catalog.build_show_query(show_expr, self._database, self._schema, params)
         if query.bind_expr is not None:
             bound = self.catalog.prepare(query.bind_expr, self._database, self._schema)
             sql = bound.expression.sql(dialect=FakesnowDuckDB)
