@@ -305,15 +305,22 @@ def _missing_qualifiers(node: exp.Table) -> tuple[bool, bool]:
 
 
 def check_identifier_lengths(expression: Expr) -> None:
-    """Enforce Snowflake's 255-character limit on identifiers."""
+    """Enforce Snowflake's 255-character limit on object names, CTEs, and column references."""
     for ident in expression.find_all(exp.Identifier):
         name = ident.this
-        if isinstance(name, str) and len(name) > MAX_IDENTIFIER_LENGTH:
+        if not isinstance(name, str) or len(name) <= MAX_IDENTIFIER_LENGTH:
+            continue
+        parent = ident.parent
+        if (
+            isinstance(parent, (exp.Table, exp.Column))
+            or (isinstance(parent, exp.TableAlias) and isinstance(parent.parent, exp.CTE))
+            or (isinstance(parent, exp.Schema) and isinstance(parent.parent, exp.Insert))
+        ):
             display = name if ident.quoted else name.upper()
             raise snowflake.connector.errors.ProgrammingError(
-                msg=f"SQL compilation error:\nIdentifier '{display}' exceeds maximum length limit of 255 characters.",
-                errno=2025,
-                sqlstate="42602",
+                msg=f"SQL compilation error:\nObject name '{display}' exceeds maximum length limit of {MAX_IDENTIFIER_LENGTH} characters.",  # noqa: E501
+                errno=2068,
+                sqlstate="42601",
             )
 
 
