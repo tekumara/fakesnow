@@ -632,6 +632,25 @@ def test_server_nop_regexes(server: dict) -> None:
         assert cur.fetchall() == [("Statement executed successfully.",)]
 
 
+def test_server_nop_regexes_preserves_ddl_statement_type(server: dict) -> None:
+    # Fakesnow-specific: NOP_REGEXES does not exist in real Snowflake; 0x6000 matches Snowflake's DDL type ID.
+    base = f"http://{server['host']}:{server['port']}"
+    login = requests.post(
+        f"{base}/session/v1/login-request",
+        json={"data": {"SESSION_PARAMETERS": {"NOP_REGEXES": ["^ALTER TABLE"]}}},
+        timeout=5,
+    )
+    token = login.json()["data"]["token"]
+    response = requests.post(
+        f"{base}/queries/v1/query-request",
+        headers={"Authorization": f'Snowflake Token="{token}"'},
+        json={"sqlText": "ALTER TABLE foo ADD COLUMN bar INT"},
+        timeout=5,
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["statementTypeId"] == 0x6000
+
+
 def test_server_put_list(sdcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur = sdcur
 

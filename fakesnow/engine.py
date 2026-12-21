@@ -16,7 +16,7 @@ import duckdb
 import pyarrow as pa
 import snowflake.connector.errors
 from sqlglot import Expr, exp
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, TokenError
 
 from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns, translate_errors
 from fakesnow.catalog import Catalog, global_init_sql
@@ -283,7 +283,11 @@ class Session:
             print(f"{command};params={params}" if params else f"{command};", file=sys.stderr)
 
         if self.nop_regexes and any(re.match(p, command, re.IGNORECASE) for p in self.nop_regexes):
-            return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
+            try:
+                stmt_type = statement_type_of(parse_one(command))
+            except (snowflake.connector.errors.ProgrammingError, TokenError):
+                stmt_type = StatementType.UNKNOWN
+            return self._cache(QueryResult.status(statement_type=stmt_type))
 
         return self.execute_parsed(parse_one(command), params, check_nop=False)
 
@@ -299,7 +303,7 @@ class Session:
             if check_nop and self.nop_regexes:
                 sql_text = expression.sql(dialect="snowflake")
                 if any(re.match(p, sql_text, re.IGNORECASE) for p in self.nop_regexes):
-                    return self._cache(QueryResult.status(statement_type=StatementType.UNKNOWN))
+                    return self._cache(QueryResult.status(statement_type=statement_type_of(expression)))
 
             plan = plan_statement(
                 expression,
