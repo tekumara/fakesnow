@@ -1,10 +1,12 @@
-"""Abstract interpretation over DuckDB's bound logical plan to recover erased Snowflake types.
+"""Abstract interpretation over DuckDB's bound logical plan to recover erased TIMESTAMP_TZ types.
 
-DuckDB collapses Snowflake's TIMESTAMP_LTZ and TIMESTAMP_TZ onto a single physical/logical type
-(TIMESTAMP WITH TIME ZONE). Rather than re-implementing SQL scoping, star expansion, and view
-resolution in Python, we run DuckDB's own binder via ``json_serialize_plan(..., optimize := false)``
-only when a query outputs a TIMESTAMP WITH TIME ZONE column, and propagate Snowflake type tags
-bottom-up from catalog metadata (_fs_columns_ext) and zero-cost SQL marker macros (_fs_ltz/_fs_tz).
+DuckDB collapses Snowflake's TIMESTAMP_LTZ and TIMESTAMP_TZ onto a single type (TIMESTAMP WITH TIME ZONE).
+Because Snowflake's coercion lattice is NULL < TIMESTAMP_LTZ < TIMESTAMP_TZ, DuckDB TIMESTAMPTZ defaults
+to TIMESTAMP_LTZ and TIMESTAMP_TZ propagates as a boolean taint (True = TIMESTAMP_TZ, False = TIMESTAMP_LTZ).
+Rather than re-implementing SQL scoping, star expansion, and view resolution in Python, we run DuckDB's
+own binder via ``json_serialize_plan(..., optimize := false)`` only when a query outputs a TIMESTAMPTZ
+column, and propagate taint bottom-up from catalog metadata (_fs_columns_ext) and zero-cost SQL marker
+macros (_fs_ltz / _fs_tz).
 """
 
 from __future__ import annotations
@@ -17,7 +19,6 @@ import duckdb
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
-from fakesnow.catalog.store import TEMP_CATALOG, TEMP_CATALOG_TABLE, TEMP_LOAD_HISTORY_TABLE, TEMP_SCHEMA
 from fakesnow.dialect import FakesnowDuckDB
 from fakesnow.types import Column, TypeKind
 
@@ -25,67 +26,16 @@ if TYPE_CHECKING:
     from fakesnow.catalog import Catalog
 
 TIMESTAMPTZ_DUCKDB = "TIMESTAMP WITH TIME ZONE"
-TIMESTAMP_LTZ = "TIMESTAMP_LTZ"
 TIMESTAMP_TZ = "TIMESTAMP_TZ"
 
-_MARKERS: dict[str, str] = {
-    "__fs_ltz__": TIMESTAMP_LTZ,
-    "__fs_tz__": TIMESTAMP_TZ,
+_MARKERS: dict[str, bool] = {
+    "__fs_ltz__": False,
+    "__fs_tz__": True,
 }
 
-# DuckDB functions whose TIMESTAMPTZ return value inherits the LTZ/TZ flavor of their timestamp input.
-_PRESERVE_FUNCS: frozenset[str] = frozenset(
-    {
-        "date_trunc",
-        "_fs_date_trunc",
-        "date_add",
-        "+",
-        "-",
-        "time_bucket",
-        "min",
-        "max",
-        "any_value",
-        "first",
-        "last",
-        "greatest",
-        "least",
-        "arg_min",
-        "arg_max",
-        "arg_min_null",
-        "arg_max_null",
-    }
-)
 
-_CURRENT_TIME_FUNCS: frozenset[str] = frozenset(
-    {
-        "get_current_timestamp",
-        "current_timestamp",
-        "now",
-        "transaction_timestamp",
-    }
-)
-
-_INTERNAL_TEMP_LTZ_TABLES: frozenset[str] = frozenset(
-    {
-        TEMP_CATALOG_TABLE,
-        TEMP_LOAD_HISTORY_TABLE,
-    }
-)
-
-
-def _join_tag(left: str | None, right: str | None) -> str | None:
-    """Snowflake timestamp coercion lattice: None (untyped NULL) < TIMESTAMP_LTZ < TIMESTAMP_TZ."""
-    if left is None:
-        return right
-    if right is None:
-        return left
-    return TIMESTAMP_TZ if (left == TIMESTAMP_TZ or right == TIMESTAMP_TZ) else TIMESTAMP_LTZ
-
-
-def _marker_tag(expr: dict[str, Any]) -> str | None:
+def _marker_is_tz(expr: dict[str, Any]) -> bool | None:
     """Detect CASE WHEN '__fs_ltz__'/'__fs_tz__' IS NOT NULL THEN <val> END from _fs_ltz/_fs_tz macros."""
-    if expr.get("expression_class") != "BOUND_CASE":
-        return None
     checks = expr.get("case_checks") or []
     if len(checks) != 1:
         return None
@@ -97,14 +47,6 @@ def _marker_tag(expr: dict[str, Any]) -> str | None:
         return None
     value = (children[0].get("value") or {}).get("value")
     return _MARKERS.get(value) if isinstance(value, str) else None
-
-
-def _is_internal_ltz_source(catalog_name: str, schema_name: str, table_name: str) -> bool:
-    return (
-        catalog_name == "_fs_global"
-        or schema_name == "_fs_information_schema"
-        or (catalog_name == TEMP_CATALOG and schema_name == TEMP_SCHEMA and table_name in _INTERNAL_TEMP_LTZ_TABLES)
-    )
 
 
 def mark_tz_casts(expression: Expr) -> Expr:
@@ -133,15 +75,14 @@ def mark_tz_casts(expression: Expr) -> Expr:
     return expression
 
 
-def infer_query_tz_types(
+def infer_query_is_tz(
     duck_conn: DuckDBPyConnection,
     catalog: Catalog,
     expression: Expr,
-) -> list[str | None] | None:
-    """Infer TIMESTAMP_LTZ vs TIMESTAMP_TZ per output column of a bound SQL expression.
+) -> list[bool] | None:
+    """Infer whether each output column of a bound SQL expression is TIMESTAMP_TZ (True) vs TIMESTAMP_LTZ (False).
 
-    Returns a list aligned with the query's output columns (each entry is 'TIMESTAMP_LTZ',
-    'TIMESTAMP_TZ', or None), or None if the query cannot be serialized as a logical plan.
+    Returns a list aligned with the query's output columns, or None if the plan cannot be serialized.
     """
     sql = expression.copy().transform(mark_tz_casts, copy=False).sql(dialect=FakesnowDuckDB)
     escaped = sql.replace("'", "''")
@@ -156,95 +97,55 @@ def infer_query_tz_types(
     if plan.get("error") or not plan.get("plans"):
         return None
 
-    table_cache: dict[tuple[str, str, str], dict[str, str]] = {}
-    cte_env: dict[int, list[str | None]] = {}
+    table_cache: dict[tuple[str, str, str], set[str]] = {}
+    cte_env: dict[int, list[bool]] = {}
 
-    def lookup_table(cat: str, sch: str, tbl: str) -> dict[str, str]:
-        key = (cat, sch, tbl)
-        if key not in table_cache:
-            table_cache[key] = catalog.lookup_column_types(cat, sch, tbl)
-        return table_cache[key]
-
-    def eval_expr(expr: dict[str, Any], slots: list[str | None]) -> str | None:
-        if tag := _marker_tag(expr):
-            return tag
-
+    def eval_expr(expr: dict[str, Any], slots: list[bool]) -> bool:
         ec = expr.get("expression_class")
         et = expr.get("type")
 
         if ec == "BOUND_REF":
             idx = expr.get("index")
-            return slots[idx] if isinstance(idx, int) and 0 <= idx < len(slots) else None
-
-        if et == "OPERATOR_CAST":
-            if (expr.get("return_type") or {}).get("id") == TIMESTAMPTZ_DUCKDB:
-                child = expr.get("child")
-                if child is None:
-                    children = expr.get("children") or []
-                    child = children[0] if children else None
-                return eval_expr(child, slots) if isinstance(child, dict) else None
-            return None
-
-        if et == "OPERATOR_COALESCE":
-            acc: str | None = None
-            for child in expr.get("children") or []:
-                acc = _join_tag(acc, eval_expr(child, slots))
-            return acc
+            return slots[idx] if isinstance(idx, int) and 0 <= idx < len(slots) else False
 
         if ec == "BOUND_CASE":
-            acc = None
-            for chk in expr.get("case_checks") or []:
-                acc = _join_tag(acc, eval_expr(chk["then_expr"], slots))
+            if (marked := _marker_is_tz(expr)) is not None:
+                return marked
+            branches = [chk["then_expr"] for chk in expr.get("case_checks") or ()]
             if isinstance(else_expr := expr.get("else_expr"), dict):
-                acc = _join_tag(acc, eval_expr(else_expr, slots))
-            return acc
+                branches.append(else_expr)
+            return any(eval_expr(b, slots) for b in branches)
+
+        if et == "OPERATOR_CAST":
+            if (expr.get("return_type") or {}).get("id") != TIMESTAMPTZ_DUCKDB:
+                return False
+            child = expr.get("child") or next(iter(expr.get("children") or ()), None)
+            return eval_expr(child, slots) if isinstance(child, dict) else False
+
+        if et == "OPERATOR_COALESCE":
+            return any(eval_expr(c, slots) for c in expr.get("children") or ())
 
         if ec in ("BOUND_FUNCTION", "BOUND_AGGREGATE", "BOUND_WINDOW"):
             if (expr.get("return_type") or {}).get("id") != TIMESTAMPTZ_DUCKDB:
-                return None
-            qpath = (expr.get("qname") or {}).get("path") or []
-            fname = str(qpath[-1]).lower() if qpath else ""
-            if fname in _CURRENT_TIME_FUNCS:
-                return TIMESTAMP_LTZ
-            if ec == "BOUND_WINDOW" or fname in _PRESERVE_FUNCS:
-                acc = None
-                for child in expr.get("children") or []:
-                    acc = _join_tag(acc, eval_expr(child, slots))
-                return acc
-            return None
+                return False
+            return any(eval_expr(c, slots) for c in expr.get("children") or ())
 
-        return None
+        return False
 
-    def eval_op(node: dict[str, Any]) -> list[str | None]:
+    def eval_op(node: dict[str, Any]) -> list[bool]:
         op = node.get("type")
         children = node.get("children") or []
 
         if op == "LOGICAL_GET":
             fd = node.get("function_data") or {}
-            cat = str(fd.get("catalog") or "")
-            sch = str(fd.get("schema") or "")
-            tbl = str(fd.get("table") or "")
+            key = (str(fd.get("catalog") or ""), str(fd.get("schema") or ""), str(fd.get("table") or ""))
+            if key not in table_cache:
+                table_cache[key] = catalog.lookup_tz_columns(*key)
+            tz_cols = table_cache[key]
             names = node.get("names") or []
-            returned_types = node.get("returned_types") or []
             col_idxs = node.get("column_indexes") or []
-
-            is_internal_ltz = _is_internal_ltz_source(cat, sch, tbl)
-            col_map = {} if is_internal_ltz else lookup_table(cat, sch, tbl)
-
-            indices = [ci.get("index") for ci in col_idxs] if col_idxs else list(range(len(names)))
-            out: list[str | None] = []
-            for idx in indices:
-                if not isinstance(idx, int) or idx < 0 or idx >= len(names):
-                    out.append(None)
-                    continue
-                is_tz = idx < len(returned_types) and (returned_types[idx] or {}).get("id") == TIMESTAMPTZ_DUCKDB
-                if not is_tz:
-                    out.append(None)
-                elif is_internal_ltz:
-                    out.append(TIMESTAMP_LTZ)
-                else:
-                    out.append(col_map.get(str(names[idx]), TIMESTAMP_TZ))
-            return out
+            indices = [ci["index"] for ci in col_idxs] if col_idxs else range(len(names))
+            return [0 <= idx < len(names) and str(names[idx]) in tz_cols for idx in indices]
 
         if op in ("LOGICAL_DUMMY_SCAN", "LOGICAL_EMPTY_RESULT"):
             return []
@@ -253,11 +154,7 @@ def infer_query_tz_types(
             rows_exprs = node.get("expressions") or []
             if not rows_exprs:
                 return []
-            out = [None] * len(rows_exprs[0])
-            for row in rows_exprs:
-                for i, e in enumerate(row):
-                    out[i] = _join_tag(out[i], eval_expr(e, []))
-            return out
+            return [any(eval_expr(row[i], []) for row in rows_exprs) for i in range(len(rows_exprs[0]))]
 
         if op == "LOGICAL_PROJECTION":
             child_slots = eval_op(children[0]) if children else []
@@ -274,9 +171,7 @@ def infer_query_tz_types(
             return groups + aggs
 
         if op in ("LOGICAL_UNION", "LOGICAL_INTERSECT", "LOGICAL_EXCEPT"):
-            left = eval_op(children[0])
-            right = eval_op(children[1])
-            return [_join_tag(a, b) for a, b in zip(left, right, strict=True)]
+            return [a or b for a, b in zip(eval_op(children[0]), eval_op(children[1]), strict=True)]
 
         if op in (
             "LOGICAL_COMPARISON_JOIN",
@@ -297,29 +192,25 @@ def infer_query_tz_types(
             if join_type in ("RIGHT_SEMI", "RIGHT_ANTI"):
                 return right
             if join_type == "MARK":
-                return [*left, None]
+                return [*left, False]
             return left + right
 
         if op == "LOGICAL_MATERIALIZED_CTE":
-            cte_slots = eval_op(children[0])
-            cte_env[node["table_index"]] = cte_slots
+            cte_env[node["table_index"]] = eval_op(children[0])
             return eval_op(children[1])
 
         if op == "LOGICAL_RECURSIVE_CTE":
-            base_slots = eval_op(children[0])
             tidx = node["table_index"]
+            base_slots = eval_op(children[0])
             cte_env[tidx] = base_slots
-            rec_slots = eval_op(children[1])
-            merged = [_join_tag(a, b) for a, b in zip(base_slots, rec_slots, strict=True)]
+            merged = [a or b for a, b in zip(base_slots, eval_op(children[1]), strict=True)]
             cte_env[tidx] = merged
             return merged
 
         if op == "LOGICAL_CTE_REF":
             return list(cte_env.get(node["cte_index"], []))
 
-        if children:
-            return eval_op(children[0])
-        return []
+        return eval_op(children[0]) if children else []
 
     return eval_op(plan["plans"][0])
 
@@ -330,17 +221,17 @@ def resolve_tz_columns(
     expression: Expr,
     columns: tuple[Column, ...],
 ) -> tuple[Column, ...]:
-    """Refine DuckDB TIMESTAMP_TZ columns to TIMESTAMP_LTZ where inferred from the bound plan."""
-    if not any(col.type.kind == TypeKind.TIMESTAMP_TZ for col in columns):
+    """Refine DuckDB TIMESTAMP_LTZ columns to TIMESTAMP_TZ where inferred from the bound plan."""
+    if not any(col.type.kind == TypeKind.TIMESTAMP_LTZ for col in columns):
         return columns
 
-    inferred = infer_query_tz_types(duck_conn, catalog, expression)
+    inferred = infer_query_is_tz(duck_conn, catalog, expression)
     if inferred is None or len(inferred) != len(columns):
         return columns
 
     return tuple(
-        replace(col, type=replace(col.type, kind=TypeKind.TIMESTAMP_LTZ))
-        if col.type.kind == TypeKind.TIMESTAMP_TZ and tag == TIMESTAMP_LTZ
+        replace(col, type=replace(col.type, kind=TypeKind.TIMESTAMP_TZ))
+        if col.type.kind == TypeKind.TIMESTAMP_LTZ and is_tz
         else col
-        for col, tag in zip(columns, inferred, strict=True)
+        for col, is_tz in zip(columns, inferred, strict=True)
     )

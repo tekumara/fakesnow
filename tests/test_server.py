@@ -1107,20 +1107,9 @@ def test_server_null_timestamp(scur: snowflake.connector.cursor.SnowflakeCursor,
     assert scur.fetchall() == [(None,)]
 
 
-def test_server_timestamp_ltz_and_tz_arrow(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    sql = "select '2026-10-26 01:02:03'::timestamp_ltz as l, '2026-10-26 01:02:03'::timestamp_tz as z"
-    scur.execute(sql)
-    assert scur.description is not None
-    assert [(d.name, d.type_code) for d in scur.description] == [("L", 6), ("Z", 7)]
-    expected = datetime.datetime(2026, 10, 26, 1, 2, 3, tzinfo=pytz.utc)
-    assert scur.fetchall() == [(expected, expected)]
-    described = scur.describe(sql)
-    assert described is not None
-    assert [(d.name, d.type_code) for d in described] == [("L", 6), ("Z", 7)]
-
-
-def test_server_timestamp_ltz_and_tz_json(server: dict) -> None:
-    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = "JSON"
+@pytest.mark.parametrize("result_format", ["ARROW", "JSON"])
+def test_server_timestamp_ltz_and_tz(server: dict, result_format: str) -> None:
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = result_format
     with (
         snowflake.connector.connect(**server, database="db1", schema="schema1") as conn,
         conn.cursor() as cur,
@@ -1131,6 +1120,9 @@ def test_server_timestamp_ltz_and_tz_json(server: dict) -> None:
         assert [(d.name, d.type_code) for d in cur.description] == [("L", 6), ("Z", 7)]
         expected = datetime.datetime(2026, 10, 26, 1, 2, 3, tzinfo=pytz.utc)
         assert cur.fetchall() == [(expected, expected)]
+        described = cur.describe(sql)
+        assert described is not None
+        assert [(d.name, d.type_code) for d in described] == [("L", 6), ("Z", 7)]
 
 
 def test_server_retrieves_async_query_result(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:

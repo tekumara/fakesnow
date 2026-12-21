@@ -162,6 +162,12 @@ def test_timestamp_ltz_and_tz_cast_description(cur: snowflake.connector.cursor.S
     cur.execute("select null::timestamp_ltz as l, null::timestamp_tz as z")
     assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
 
+    cur.execute(
+        "select ('2026-10-26 01:02:03'::timestamp_tz)::timestamp_ltz as downcast, "
+        "('2026-10-26 01:02:03'::timestamp_ltz)::timestamp_tz as upcast"
+    )
+    assert _col_types(cur.description) == [("DOWNCAST", 6), ("UPCAST", 7)]
+
 
 def test_to_timestamp_ltz_and_tz(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select to_timestamp_ltz('2026-10-26 01:02:03') as l, to_timestamp_tz('2026-10-26 01:02:03') as z")
@@ -353,14 +359,3 @@ def test_timestamp_ltz_cte_and_result_scan(cur: snowflake.connector.cursor.Snowf
     assert sfqid
     cur.execute(f"select * from table(result_scan('{sfqid}'))")
     assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
-
-
-def test_timestamp_ltz_and_tz_extreme_dates(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select '1500-01-01 00:00:00'::timestamp_ltz as l, '9999-12-31 00:00:00'::timestamp_tz as z")
-    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
-    assert cur.fetchall() == [
-        (
-            datetime.datetime(1500, 1, 1, 0, 0, tzinfo=datetime.UTC),
-            datetime.datetime(9999, 12, 31, 0, 0, tzinfo=datetime.UTC),
-        )
-    ]

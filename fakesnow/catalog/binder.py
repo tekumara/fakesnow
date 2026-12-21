@@ -282,7 +282,7 @@ class Catalog(TableMetadataStore):
             )
         elif isinstance(expression, exp.Alter) and (
             (alter_kind := str(expression.args.get("kind") or "").upper()) == "TABLE"
-            or (alter_kind == "VIEW" and _is_alter_rename(expression))
+            or (alter_kind == "VIEW" and _alter_rename_target(expression) is not None)
         ):
             is_noop, resolved_target = self._prepare_alter(
                 expression, current_database, current_schema, live, effects, skip_ids
@@ -581,11 +581,7 @@ class Catalog(TableMetadataStore):
             # every action only declared a constraint, which Snowflake records without enforcing
             return True, resolved
         if isinstance(resolved, PermanentTable):
-            if (
-                _is_alter_rename(expression)
-                and isinstance(actions[0].this, exp.Table)
-                and (new_name := ident_logical(actions[0].this.this))
-            ):
+            if (new_tbl := _alter_rename_target(expression)) and (new_name := ident_logical(new_tbl.this)):
                 # DuckDB's ALTER TABLE/VIEW RENAME keeps permanent relations in the same database and schema.
                 # ALTER ... IF EXISTS on a missing relation renames nothing, so move no metadata.
                 new_target = PermanentTable(resolved.database, resolved.schema, new_name)
@@ -601,8 +597,7 @@ class Catalog(TableMetadataStore):
                 effects.append(partial(self.write_column_types, resolved, column_types))
             return False, resolved
 
-        if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
-            new_tbl = actions[0].this
+        if new_tbl := _alter_rename_target(expression):
             new_name = ident_logical(new_tbl.this)
             if not new_name:
                 return False, resolved
@@ -836,9 +831,11 @@ class Catalog(TableMetadataStore):
         return True
 
 
-def _is_alter_rename(expression: exp.Alter) -> bool:
+def _alter_rename_target(expression: exp.Alter) -> exp.Table | None:
     actions = expression.args.get("actions") or []
-    return len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table)
+    if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
+        return actions[0].this
+    return None
 
 
 def _extract_target_table(node: Expr | None) -> exp.Table | None:
@@ -909,16 +906,11 @@ def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str,
     return text_lengths
 
 
-_SNOWFLAKE_TZ_TYPES: dict[exp.DataType.Type, str] = {
-    exp.DataType.Type.TIMESTAMPLTZ: "TIMESTAMP_LTZ",
-    exp.DataType.Type.TIMESTAMPTZ: "TIMESTAMP_TZ",
-}
-
-
 def _extract_column_types(expression: exp.Create | exp.Alter) -> list[tuple[str, str | None]]:
-    """Extract (column_name, snowflake_data_type) pairs for TIMESTAMP_LTZ/TZ columns.
+    """Extract (column_name, 'TIMESTAMP_TZ' | None) overrides for TIMESTAMP_TZ columns.
 
-    For ALTER COLUMN SET DATA TYPE, a non-TZ target type emits None to clear any prior override.
+    DuckDB TIMESTAMPTZ defaults to TIMESTAMP_LTZ, so only TIMESTAMP_TZ needs a catalog row.
+    For ALTER COLUMN SET DATA TYPE, any other target type emits None to clear a prior override.
     """
     if isinstance(expression, exp.Create):
         expressions = expression.this.expressions if isinstance(expression.this, exp.Schema) else []
@@ -927,15 +919,19 @@ def _extract_column_types(expression: exp.Create | exp.Alter) -> list[tuple[str,
 
     column_types: list[tuple[str, str | None]] = []
     for e in expressions:
-        if isinstance(e, exp.ColumnDef):
-            if isinstance(e.kind, exp.DataType) and (sf_type := _SNOWFLAKE_TZ_TYPES.get(e.kind.this)):
-                col_name = ident_logical(e.this)
-                if col_name:
-                    column_types.append((col_name, sf_type))
-        elif isinstance(e, exp.AlterColumn) and isinstance(dtype := e.args.get("dtype"), exp.DataType):
-            col_name = _column_name(e.this)
-            if col_name:
-                column_types.append((col_name, _SNOWFLAKE_TZ_TYPES.get(dtype.this)))
+        if (
+            isinstance(e, exp.ColumnDef)
+            and isinstance(e.kind, exp.DataType)
+            and e.kind.this == exp.DataType.Type.TIMESTAMPTZ
+            and (col_name := ident_logical(e.this))
+        ):
+            column_types.append((col_name, "TIMESTAMP_TZ"))
+        elif (
+            isinstance(e, exp.AlterColumn)
+            and isinstance(dtype := e.args.get("dtype"), exp.DataType)
+            and (col_name := _column_name(e.this))
+        ):
+            column_types.append((col_name, "TIMESTAMP_TZ" if dtype.this == exp.DataType.Type.TIMESTAMPTZ else None))
 
     return column_types
 

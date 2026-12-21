@@ -93,47 +93,46 @@ def to_date(expression: Expr) -> Expr:
     return expression
 
 
+_TZ_FUNC_TYPES: dict[str, exp.DataType.Type] = {
+    "TO_TIMESTAMP_LTZ": exp.DataType.Type.TIMESTAMPLTZ,
+    "TO_TIMESTAMP_TZ": exp.DataType.Type.TIMESTAMPTZ,
+    "TRY_TO_TIMESTAMP_LTZ": exp.DataType.Type.TIMESTAMPLTZ,
+    "TRY_TO_TIMESTAMP_TZ": exp.DataType.Type.TIMESTAMPTZ,
+}
+
+
 def to_timestamp(expression: Expr) -> Expr:
     """Transform TO_TIMESTAMP, TO_TIMESTAMP_NTZ/LTZ/TZ, and timestamp casts to timestamp macros."""
     default_scale = exp.Literal(this="0", is_string=False)
     if isinstance(expression, exp.UnixToTime):
+        args = [expression.this, expression.args.get("scale") or default_scale]
         target_type = expression.args.get("target_type")
         if isinstance(target_type, exp.DataType) and target_type.this in (
             exp.DataType.Type.TIMESTAMPLTZ,
             exp.DataType.Type.TIMESTAMPTZ,
         ):
             return exp.Cast(
-                this=exp.Anonymous(
-                    this="_fs_global.main._fs_to_timestamptz",
-                    expressions=[expression.this, expression.args.get("scale") or default_scale],
-                ),
+                this=exp.Anonymous(this="_fs_global.main._fs_to_timestamptz", expressions=args),
                 to=exp.DataType(this=target_type.this),
             )
-        return exp.Anonymous(
-            this="_fs_global.main._fs_to_timestamp",
-            expressions=[expression.this, expression.args.get("scale") or default_scale],
-        )
+        return exp.Anonymous(this="_fs_global.main._fs_to_timestamp", expressions=args)
     if isinstance(expression, exp.Anonymous):
         name = expression.name.upper()
         if name in ("TO_TIMESTAMP", "TO_TIMESTAMP_NTZ"):
             return exp.Anonymous(
                 this="_fs_global.main._fs_to_timestamp", expressions=[*expression.expressions, default_scale]
             )
-        if name in ("TO_TIMESTAMP_LTZ", "TO_TIMESTAMP_TZ"):
-            dtype = exp.DataType.Type.TIMESTAMPLTZ if name == "TO_TIMESTAMP_LTZ" else exp.DataType.Type.TIMESTAMPTZ
-            return exp.Cast(
-                this=exp.Anonymous(
-                    this="_fs_global.main._fs_to_timestamptz",
-                    expressions=[*expression.expressions, default_scale],
-                ),
-                to=exp.DataType(this=dtype),
-            )
-        if name in ("TRY_TO_TIMESTAMP_LTZ", "TRY_TO_TIMESTAMP_TZ") and expression.expressions:
-            dtype = exp.DataType.Type.TIMESTAMPLTZ if name == "TRY_TO_TIMESTAMP_LTZ" else exp.DataType.Type.TIMESTAMPTZ
-            return exp.TryCast(
-                this=expression.expressions[0],
-                to=exp.DataType(this=dtype),
-            )
+        if dtype := _TZ_FUNC_TYPES.get(name):
+            if name.startswith("TRY_") and expression.expressions:
+                return exp.TryCast(this=expression.expressions[0], to=exp.DataType(this=dtype))
+            if not name.startswith("TRY_"):
+                return exp.Cast(
+                    this=exp.Anonymous(
+                        this="_fs_global.main._fs_to_timestamptz",
+                        expressions=[*expression.expressions, default_scale],
+                    ),
+                    to=exp.DataType(this=dtype),
+                )
     if isinstance(expression, exp.Cast) and expression.to.this in (
         exp.DataType.Type.TIMESTAMP,
         exp.DataType.Type.TIMESTAMPNTZ,

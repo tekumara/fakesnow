@@ -30,7 +30,7 @@ def columns_projection_sql(
             WHEN columns.data_type = 'DOUBLE' THEN 'FLOAT'
             WHEN columns.data_type = 'BLOB' THEN 'BINARY'
             WHEN columns.data_type = 'TIMESTAMP' THEN 'TIMESTAMP_NTZ'
-            WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN 'TIMESTAMP_TZ'
+            WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN 'TIMESTAMP_LTZ'
             WHEN columns.data_type = 'JSON' THEN 'VARIANT'
             ELSE columns.data_type
         END
