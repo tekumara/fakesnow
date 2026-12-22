@@ -53,6 +53,7 @@ class BoundStatement:
     target: ResolvedTable | None
     _commit: Callable[[bool], None]
     no_op: bool = False
+    switch_to_schema: tuple[str, str] | None = None
 
     def commit(self, *, in_transaction: bool) -> None:
         self._commit(in_transaction)
@@ -226,8 +227,19 @@ class Catalog(TableMetadataStore):
             if self.initialized and not in_transaction:
                 self.prune_orphaned_temps()
 
-        def make_bound(target: ResolvedTable | None, *, no_op: bool = False) -> BoundStatement:
-            return BoundStatement(expression=expression, target=target, _commit=_commit, no_op=no_op)
+        def make_bound(
+            target: ResolvedTable | None,
+            *,
+            no_op: bool = False,
+            switch_to_schema: tuple[str, str] | None = None,
+        ) -> BoundStatement:
+            return BoundStatement(
+                expression=expression,
+                target=target,
+                _commit=_commit,
+                no_op=no_op,
+                switch_to_schema=switch_to_schema,
+            )
 
         live = self.live_temp_tables()
         skip_ids: set[int] = set()
@@ -286,6 +298,12 @@ class Catalog(TableMetadataStore):
             )
             if is_noop:
                 return make_bound(resolved_target, no_op=True)
+        elif isinstance(expression, exp.Alter) and str(expression.args.get("kind") or "").upper() == "SCHEMA":
+            is_noop, switch_to_schema = self._prepare_alter_schema(
+                expression, current_database, current_schema, effects
+            )
+            if is_noop:
+                return make_bound(None, no_op=True, switch_to_schema=switch_to_schema)
         elif isinstance(expression, exp.TruncateTable):
             self._prepare_truncate(expression, current_database, current_schema, live, skip_ids)
         elif isinstance(expression, exp.Describe) and str(expression.args.get("kind") or "").upper() in (
@@ -590,9 +608,41 @@ class Catalog(TableMetadataStore):
 
         if rename_target and (new_name := ident_logical(rename_target.this)):
             if isinstance(resolved, PermanentTable):
+                new_db = ident_logical(rename_target.args.get("catalog")) or resolved.database
+                new_schema = ident_logical(rename_target.args.get("db")) or resolved.schema
+                new_target = PermanentTable(new_db, new_schema, new_name)
+                if alter_kind == "TABLE" and (new_db, new_schema) != (resolved.database, resolved.schema):
+                    if not self.permanent_relation_exists(resolved.database, resolved.schema, resolved.table):
+                        if expression.args.get("exists"):
+                            return True, new_target
+                        raise snowflake.connector.errors.ProgrammingError(
+                            msg=(
+                                "SQL compilation error:\n"
+                                f"Table '{resolved.database}.{resolved.schema}.{resolved.table}' "
+                                "does not exist or not authorized."
+                            ),
+                            errno=2003,
+                            sqlstate="42S02",
+                        )
+                    if self.schema_oid(new_db, new_schema) is None:
+                        raise snowflake.connector.errors.ProgrammingError(
+                            msg=(
+                                "SQL compilation error:\n"
+                                f"Schema '{new_db}.{new_schema}' does not exist or not authorized."
+                            ),
+                            errno=2003,
+                            sqlstate="42S02",
+                        )
+                    if self.permanent_relation_exists(new_db, new_schema, new_name):
+                        raise snowflake.connector.errors.ProgrammingError(
+                            msg=f"SQL compilation error:\nObject '{new_name}' already exists.",
+                            errno=2002,
+                            sqlstate="42710",
+                        )
+                    effects.append(partial(self.move_permanent_table, resolved, new_target))
+                    return True, new_target
                 # DuckDB's ALTER TABLE/VIEW RENAME keeps permanent relations in the same database and schema.
                 # ALTER ... IF EXISTS on a missing relation renames nothing, so move no metadata.
-                new_target = PermanentTable(resolved.database, resolved.schema, new_name)
                 if new_name != resolved.table and self.permanent_relation_exists(
                     resolved.database, resolved.schema, resolved.table
                 ):
@@ -638,6 +688,68 @@ class Catalog(TableMetadataStore):
         if column_meta := _extract_column_meta(expression, existing_cols):
             effects.append(partial(self.write_column_meta, resolved, column_meta))
         return False, resolved
+
+    def _prepare_alter_schema(
+        self,
+        expression: exp.Alter,
+        current_database: str | None,
+        current_schema: str | None,
+        effects: list[Callable[[], None]],
+    ) -> tuple[bool, tuple[str, str] | None]:
+        actions = expression.args.get("actions") or []
+        if not (
+            isinstance(expression.this, exp.Table)
+            and len(actions) == 1
+            and isinstance(actions[0], exp.AlterRename)
+            and isinstance(actions[0].this, exp.Table)
+        ):
+            return False, None
+
+        old_tbl = expression.this
+        new_tbl = actions[0].this
+        old_db = ident_logical(old_tbl.args.get("catalog")) or current_database
+        old_schema = ident_logical(old_tbl.args.get("db"))
+        new_db = ident_logical(new_tbl.args.get("catalog")) or old_db
+        new_schema = ident_logical(new_tbl.args.get("db"))
+        if not old_db or not old_schema or not new_db or not new_schema:
+            return False, None
+
+        if new_db.upper() != old_db.upper():
+            raise snowflake.connector.errors.ProgrammingError(
+                msg="SQL compilation error:\nCannot rename schema across databases.",
+                errno=2003,
+                sqlstate="42000",
+            )
+
+        if self.schema_oid(old_db, old_schema) is None:
+            if expression.args.get("exists"):
+                return True, None
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nSchema '{old_db}.{old_schema}' does not exist or not authorized.",
+                errno=2003,
+                sqlstate="42S02",
+            )
+
+        if old_schema == new_schema:
+            return True, None
+
+        if self.schema_oid(old_db, new_schema) is not None:
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nObject '{new_schema}' already exists.",
+                errno=2002,
+                sqlstate="42710",
+            )
+
+        effects.append(partial(self.rename_schema, old_db, old_schema, new_schema))
+        switch_to_schema: tuple[str, str] | None = None
+        if (
+            current_database is not None
+            and current_schema is not None
+            and old_db.upper() == current_database.upper()
+            and old_schema == current_schema
+        ):
+            switch_to_schema = (old_db, new_schema)
+        return True, switch_to_schema
 
     def _prepare_alter_actions(
         self, expression: exp.Alter, target: ResolvedTable, effects: list[Callable[[], None]]

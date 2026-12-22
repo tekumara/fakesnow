@@ -673,6 +673,13 @@ class Session:
         bound.commit(in_transaction=self._in_transaction)
         return self._cache(result)
 
+    def _switch_schema(self, db: str, sc: str) -> None:
+        self._duck.set_schema(db, sc)
+        self._database = db
+        self.database_set = True
+        self._schema = sc
+        self.schema_set = True
+
     def _execute_sql_step(
         self,
         step: SqlStep,
@@ -688,6 +695,8 @@ class Session:
 
         if bound.no_op:
             bound.commit(in_transaction=self._in_transaction)
+            if bound.switch_to_schema is not None:
+                self._switch_schema(*bound.switch_to_schema)
             return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
 
         def _describe_select_columns(select: Expr) -> list[str]:
@@ -710,12 +719,7 @@ class Session:
         bound.commit(in_transaction=self._in_transaction)
 
         if step.switch_to_schema is not None:
-            db, sc = step.switch_to_schema
-            self._duck.set_schema(db, sc)
-            self._database = db
-            self.database_set = True
-            self._schema = sc
-            self.schema_set = True
+            self._switch_schema(*step.switch_to_schema)
 
         if step.dropped_schema is not None and self.schema_set:
             dropped_db, dropped_sc = step.dropped_schema
