@@ -575,11 +575,27 @@ class Catalog(TableMetadataStore):
         if resolved is None:
             return False, None
 
+        alter_kind = str(expression.args.get("kind") or "").upper()
+        if isinstance(resolved, TempTable) and resolved.kind != alter_kind:
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=(
+                    "SQL compilation error: "
+                    f"Object found is of type '{resolved.kind}', not specified type '{alter_kind}'."
+                ),
+                errno=2203,
+                sqlstate="02000",
+            )
+
         self._prepare_alter_constraints(expression, resolved, effects)
         actions = expression.args.get("actions") or []
         if not actions:
             # every action only declared a constraint, which Snowflake records without enforcing
             return True, resolved
+        existing_cols = (
+            self.relation_columns(resolved)
+            if any(isinstance(a, exp.ColumnDef) and a.args.get("exists") for a in actions)
+            else None
+        )
         if isinstance(resolved, PermanentTable):
             if (new_tbl := _alter_rename_target(expression)) and (new_name := ident_logical(new_tbl.this)):
                 # DuckDB's ALTER TABLE/VIEW RENAME keeps permanent relations in the same database and schema.
@@ -593,7 +609,7 @@ class Catalog(TableMetadataStore):
 
             if text_lengths := _extract_text_lengths(expression):
                 effects.append(partial(self.write_text_lengths, resolved, text_lengths))
-            if column_types := _extract_column_types(expression):
+            if column_types := _extract_column_types(expression, existing_cols):
                 effects.append(partial(self.write_column_types, resolved, column_types))
             return False, resolved
 
@@ -633,7 +649,7 @@ class Catalog(TableMetadataStore):
         effects.append(partial(self.touch_temp_last_altered, resolved.temp_id))
         if text_lengths := _extract_text_lengths(expression):
             effects.append(partial(self.write_text_lengths, resolved, text_lengths))
-        if column_types := _extract_column_types(expression):
+        if column_types := _extract_column_types(expression, existing_cols):
             effects.append(partial(self.write_column_types, resolved, column_types))
         return False, resolved
 
@@ -906,11 +922,15 @@ def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str,
     return text_lengths
 
 
-def _extract_column_types(expression: exp.Create | exp.Alter) -> list[tuple[str, str | None]]:
+def _extract_column_types(
+    expression: exp.Create | exp.Alter,
+    existing_columns: set[str] | None = None,
+) -> list[tuple[str, str | None]]:
     """Extract (column_name, 'TIMESTAMP_TZ' | None) overrides for TIMESTAMP_TZ columns.
 
     DuckDB TIMESTAMPTZ defaults to TIMESTAMP_LTZ, so only TIMESTAMP_TZ needs a catalog row.
     For ALTER COLUMN SET DATA TYPE, any other target type emits None to clear a prior override.
+    For ADD COLUMN IF NOT EXISTS on an existing column, skip emitting an override.
     """
     if isinstance(expression, exp.Create):
         expressions = expression.this.expressions if isinstance(expression.this, exp.Schema) else []
@@ -925,6 +945,8 @@ def _extract_column_types(expression: exp.Create | exp.Alter) -> list[tuple[str,
             and e.kind.this == exp.DataType.Type.TIMESTAMPTZ
             and (col_name := ident_logical(e.this))
         ):
+            if e.args.get("exists") and existing_columns and col_name in existing_columns:
+                continue
             column_types.append((col_name, "TIMESTAMP_TZ"))
         elif (
             isinstance(e, exp.AlterColumn)

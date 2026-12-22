@@ -134,16 +134,20 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamp(val, scale) AS (
 
 CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamptz(val, scale) AS (
     CASE
-        WHEN try_cast(val AS BIGINT) IS NOT NULL
-            THEN
-                CASE
-                    WHEN scale = 0 THEN to_timestamp(val::BIGINT)
-                    WHEN scale = 3 THEN to_timestamp(val::BIGINT / 1000)
-                    WHEN scale = 6 THEN to_timestamp(val::BIGINT / 1000000)
-                    WHEN scale = 9 THEN to_timestamp(val::BIGINT / 1000000000)
-                    ELSE NULL
-                END
+        WHEN try_cast(val AS DOUBLE) IS NOT NULL
+            THEN to_timestamp(val::DOUBLE / power(10, scale))
         ELSE CAST(val AS TIMESTAMPTZ)
+    END
+);
+
+CREATE OR REPLACE MACRO _fs_global.main._fs_try_to_timestamptz(val, scale) AS (
+    CASE
+        WHEN try_cast(val AS DOUBLE) IS NOT NULL
+            THEN to_timestamp(val::DOUBLE / power(10, scale))
+        ELSE COALESCE(
+            TRY_CAST(val AS TIMESTAMPTZ),
+            TRY_CAST(regexp_replace(val::VARCHAR, ' ([+-]\\d\\d:\\d\\d)$', '\\1') AS TIMESTAMPTZ)
+        )
     END
 );
 

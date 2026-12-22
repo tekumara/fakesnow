@@ -178,6 +178,45 @@ def test_to_timestamp_ltz_and_tz(cur: snowflake.connector.cursor.SnowflakeCursor
     expected_dt = datetime.datetime(2025, 5, 25, 13, 27, 10, tzinfo=datetime.UTC)
     assert cur.fetchall() == [(expected_dt, expected_dt)]
 
+    cur.execute("select to_timestamp_ltz(123, 2) as l, to_timestamp_tz(123, 1) as z, to_timestamp_ltz(123.45, 0) as f")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7), ("F", 6)]
+    assert cur.fetchall() == [
+        (
+            datetime.datetime(1970, 1, 1, 0, 0, 1, 230000, tzinfo=datetime.UTC),
+            datetime.datetime(1970, 1, 1, 0, 0, 12, 300000, tzinfo=datetime.UTC),
+            datetime.datetime(1970, 1, 1, 0, 2, 3, 450000, tzinfo=datetime.UTC),
+        )
+    ]
+
+
+def test_to_timestamp_formatted_and_try(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute(
+        "select to_timestamp_ltz('2026-10-26', 'YYYY-MM-DD') as l, "
+        "to_timestamp_tz('2026-10-26', 'YYYY-MM-DD') as z, "
+        "try_to_timestamp_tz('2026-10-26', 'YYYY-MM-DD') as tz_ok, "
+        "try_to_timestamp_tz('bad', 'YYYY-MM-DD') as tz_bad"
+    )
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7), ("TZ_OK", 7), ("TZ_BAD", 7)]
+    expected_day = datetime.datetime(2026, 10, 26, 0, 0, tzinfo=datetime.UTC)
+    assert cur.fetchall() == [(expected_day, expected_day, expected_day, None)]
+
+    cur.execute(
+        "select try_to_timestamp_ltz('1700000000') as l, "
+        "try_to_timestamp_tz('1700000000') as z, "
+        "try_to_timestamp_tz('not-a-ts') as bad"
+    )
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7), ("BAD", 7)]
+    expected_epoch = datetime.datetime(2023, 11, 14, 22, 13, 20, tzinfo=datetime.UTC)
+    assert cur.fetchall() == [(expected_epoch, expected_epoch, None)]
+
+
+def test_convert_timezone_two_arg_returns_timestamp_tz(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute(
+        "select convert_timezone('UTC', '2026-10-26 01:02:03'::timestamp_ntz) as two_arg, "
+        "convert_timezone('UTC', 'America/New_York', '2026-10-26 01:02:03'::timestamp_ntz) as three_arg"
+    )
+    assert _col_types(cur.description) == [("TWO_ARG", 7), ("THREE_ARG", 8)]
+
 
 def test_current_timestamp_is_ltz(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select current_timestamp() as c")
@@ -257,6 +296,13 @@ def test_timestamp_ltz_temp_table(cur: snowflake.connector.cursor.SnowflakeCurso
     assert _col_types(cur.describe("select * from tmp_ltz")) == [("L", 6), ("Z", 7)]
 
 
+def test_timestamp_tz_temp_table_self_replace(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create temporary table tmp_self (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("create or replace temporary table tmp_self as select * from tmp_self")
+    cur.execute("select * from tmp_self")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+
+
 def test_timestamp_ltz_chained_view_and_clean_table_view(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table base_ts (l timestamp_ltz, z timestamp_tz)")
     cur.execute("create view v_table as select l, z from base_ts")
@@ -275,43 +321,64 @@ def test_timestamp_ltz_chained_view_and_clean_table_view(cur: snowflake.connecto
 
 
 def test_timestamp_ltz_alter_view_rename(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create view v_orig as select '2026-10-26 01:02:03'::timestamp_ltz as l")
+    cur.execute(
+        "create view v_orig as select '2026-10-26 01:02:03'::timestamp_ltz as l, "
+        "'2026-10-26 01:02:03'::timestamp_tz as z"
+    )
     cur.execute("alter view v_orig rename to v_renamed")
     cur.execute("select * from v_renamed")
-    assert _col_types(cur.description) == [("L", 6)]
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
     cur.execute("describe view v_renamed")
-    assert [(r[0], r[1]) for r in cur.fetchall()] == [("L", "TIMESTAMP_LTZ(9)")]
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [("L", "TIMESTAMP_LTZ(9)"), ("Z", "TIMESTAMP_TZ(9)")]
+
+
+def test_alter_view_rejects_temp_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create temporary table tmp_not_view (z timestamp_tz)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cur.execute("alter view tmp_not_view rename to tmp_renamed")
+    cur.execute("select * from tmp_not_view")
+    assert _col_types(cur.description) == [("Z", 7)]
 
 
 def test_timestamp_ltz_alter_if_exists_missing_preserves_target(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("create table existing_ltz (l timestamp_ltz)")
-    cur.execute("alter table if exists missing_tbl rename to existing_ltz")
-    cur.execute("select * from existing_ltz")
-    assert _col_types(cur.description) == [("L", 6)]
+    cur.execute("create table existing_ts (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("alter table if exists missing_tbl rename to existing_ts")
+    cur.execute("select * from existing_ts")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
 
 
 def test_timestamp_ltz_alter_table(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table t_alter (id int)")
-    cur.execute("alter table t_alter add column l timestamp_ltz")
-    cur.execute("select l from t_alter")
-    assert _col_types(cur.description) == [("L", 6)]
+    cur.execute("alter table t_alter add column z timestamp_tz")
+    cur.execute("select z from t_alter")
+    assert _col_types(cur.description) == [("Z", 7)]
 
-    cur.execute("alter table t_alter rename column l to l_renamed")
-    cur.execute("select l_renamed from t_alter")
-    assert _col_types(cur.description) == [("L_RENAMED", 6)]
+    cur.execute("alter table t_alter rename column z to z_renamed")
+    cur.execute("select z_renamed from t_alter")
+    assert _col_types(cur.description) == [("Z_RENAMED", 7)]
 
-    cur.execute("alter table t_alter drop column l_renamed")
-    cur.execute("alter table t_alter add column l_renamed timestamp_tz")
-    cur.execute("select l_renamed from t_alter")
-    assert _col_types(cur.description) == [("L_RENAMED", 7)]
+    cur.execute("alter table t_alter drop column z_renamed")
+    cur.execute("alter table t_alter add column z_renamed timestamp_ltz")
+    cur.execute("select z_renamed from t_alter")
+    assert _col_types(cur.description) == [("Z_RENAMED", 6)]
+
+
+def test_timestamp_alter_add_column_if_not_exists_preserves_existing(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t_add_ex (l timestamp_ltz, n timestamp_ntz)")
+    cur.execute("alter table t_add_ex add column if not exists l timestamp_tz")
+    cur.execute("alter table t_add_ex add column if not exists n timestamp_tz")
+    cur.execute("select l, n, coalesce(n, current_timestamp()) as c from t_add_ex")
+    assert _col_types(cur.description) == [("L", 6), ("N", 8), ("C", 6)]
+    cur.execute("describe table t_add_ex")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [("L", "TIMESTAMP_LTZ(9)"), ("N", "TIMESTAMP_NTZ(9)")]
 
 
 def test_timestamp_ltz_functions_and_windows(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("create table t_expr (l timestamp_ltz, z timestamp_tz)")
     cur.execute("insert into t_expr values ('2026-10-26 01:02:03', '2026-10-26 01:02:03+00:00')")
 
-    cur.execute("select min(l) as ml, max(z) as mz from t_expr")
-    assert _col_types(cur.description) == [("ML", 6), ("MZ", 7)]
+    cur.execute("select min(l) as ml, max(z) as mz, min_by(l, z) as mbl, max_by(l, z) as mxbl from t_expr")
+    assert _col_types(cur.description) == [("ML", 6), ("MZ", 7), ("MBL", 6), ("MXBL", 6)]
 
     cur.execute(
         "select date_trunc('day', l) as dtl, date_trunc('day', z) as dtz, "

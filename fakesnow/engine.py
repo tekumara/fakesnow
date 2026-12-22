@@ -699,17 +699,25 @@ class Session:
         if step.is_dml:
             self._begin_implicit_tx_if_needed()
 
+        # Infer CTAS/CREATE VIEW column types before executing DDL so self-referential
+        # CREATE OR REPLACE [TEMP] TABLE t AS SELECT ... FROM t still sees the prior relation and metadata.
+        inferred_is_tz = (
+            infer_query_is_tz(self._duck.raw, self.catalog, transformed.expression)
+            if (
+                bound.infer_column_types
+                and bound.target is not None
+                and isinstance(transformed, exp.Create)
+                and isinstance(transformed.expression, Expr)
+            )
+            else None
+        )
+
         step_params = params if transformed.find(exp.Placeholder) else None
         mat = self._duck.execute_relation(sql, step_params, transformed=transformed)
         bound.commit(in_transaction=self._in_transaction)
 
-        if (
-            bound.infer_column_types
-            and bound.target is not None
-            and isinstance(transformed, exp.Create)
-            and isinstance(transformed.expression, Expr)
-        ):
-            self._record_inferred_column_types(bound.target, transformed.expression)
+        if inferred_is_tz is not None and bound.target is not None:
+            self._record_inferred_column_types(bound.target, inferred_is_tz)
 
         if step.switch_to_schema is not None:
             db, sc = step.switch_to_schema
@@ -775,17 +783,16 @@ class Session:
 
         return self._cache_table(mat, statement_type)
 
-    def _record_inferred_column_types(self, target: ResolvedTable, select_expr: Expr) -> None:
+    def _record_inferred_column_types(self, target: ResolvedTable, inferred_is_tz: list[bool]) -> None:
         """Persist inferred TIMESTAMP_TZ column types for CTAS and CREATE VIEW."""
-        described = self._duck.raw.execute(f"DESCRIBE {target.duckdb_table_sql()}").fetchall()
-        if not any(col_type == TIMESTAMPTZ_DUCKDB for _name, col_type, *_rest in described):
+        if not any(inferred_is_tz):
             return
-        inferred = infer_query_is_tz(self._duck.raw, self.catalog, select_expr)
-        if inferred is None or len(inferred) != len(described):
+        described = self._duck.raw.execute(f"DESCRIBE {target.duckdb_table_sql()}").fetchall()
+        if len(inferred_is_tz) != len(described):
             return
         pairs: list[tuple[str, str | None]] = [
             (decode_ident(str(name)), TIMESTAMP_TZ)
-            for (name, col_type, *_rest), is_tz in zip(described, inferred, strict=True)
+            for (name, col_type, *_rest), is_tz in zip(described, inferred_is_tz, strict=True)
             if col_type == TIMESTAMPTZ_DUCKDB and is_tz
         ]
         if pairs:

@@ -123,16 +123,38 @@ def to_timestamp(expression: Expr) -> Expr:
                 this="_fs_global.main._fs_to_timestamp", expressions=[*expression.expressions, default_scale]
             )
         if dtype := _TZ_FUNC_TYPES.get(name):
-            if name.startswith("TRY_") and expression.expressions:
-                return exp.TryCast(this=expression.expressions[0], to=exp.DataType(this=dtype))
-            if not name.startswith("TRY_"):
-                return exp.Cast(
+            if name.startswith("TRY_"):
+                if not expression.expressions:
+                    return expression
+                return exp.TryCast(
                     this=exp.Anonymous(
-                        this="_fs_global.main._fs_to_timestamptz",
+                        this="_fs_global.main._fs_try_to_timestamptz",
                         expressions=[*expression.expressions, default_scale],
                     ),
                     to=exp.DataType(this=dtype),
                 )
+            return exp.Cast(
+                this=exp.Anonymous(
+                    this="_fs_global.main._fs_to_timestamptz",
+                    expressions=[*expression.expressions, default_scale],
+                ),
+                to=exp.DataType(this=dtype),
+            )
+    if (
+        isinstance(expression, exp.TryCast)
+        and expression.to.this in (exp.DataType.Type.TIMESTAMPLTZ, exp.DataType.Type.TIMESTAMPTZ)
+        and not (
+            isinstance(expression.this, exp.Anonymous)
+            and expression.this.name.lower() == "_fs_global.main._fs_try_to_timestamptz"
+        )
+    ):
+        return exp.TryCast(
+            this=exp.Anonymous(
+                this="_fs_global.main._fs_try_to_timestamptz",
+                expressions=[expression.this, default_scale],
+            ),
+            to=exp.DataType(this=expression.to.this),
+        )
     if isinstance(expression, exp.Cast) and expression.to.this in (
         exp.DataType.Type.TIMESTAMP,
         exp.DataType.Type.TIMESTAMPNTZ,

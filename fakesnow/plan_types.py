@@ -33,6 +33,25 @@ _MARKERS: dict[str, bool] = {
     "__fs_tz__": True,
 }
 
+# Aggregates whose return value comes solely from their first (value) argument, not their sort-key argument.
+_VALUE_FIRST_FUNCS: frozenset[str] = frozenset(
+    {
+        "arg_min",
+        "arg_max",
+        "arg_min_null",
+        "arg_max_null",
+        "min_by",
+        "max_by",
+    }
+)
+
+
+def _is_marked(expression: Expr) -> bool:
+    return isinstance(expression.parent, exp.Anonymous) and expression.parent.name.lower() in (
+        "_fs_global.main._fs_ltz",
+        "_fs_global.main._fs_tz",
+    )
+
 
 def _marker_is_tz(expr: dict[str, Any]) -> bool | None:
     """Detect CASE WHEN '__fs_ltz__'/'__fs_tz__' IS NOT NULL THEN <val> END from _fs_ltz/_fs_tz macros."""
@@ -50,19 +69,18 @@ def _marker_is_tz(expr: dict[str, Any]) -> bool | None:
 
 
 def mark_tz_casts(expression: Expr) -> Expr:
-    """Wrap TIMESTAMP_LTZ / TIMESTAMP_TZ casts in zero-cost SQL marker macros.
+    """Wrap TIMESTAMP_LTZ / TIMESTAMP_TZ casts, StrToTime, and 2-arg ConvertTimezone in marker macros.
 
     DuckDB collapses both Snowflake types onto TIMESTAMPTZ. Wrapping casts in _fs_ltz / _fs_tz
     preserves the Snowflake type in DuckDB's unoptimized bound logical plan while DuckDB's
     constant folder eliminates the wrapper before execution.
     """
-    if (
-        isinstance(expression, exp.Cast)
-        and expression.to.this in (exp.DataType.Type.TIMESTAMPLTZ, exp.DataType.Type.TIMESTAMPTZ)
-        and not (
-            isinstance(expression.parent, exp.Anonymous)
-            and expression.parent.name.lower() in ("_fs_global.main._fs_ltz", "_fs_global.main._fs_tz")
-        )
+    if _is_marked(expression):
+        return expression
+
+    if isinstance(expression, exp.Cast) and expression.to.this in (
+        exp.DataType.Type.TIMESTAMPLTZ,
+        exp.DataType.Type.TIMESTAMPTZ,
     ):
         marker = (
             "_fs_global.main._fs_ltz"
@@ -72,6 +90,23 @@ def mark_tz_casts(expression: Expr) -> Expr:
         expression.set("this", expression.this.transform(mark_tz_casts, copy=False))
         expression.set("to", exp.DataType(this=exp.DataType.Type.TIMESTAMPTZ))
         return exp.Anonymous(this=marker, expressions=[expression])
+
+    if (
+        isinstance(expression, exp.StrToTime)
+        and isinstance(target := expression.args.get("target_type"), exp.DataType)
+        and target.this in (exp.DataType.Type.TIMESTAMPLTZ, exp.DataType.Type.TIMESTAMPTZ)
+    ):
+        marker = (
+            "_fs_global.main._fs_ltz" if target.this == exp.DataType.Type.TIMESTAMPLTZ else "_fs_global.main._fs_tz"
+        )
+        expression.set("this", expression.this.transform(mark_tz_casts, copy=False))
+        return exp.Anonymous(this=marker, expressions=[expression])
+
+    if isinstance(expression, exp.ConvertTimezone) and expression.args.get("source_tz") is None:
+        if isinstance(ts := expression.args.get("timestamp"), Expr):
+            expression.set("timestamp", ts.transform(mark_tz_casts, copy=False))
+        return exp.Anonymous(this="_fs_global.main._fs_tz", expressions=[expression])
+
     return expression
 
 
@@ -128,7 +163,11 @@ def infer_query_is_tz(
         if ec in ("BOUND_FUNCTION", "BOUND_AGGREGATE", "BOUND_WINDOW"):
             if (expr.get("return_type") or {}).get("id") != TIMESTAMPTZ_DUCKDB:
                 return False
-            return any(eval_expr(c, slots) for c in expr.get("children") or ())
+            fn_children = expr.get("children") or ()
+            qpath = (expr.get("qname") or {}).get("path") or []
+            if qpath and str(qpath[-1]).lower() in _VALUE_FIRST_FUNCS:
+                return bool(fn_children) and eval_expr(fn_children[0], slots)
+            return any(eval_expr(c, slots) for c in fn_children)
 
         return False
 
@@ -143,9 +182,15 @@ def infer_query_is_tz(
                 table_cache[key] = catalog.lookup_tz_columns(*key)
             tz_cols = table_cache[key]
             names = node.get("names") or []
+            returned_types = node.get("returned_types") or []
             col_idxs = node.get("column_indexes") or []
             indices = [ci["index"] for ci in col_idxs] if col_idxs else range(len(names))
-            return [0 <= idx < len(names) and str(names[idx]) in tz_cols for idx in indices]
+            return [
+                0 <= idx < len(names)
+                and (returned_types[idx] or {}).get("id") == TIMESTAMPTZ_DUCKDB
+                and str(names[idx]) in tz_cols
+                for idx in indices
+            ]
 
         if op in ("LOGICAL_DUMMY_SCAN", "LOGICAL_EMPTY_RESULT"):
             return []

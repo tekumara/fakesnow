@@ -496,6 +496,19 @@ class TableMetadataStore:
             [*_enc_key(target.database, target.schema, target.table)],
         )
 
+    def relation_columns(self, target: ResolvedTable) -> set[str]:
+        """Return logical column names currently on target (empty if relation does not exist)."""
+        key = (
+            [TEMP_CATALOG, TEMP_SCHEMA, target.physical_name]
+            if isinstance(target, TempTable)
+            else [*_enc_key(target.database, target.schema, target.table)]
+        )
+        rows = self._duck_conn.execute(
+            "SELECT column_name FROM duckdb_columns() WHERE database_name = ? AND schema_name = ? AND table_name = ?",
+            key,
+        ).fetchall()
+        return {decode_ident(str(col)) for (col,) in rows}
+
     def delete_permanent_column_ext(self, target: PermanentTable) -> None:
         table_sql, _, _, where_sql, key_params = self._column_ext_target(target)
         self._duck_conn.execute(f"DELETE FROM {table_sql} WHERE {where_sql}", key_params)
