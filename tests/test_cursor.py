@@ -160,6 +160,52 @@ def test_result_scan_of_executemany_update_returns_last_result(cur: snowflake.co
     assert cur.fetchall() == [(1, 0)]
 
 
+def test_result_scan_describe_plain_star_with_alias(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("select 1 as a, 2 as b")
+    sfqid = cur.sfqid
+    assert sfqid
+
+    desc = cur.describe(f"select * from table(result_scan('{sfqid}')) as r")
+    assert desc is not None
+    assert [c.name for c in desc] == ["A", "B"]
+
+
+@pytest.mark.xfail(
+    raises=snowflake.connector.errors.ProgrammingError,
+    reason="Non-plain RESULT_SCAN queries are not supported yet",
+)
+@pytest.mark.parametrize(
+    ("template", "expected_cols"),
+    [
+        ("select a as renamed from table(result_scan('{sfqid}'))", ["RENAMED"]),
+        ("select * exclude (b) from table(result_scan('{sfqid}'))", ["A"]),
+    ],
+)
+def test_result_scan_describe_non_plain_queries(
+    cur: snowflake.connector.cursor.SnowflakeCursor, template: str, expected_cols: list[str]
+) -> None:
+    cur.execute("select 1 as a, 2 as b")
+    sfqid = cur.sfqid
+    assert sfqid
+
+    desc = cur.describe(template.format(sfqid=sfqid))
+    assert desc is not None
+    assert [c.name for c in desc] == expected_cols
+
+
+@pytest.mark.xfail(
+    raises=snowflake.connector.errors.ProgrammingError,
+    reason="Non-plain RESULT_SCAN queries are not supported yet",
+)
+def test_result_scan_execute_where(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("select 1 as a, 2 as b")
+    sfqid = cur.sfqid
+    assert sfqid
+
+    cur.execute(f"select * from table(result_scan('{sfqid}')) where a = 999")
+    assert cur.fetchall() == []
+
+
 def test_execute_string(conn: snowflake.connector.SnowflakeConnection):
     *_, cur = conn.execute_string(
         """

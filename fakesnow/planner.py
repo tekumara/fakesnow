@@ -779,6 +779,30 @@ def _build_sql_step(statement: Expr, *, current_database: str | None) -> SqlStep
     return SqlStep(expression=statement, is_ddl=is_ddl, result_kind="rows", seed=seed)
 
 
+def _plan_result_scan(expression: exp.Select) -> ResultScanPlan | None:
+    from_ = expression.args.get("from_")
+    if not (
+        from_
+        and isinstance(from_.this, exp.TableFromRows)
+        and isinstance(from_.this.this, exp.Anonymous)
+        and from_.this.this.name.upper() == "RESULT_SCAN"
+        and len(from_.this.this.expressions) == 1
+        and isinstance(lit := from_.this.this.expressions[0], exp.Literal)
+        and lit.is_string
+    ):
+        return None
+    is_plain = (
+        len(expression.expressions) == 1
+        and isinstance(star := expression.expressions[0], exp.Star)
+        and not any(star.args.values())
+        and all(not v for k, v in expression.args.items() if k not in ("expressions", "from_"))
+        and all(not v for k, v in from_.this.args.items() if k not in ("this", "alias"))
+    )
+    if not is_plain:
+        raise NotImplementedError(f"RESULT_SCAN query {expression.sql(dialect='snowflake')}")
+    return ResultScanPlan(sfqid=lit.this)
+
+
 def plan_statement(
     expression: Expr,
     *,
@@ -837,16 +861,8 @@ def plan_statement(
     check_identifier_lengths(expression)
 
     # 6. Classify into closed typed Plan union.
-    if (
-        isinstance(expression, exp.Select)
-        and (from_ := expression.args.get("from_"))
-        and isinstance(from_.this, exp.TableFromRows)
-        and isinstance(from_.this.this, exp.Anonymous)
-        and from_.this.this.name.upper() == "RESULT_SCAN"
-        and from_.this.this.expressions
-        and isinstance(from_.this.this.expressions[0], exp.Literal)
-    ):
-        return ResultScanPlan(sfqid=from_.this.this.expressions[0].this)
+    if isinstance(expression, exp.Select) and (result_scan := _plan_result_scan(expression)) is not None:
+        return result_scan
 
     if isinstance(expression, exp.Use):
         return _plan_use(expression)
