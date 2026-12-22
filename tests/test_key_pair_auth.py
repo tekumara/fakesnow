@@ -216,7 +216,8 @@ def test_rejects_token_issued_in_the_future(registered: DuckDBPyConnection) -> N
 def test_rejects_non_finite_time_claim(registered: DuckDBPyConnection, claim: str, value: float) -> None:
     # json admits Infinity and NaN, which compare false against every bound
     now = int(time.time())
-    assert reason(registered, jwt(**{"iat": now, "exp": now + 600, claim: value})) == (
+    iat, exp = (value, now + 600) if claim == "iat" else (now, value)
+    assert reason(registered, jwt(iat=iat, exp=exp)) == (
         394301,
         "JWT_TOKEN_MISSING_ISSUE_OR_EXPIRATION_TIME",
     )
