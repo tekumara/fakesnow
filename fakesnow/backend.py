@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import threading
 from collections.abc import Generator, Sequence
@@ -282,6 +283,13 @@ def translate_duckdb_error(
             return snowflake.connector.errors.ProgrammingError(msg=message, errno=2049, sqlstate="42601")
         if "Map keys must be unique." in message:
             return snowflake.connector.errors.ProgrammingError(msg=message, errno=100103, sqlstate="22000")
+
+    if isinstance(error, duckdb.NotImplementedException):
+        msg = decode_ident(cast(str, error.args[0]).split("\n")[0])
+        if match := re.search(r"Unknown TimeZone '(.+)'!", msg):
+            return snowflake.connector.errors.ProgrammingError(
+                msg=f"Unknown timezone: '{match.group(1)}'", errno=100094, sqlstate="22000"
+            )
 
     return None
 

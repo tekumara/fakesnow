@@ -292,6 +292,15 @@ def test_convert_timezone_to_char_without_offset_uses_target_zone(cur: snowflake
     assert cur.execute(sql).fetchall() == [("10:00",)]
 
 
+def test_convert_timezone_two_arg_rejects_invalid_zone(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("select convert_timezone('Not/AZone', '2024-01-15 15:00:00+00:00'::timestamp_tz)")
+
+    assert excinfo.value.errno == 100094
+    assert excinfo.value.sqlstate == "22000"
+    assert excinfo.value.msg == "100094 (22000): Unknown timezone: 'Not/AZone'"
+
+
 def test_current_timestamp_is_ltz(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select current_timestamp() as c")
     assert _col_types(cur.description) == [("C", 6)]
