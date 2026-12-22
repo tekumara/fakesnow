@@ -64,6 +64,8 @@ _DUCKDB_TO_KIND: dict[str, TypeKind] = {
     "JSON": TypeKind.VARIANT,
     "TIME": TypeKind.TIME,
     "TIMESTAMP WITH TIME ZONE": TypeKind.TIMESTAMP_TZ,
+    "TIMESTAMP_LTZ": TypeKind.TIMESTAMP_LTZ,
+    "TIMESTAMP_TZ": TypeKind.TIMESTAMP_TZ,
     "TIMESTAMP_NS": TypeKind.TIMESTAMP_NTZ,
     "TIMESTAMP": TypeKind.TIMESTAMP_NTZ,
     "UBIGINT": TypeKind.FIXED,
@@ -82,6 +84,7 @@ _ARROW_TYPES: dict[TypeKind, pa.DataType] = {
     TypeKind.BINARY: pa.binary(),
     TypeKind.DATE: pa.date32(),
     TypeKind.TIME: pa.time64("us"),
+    TypeKind.TIMESTAMP_LTZ: pa.timestamp("us", tz="UTC"),
     TypeKind.TIMESTAMP_TZ: pa.timestamp("us", tz="UTC"),
 }
 

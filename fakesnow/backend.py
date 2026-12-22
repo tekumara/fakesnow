@@ -132,6 +132,32 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamp(val, scale) AS (
     END
 );
 
+CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamptz(val, scale) AS (
+    CASE
+        WHEN try_cast(val AS BIGINT) IS NOT NULL
+            THEN
+                CASE
+                    WHEN scale = 0 THEN to_timestamp(val::BIGINT)
+                    WHEN scale = 3 THEN to_timestamp(val::BIGINT / 1000)
+                    WHEN scale = 6 THEN to_timestamp(val::BIGINT / 1000000)
+                    WHEN scale = 9 THEN to_timestamp(val::BIGINT / 1000000000)
+                    ELSE NULL
+                END
+        ELSE CAST(val AS TIMESTAMPTZ)
+    END
+);
+
+-- Pure-SQL identity markers for distinguishing TIMESTAMP_LTZ from TIMESTAMP_TZ in DuckDB's
+-- unoptimized bound logical plan (json_serialize_plan(..., optimize := false)). DuckDB's C++
+-- constant folder eliminates the CASE before execution, so runtime overhead is zero.
+CREATE OR REPLACE MACRO _fs_global.main._fs_ltz(val) AS (
+    CASE WHEN '__fs_ltz__' IS NOT NULL THEN val END
+);
+
+CREATE OR REPLACE MACRO _fs_global.main._fs_tz(val) AS (
+    CASE WHEN '__fs_tz__' IS NOT NULL THEN val END
+);
+
 CREATE OR REPLACE MACRO _fs_global.main._fs_tz_offset(ts, zone, sep) AS (
     SELECT CASE
         WHEN m = 0 THEN 'Z'

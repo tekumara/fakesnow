@@ -124,21 +124,21 @@ def to_arrow_ipc(table: pa.Table) -> pa.Buffer:
 def to_sf_arrow(table: pa.Table, columns: Sequence[Column]) -> pa.Table:
     """Convert a DuckDB-materialized PyArrow table to Snowflake Arrow wire layout."""
 
-    def to_sf_col(col: pa.ChunkedArray) -> pa.Array | pa.ChunkedArray:
-        if pa.types.is_timestamp(col.type):
-            return timestamp_to_sf_struct(col)
-        if pa.types.is_time(col.type):
-            return cast(pa.ChunkedArray, pc.multiply(col.cast(pa.int64()), 1000))
-        if pa.types.is_null(col.type):
-            return col.cast(pa.string())
-        return col
+    def to_sf_col(arrow_col: pa.ChunkedArray, col: Column) -> pa.Array | pa.ChunkedArray:
+        if pa.types.is_timestamp(arrow_col.type):
+            return timestamp_to_sf_struct(arrow_col, include_tz=col.type.kind == TypeKind.TIMESTAMP_TZ)
+        if pa.types.is_time(arrow_col.type):
+            return cast(pa.ChunkedArray, pc.multiply(arrow_col.cast(pa.int64()), 1000))
+        if pa.types.is_null(arrow_col.type):
+            return arrow_col.cast(pa.string())
+        return arrow_col
 
-    arrays = [to_sf_col(c) for c in table.columns]
+    arrays = [to_sf_col(arrow_col, col) for arrow_col, col in zip(table.columns, columns, strict=True)]
     schema = pa.schema([field.with_type(array.type) for field, array in zip(table.schema, arrays, strict=True)])
     return pa.Table.from_arrays(arrays, schema=to_sf_schema(schema, columns))
 
 
-def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray) -> pa.Array:
+def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray, *, include_tz: bool | None = None) -> pa.Array:
     """Convert a PyArrow timestamp array to Snowflake's {epoch, fraction[, timezone]} struct."""
     if isinstance(ts, pa.ChunkedArray):
         ts = ts.combine_chunks()
@@ -156,7 +156,7 @@ def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray) -> pa.Array:
         pa.field("epoch", nullable=False, type=pa.int64()),
         pa.field("fraction", nullable=False, type=pa.int32()),
     ]
-    if ts.type.tz:
+    if ts.type.tz if include_tz is None else include_tz:
         assert ts.type.tz == "UTC", f"Timezone {ts.type.tz} not yet supported"
         arrays.append(pa.array([1440] * len(ts), type=pa.int32()))
         fields.append(pa.field("timezone", nullable=False, type=pa.int32()))

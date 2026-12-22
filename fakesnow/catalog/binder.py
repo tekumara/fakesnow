@@ -49,6 +49,7 @@ class BoundStatement:
     target: ResolvedTable | None
     _commit: Callable[[bool], None]
     no_op: bool = False
+    infer_column_types: bool = False
 
     def commit(self, *, in_transaction: bool) -> None:
         self._commit(in_transaction)
@@ -210,6 +211,7 @@ class Catalog(TableMetadataStore):
         """Bind a normalized Snowflake AST and capture pending metadata effects."""
         effects: list[Callable[[], None]] = []
         resolved_target: ResolvedTable | None = None
+        infer_column_types = False
 
         def _commit(in_transaction: bool) -> None:
             for op in effects:
@@ -218,7 +220,13 @@ class Catalog(TableMetadataStore):
                 self.prune_orphaned_temps()
 
         def make_bound(target: ResolvedTable | None, *, no_op: bool = False) -> BoundStatement:
-            return BoundStatement(expression=expression, target=target, _commit=_commit, no_op=no_op)
+            return BoundStatement(
+                expression=expression,
+                target=target,
+                _commit=_commit,
+                no_op=no_op,
+                infer_column_types=infer_column_types,
+            )
 
         live = self.live_temp_tables()
         skip_ids: set[int] = set()
@@ -228,7 +236,7 @@ class Catalog(TableMetadataStore):
             create_kind = str(expression.args.get("kind") or "").upper()
             is_temporary = bool(expression.find(exp.TemporaryProperty))
             if create_kind == "TABLE" or (create_kind == "VIEW" and is_temporary):
-                resolved_target = self._prepare_create_table(
+                resolved_target, infer_column_types = self._prepare_create_table(
                     expression,
                     current_database,
                     current_schema,
@@ -239,9 +247,9 @@ class Catalog(TableMetadataStore):
                     kind="VIEW" if create_kind == "VIEW" else "TABLE",
                 )
             elif create_kind == "VIEW":
-                _pop_create_comment(expression)
-                if target := _extract_target_table(expression.this):
-                    skip_ids.add(id(target))
+                resolved_target, infer_column_types = self._prepare_create_view(
+                    expression, current_database, current_schema, effects, skip_ids
+                )
         elif (
             isinstance(expression, exp.Comment)
             and str(expression.args.get("kind") or "").upper() == "TABLE"
@@ -272,7 +280,10 @@ class Catalog(TableMetadataStore):
                 effects,
                 skip_ids,
             )
-        elif isinstance(expression, exp.Alter) and str(expression.args.get("kind") or "").upper() == "TABLE":
+        elif isinstance(expression, exp.Alter) and (
+            (alter_kind := str(expression.args.get("kind") or "").upper()) == "TABLE"
+            or (alter_kind == "VIEW" and _is_alter_rename(expression))
+        ):
             is_noop, resolved_target = self._prepare_alter(
                 expression, current_database, current_schema, live, effects, skip_ids
             )
@@ -294,7 +305,14 @@ class Catalog(TableMetadataStore):
 
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
         if self.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
-            self._rewrite_references(expression, current_database, current_schema, live, skip_ids)
+            # DESCRIBE <query> (from cursor.describe() or describeOnly) wraps a query that
+            # traverse_scope does not descend into through exp.Describe.
+            ref_root = (
+                expression.this
+                if isinstance(expression, exp.Describe) and isinstance(expression.this, exp.Query)
+                else expression
+            )
+            self._rewrite_references(ref_root, current_database, current_schema, live, skip_ids)
         return make_bound(resolved_target)
 
     def _prepare_create_table(
@@ -308,15 +326,16 @@ class Catalog(TableMetadataStore):
         *,
         is_temporary: bool,
         kind: RelationKind = "TABLE",
-    ) -> ResolvedTable | None:
+    ) -> tuple[ResolvedTable | None, bool]:
         target = _extract_target_table(expression.this)
         if target is None:
-            return None
+            return None, False
         skip_ids.add(id(target))
 
         # Always strip Snowflake's COMMENT = ... property before DuckDB sees the statement.
         comment = _pop_create_comment(expression)
         text_lengths = _extract_text_lengths(expression)
+        column_types = _extract_column_types(expression)
         # Snowflake enforces constraints on hybrid tables but only records them on standard tables, so
         # both kinds are recorded and only the standard ones are taken away from duckdb.
         constraints = _extract_constraints(expression, strip=not expression.find(exp.HybridProperty))
@@ -325,7 +344,7 @@ class Catalog(TableMetadataStore):
         db = ident_logical(target.args.get("catalog")) or current_database
         schema = ident_logical(target.args.get("db")) or current_schema
         if not (db and schema and table_name):
-            return None
+            return None, False
 
         if_not_exists = bool(expression.args.get("exists"))
         replaced_temp: TempTable | None = None
@@ -351,7 +370,7 @@ class Catalog(TableMetadataStore):
                 if if_not_exists:
                     # Let DuckDB treat CREATE TEMPORARY TABLE IF NOT EXISTS <existing> as a no-op.
                     _set_temp_target(target, existing.physical_name)
-                    return existing
+                    return existing, False
                 if not replace:
                     raise snowflake.connector.errors.ProgrammingError(
                         msg=f"SQL compilation error:\nObject '{table_name}' already exists.",
@@ -380,9 +399,9 @@ class Catalog(TableMetadataStore):
             resolved = PermanentTable(database=db, schema=schema, table=table_name)
             if if_not_exists and self.permanent_relation_exists(db, schema, table_name):
                 # DuckDB treats CREATE TABLE IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
-                return resolved
+                return resolved, False
 
-        # Capture LIKE source before rewriting references so we can propagate VARCHAR(N) lengths.
+        # Capture LIKE source before rewriting references so we can propagate VARCHAR(N) lengths and TZ types.
         like_source = (
             self._resolve_table(like_prop.this, current_database, current_schema, live)
             if (like_prop := expression.find(exp.LikeProperty)) and isinstance(like_prop.this, exp.Table)
@@ -391,21 +410,56 @@ class Catalog(TableMetadataStore):
 
         def _commit_create() -> None:
             like_lengths = self.read_text_lengths(like_source) if like_source is not None else []
+            like_types = self.read_column_types(like_source) if like_source is not None else []
             if isinstance(resolved, TempTable):
                 self.register_temp_table(resolved, replaced=replaced_temp)
             else:
                 self.reset_permanent_table(resolved)
             if like_lengths:
                 self.write_text_lengths(resolved, like_lengths)
+            if like_types:
+                self.write_column_types(resolved, like_types)
 
         effects.append(_commit_create)
         if comment is not None:
             effects.append(partial(self.write_table_comment, resolved, comment))
         if text_lengths:
             effects.append(partial(self.write_text_lengths, resolved, text_lengths))
+        if column_types:
+            effects.append(partial(self.write_column_types, resolved, column_types))
         if constraints:
             effects.append(partial(self.write_constraints, resolved, constraints))
-        return resolved
+        should_infer = isinstance(expression.expression, Expr) and not (
+            isinstance(expression.this, exp.Schema)
+            and any(isinstance(e, exp.ColumnDef) for e in expression.this.expressions)
+        )
+        return resolved, should_infer
+
+    def _prepare_create_view(
+        self,
+        expression: exp.Create,
+        current_database: str | None,
+        current_schema: str | None,
+        effects: list[Callable[[], None]],
+        skip_ids: set[int],
+    ) -> tuple[PermanentTable | None, bool]:
+        _pop_create_comment(expression)
+        target = _extract_target_table(expression.this)
+        if target is None:
+            return None, False
+        skip_ids.add(id(target))
+
+        table_name = ident_logical(target.this)
+        db = ident_logical(target.args.get("catalog")) or current_database
+        schema = ident_logical(target.args.get("db")) or current_schema
+        if not (db and schema and table_name):
+            return None, False
+
+        resolved = PermanentTable(database=db, schema=schema, table=table_name)
+        is_noop = bool(expression.args.get("exists")) and self.permanent_relation_exists(db, schema, table_name)
+        if not is_noop:
+            effects.append(partial(self.delete_permanent_column_ext, resolved))
+        return resolved, not is_noop and isinstance(expression.expression, Expr)
 
     def _prepare_table_comment(
         self,
@@ -479,6 +533,7 @@ class Catalog(TableMetadataStore):
                 effects.append(partial(self.remove_temp_table, resolved, drop_physical=False))
             elif drop_kind == "VIEW":
                 # A permanent view is dropped by DuckDB as-is, and a table of that name is not touched.
+                effects.append(partial(self.delete_permanent_column_ext, resolved))
                 continue
             else:
                 effects.append(partial(self.delete_permanent_table_meta, resolved))
@@ -527,18 +582,23 @@ class Catalog(TableMetadataStore):
             return True, resolved
         if isinstance(resolved, PermanentTable):
             if (
-                len(actions) == 1
-                and isinstance(actions[0], exp.AlterRename)
+                _is_alter_rename(expression)
                 and isinstance(actions[0].this, exp.Table)
                 and (new_name := ident_logical(actions[0].this.this))
             ):
+                # DuckDB's ALTER TABLE/VIEW RENAME keeps permanent relations in the same database and schema.
+                # ALTER ... IF EXISTS on a missing relation renames nothing, so move no metadata.
                 new_target = PermanentTable(resolved.database, resolved.schema, new_name)
-                if new_name != resolved.table:
+                if new_name != resolved.table and self.permanent_relation_exists(
+                    resolved.database, resolved.schema, resolved.table
+                ):
                     effects.append(partial(self.rename_permanent_table_meta, resolved, new_target))
                 return False, new_target
 
             if text_lengths := _extract_text_lengths(expression):
                 effects.append(partial(self.write_text_lengths, resolved, text_lengths))
+            if column_types := _extract_column_types(expression):
+                effects.append(partial(self.write_column_types, resolved, column_types))
             return False, resolved
 
         if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
@@ -578,6 +638,8 @@ class Catalog(TableMetadataStore):
         effects.append(partial(self.touch_temp_last_altered, resolved.temp_id))
         if text_lengths := _extract_text_lengths(expression):
             effects.append(partial(self.write_text_lengths, resolved, text_lengths))
+        if column_types := _extract_column_types(expression):
+            effects.append(partial(self.write_column_types, resolved, column_types))
         return False, resolved
 
     def _prepare_alter_constraints(
@@ -607,10 +669,12 @@ class Catalog(TableMetadataStore):
                 new = _column_name(action.args.get("to"))
                 if old and new:
                     effects.append(partial(self.rename_constraint_column, target, old, new))
+                    effects.append(partial(self.rename_column_ext, target, old, new))
             elif isinstance(action, exp.Drop) and str(action.args.get("kind") or "").upper() == "COLUMN":
                 columns = [name for name in (_column_name(t) for t in action.args.get("tables") or []) if name]
                 if columns:
                     effects.append(partial(self.delete_constraint_columns, target, columns))
+                    effects.append(partial(self.delete_column_ext_columns, target, columns))
             kept.append(action)
 
         expression.set("actions", kept)
@@ -772,6 +836,11 @@ class Catalog(TableMetadataStore):
         return True
 
 
+def _is_alter_rename(expression: exp.Alter) -> bool:
+    actions = expression.args.get("actions") or []
+    return len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table)
+
+
 def _extract_target_table(node: Expr | None) -> exp.Table | None:
     if isinstance(node, exp.Schema):
         node = node.this
@@ -838,6 +907,37 @@ def _extract_text_lengths(expression: exp.Create | exp.Alter) -> list[tuple[str,
         text_lengths.append((col_name, size))
 
     return text_lengths
+
+
+_SNOWFLAKE_TZ_TYPES: dict[exp.DataType.Type, str] = {
+    exp.DataType.Type.TIMESTAMPLTZ: "TIMESTAMP_LTZ",
+    exp.DataType.Type.TIMESTAMPTZ: "TIMESTAMP_TZ",
+}
+
+
+def _extract_column_types(expression: exp.Create | exp.Alter) -> list[tuple[str, str | None]]:
+    """Extract (column_name, snowflake_data_type) pairs for TIMESTAMP_LTZ/TZ columns.
+
+    For ALTER COLUMN SET DATA TYPE, a non-TZ target type emits None to clear any prior override.
+    """
+    if isinstance(expression, exp.Create):
+        expressions = expression.this.expressions if isinstance(expression.this, exp.Schema) else []
+    else:
+        expressions = expression.args.get("actions") or []
+
+    column_types: list[tuple[str, str | None]] = []
+    for e in expressions:
+        if isinstance(e, exp.ColumnDef):
+            if isinstance(e.kind, exp.DataType) and (sf_type := _SNOWFLAKE_TZ_TYPES.get(e.kind.this)):
+                col_name = ident_logical(e.this)
+                if col_name:
+                    column_types.append((col_name, sf_type))
+        elif isinstance(e, exp.AlterColumn) and isinstance(dtype := e.args.get("dtype"), exp.DataType):
+            col_name = _column_name(e.this)
+            if col_name:
+                column_types.append((col_name, _SNOWFLAKE_TZ_TYPES.get(dtype.this)))
+
+    return column_types
 
 
 def _set_temp_target(table: exp.Table, physical_name: str) -> None:

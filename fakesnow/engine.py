@@ -18,11 +18,12 @@ import snowflake.connector.errors
 from sqlglot import Expr, exp
 from sqlglot.errors import ParseError, TokenError
 
-from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns, translate_errors
-from fakesnow.catalog import Catalog, global_init_sql
+from fakesnow.backend import DuckDBInstance, DuckDBSession, decode_ident, describe_rows_to_columns, translate_errors
+from fakesnow.catalog import Catalog, ResolvedTable, global_init_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import FakesnowDuckDB, parse_one, statement_type_of, syntax_error
 from fakesnow.lowering import expand_create_table_as, lower_ast
+from fakesnow.plan_types import TIMESTAMPTZ_DUCKDB, infer_query_tz_types, mark_tz_casts, resolve_tz_columns
 from fakesnow.planner import (
     CopyIntoPlan,
     CreateDatabasePlan,
@@ -53,6 +54,7 @@ from fakesnow.types import (
     QueryResult,
     SnowflakeType,
     StatementType,
+    TypeKind,
     UploadSpec,
     normalize_ident,
 )
@@ -635,6 +637,16 @@ class Session:
             mat = self._duck.execute_relation(sql, transformed=bound.expression)
         else:
             mat = self._duck.execute_relation(query.sql, list(query.params) if query.params else None)
+        if mat is not None:
+            table, cols = mat
+            # Snowflake SHOW system timestamp columns (e.g. created_on) are TIMESTAMP_LTZ.
+            cols = tuple(
+                replace(col, type=replace(col.type, kind=TypeKind.TIMESTAMP_LTZ))
+                if col.type.kind == TypeKind.TIMESTAMP_TZ
+                else col
+                for col in cols
+            )
+            mat = (table, cols)
         return self._cache_table(mat, StatementType.SHOW)
 
     def _execute_copy_into(self, expression: exp.Copy, params: list[Any] | dict[Any, Any] | None) -> QueryResult:
@@ -681,6 +693,14 @@ class Session:
             return self._duck.describe_column_names(desc_sql, desc_params, transformed=bound.expression)
 
         transformed = expand_create_table_as(bound.expression, _describe_select_columns)
+        if (
+            isinstance(transformed, exp.Create)
+            and str(transformed.args.get("kind") or "").upper() == "VIEW"
+            and isinstance(transformed.expression, Expr)
+        ):
+            # Mark explicit TIMESTAMP_LTZ/TZ casts inside stored views so DuckDB's expanded plan
+            # preserves them when queried; regular SELECTs stay unmarked at runtime.
+            transformed.set("expression", transformed.expression.transform(mark_tz_casts, copy=False))
         sql = transformed.sql(dialect=FakesnowDuckDB)
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))
@@ -693,6 +713,14 @@ class Session:
         step_params = params if transformed.find(exp.Placeholder) else None
         mat = self._duck.execute_relation(sql, step_params, transformed=transformed)
         bound.commit(in_transaction=self._in_transaction)
+
+        if (
+            bound.infer_column_types
+            and bound.target is not None
+            and isinstance(transformed, exp.Create)
+            and isinstance(transformed.expression, Expr)
+        ):
+            self._record_inferred_column_types(bound.target, transformed.expression)
 
         if step.switch_to_schema is not None:
             db, sc = step.switch_to_schema
@@ -748,8 +776,49 @@ class Session:
 
         if step.result_kind == "describe_table":
             mat = self._duck.execute_relation(self.catalog.describe_sql(bound, self._database, self._schema))
+        elif mat is not None:
+            table, cols = mat
+            if isinstance(transformed, exp.Describe) and isinstance(transformed.this, Expr):
+                table = self._resolve_describe_tz_types(table, transformed.this)
+            else:
+                cols = resolve_tz_columns(self._duck.raw, self.catalog, transformed, cols)
+            mat = (table, cols)
 
         return self._cache_table(mat, statement_type)
+
+    def _record_inferred_column_types(self, target: ResolvedTable, select_expr: Expr) -> None:
+        """Persist inferred TIMESTAMP_LTZ / TIMESTAMP_TZ column types for CTAS and CREATE VIEW."""
+        described = self._duck.raw.execute(f"DESCRIBE {target.duckdb_table_sql()}").fetchall()
+        if not any(col_type == TIMESTAMPTZ_DUCKDB for _name, col_type, *_rest in described):
+            return
+        inferred = infer_query_tz_types(self._duck.raw, self.catalog, select_expr)
+        if inferred is None or len(inferred) != len(described):
+            return
+        pairs: list[tuple[str, str | None]] = [
+            (decode_ident(str(name)), tag)
+            for (name, col_type, *_rest), tag in zip(described, inferred, strict=True)
+            if col_type == TIMESTAMPTZ_DUCKDB and tag is not None
+        ]
+        if pairs:
+            self.catalog.write_column_types(target, pairs)
+
+    def _resolve_describe_tz_types(self, table: pa.Table, inner_expr: Expr) -> pa.Table:
+        """Refine TIMESTAMP WITH TIME ZONE entries in DuckDB DESCRIBE <query> results."""
+        if table.num_columns < 2:
+            return table
+        types = table.column(1).to_pylist()
+        if TIMESTAMPTZ_DUCKDB not in types:
+            return table
+        inferred = infer_query_tz_types(self._duck.raw, self.catalog, inner_expr)
+        if inferred is None or len(inferred) != len(types):
+            return table
+        refined = [
+            tag if (col_type == TIMESTAMPTZ_DUCKDB and tag is not None) else col_type
+            for col_type, tag in zip(types, inferred, strict=True)
+        ]
+        if refined == types:
+            return table
+        return table.set_column(1, table.schema.field(1), pa.array(refined, type=table.schema.field(1).type))
 
 
 def _affected_count(mat: tuple[pa.Table, tuple[Column, ...]] | None) -> int:

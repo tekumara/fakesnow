@@ -82,6 +82,7 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
     column_name VARCHAR NOT NULL,
     character_maximum_length INTEGER,
     character_octet_length INTEGER,
+    data_type VARCHAR,
     PRIMARY KEY (temp_id, column_name)
 );
 
@@ -136,6 +137,7 @@ SELECT
         table_name="r.table_name",
         char_max_length="ext.character_maximum_length",
         char_octet_length="ext.character_octet_length",
+        ext_data_type="ext.data_type",
     )
 }
 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
@@ -477,6 +479,15 @@ class TableMetadataStore:
                 enc_key,
             )
 
+    def delete_permanent_column_ext(self, target: PermanentTable) -> None:
+        self._duck_conn.execute(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_columns_ext
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+            """,
+            [*_enc_key(target.database, target.schema, target.table)],
+        )
+
     def rename_permanent_table_meta(self, old: PermanentTable, new: PermanentTable) -> None:
         self.delete_permanent_table_meta(new)
         params = [*_enc_key(new.database, new.schema, new.table), *_enc_key(old.database, old.schema, old.table)]
@@ -631,6 +642,143 @@ class TableMetadataStore:
             ).fetchall()
 
         return [(decode_ident(str(col)), int(size)) for col, size in rows]
+
+    def write_column_types(self, target: ResolvedTable, column_types: Sequence[tuple[str, str | None]]) -> None:
+        if not column_types:
+            return
+        if isinstance(target, TempTable):
+            self.ensure_initialized()
+            self._duck_conn.executemany(
+                f"""
+                INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
+                    (temp_id, column_name, data_type)
+                VALUES (?, ?, ?)
+                ON CONFLICT (temp_id, column_name)
+                DO UPDATE SET data_type = excluded.data_type
+                """,
+                [(target.temp_id, encode_ident(col_name), data_type) for col_name, data_type in column_types],
+            )
+            return
+
+        enc_db, enc_schema, enc_table = _enc_key(target.database, target.schema, target.table)
+        self._duck_conn.executemany(
+            """
+            INSERT INTO _fs_global._fs_information_schema._fs_columns_ext
+                (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name, ext_data_type)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
+            DO UPDATE SET ext_data_type = excluded.ext_data_type
+            """,
+            [
+                (enc_db, enc_schema, enc_table, encode_ident(col_name), data_type)
+                for col_name, data_type in column_types
+            ],
+        )
+
+    def read_column_types(self, src: ResolvedTable) -> list[tuple[str, str]]:
+        if isinstance(src, TempTable):
+            if not self._initialized:
+                return []
+            rows = self._duck_conn.execute(
+                f"""
+                SELECT column_name, data_type
+                FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
+                WHERE temp_id = ? AND data_type IS NOT NULL
+                """,
+                [src.temp_id],
+            ).fetchall()
+        else:
+            rows = self._duck_conn.execute(
+                """
+                SELECT ext_column_name, ext_data_type
+                FROM _fs_global._fs_information_schema._fs_columns_ext
+                WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+                  AND ext_data_type IS NOT NULL
+                """,
+                [*_enc_key(src.database, src.schema, src.table)],
+            ).fetchall()
+
+        return [(decode_ident(str(col)), str(data_type)) for col, data_type in rows]
+
+    def lookup_column_types(self, catalog: str, schema: str, table: str) -> dict[str, str]:
+        """Look up recorded Snowflake column data types for a DuckDB table reference."""
+        if catalog == TEMP_CATALOG and schema == TEMP_SCHEMA and table.startswith(TEMP_TABLE_PREFIX):
+            if not self._initialized:
+                return {}
+            rows = self._duck_conn.execute(
+                f"""
+                SELECT ext.column_name, ext.data_type
+                FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} ext
+                JOIN {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
+                  ON r.temp_id = ext.temp_id
+                WHERE r.physical_name = ? AND ext.data_type IS NOT NULL
+                """,
+                [table],
+            ).fetchall()
+            return {str(col): str(data_type) for col, data_type in rows}
+
+        rows = self._duck_conn.execute(
+            """
+            SELECT ext_column_name, ext_data_type
+            FROM _fs_global._fs_information_schema._fs_columns_ext
+            WHERE upper(ext_table_catalog) = upper(?)
+              AND upper(ext_table_schema) = upper(?)
+              AND ext_table_name = ?
+              AND ext_data_type IS NOT NULL
+            """,
+            [catalog, schema, table],
+        ).fetchall()
+        return {str(col): str(data_type) for col, data_type in rows}
+
+    def rename_column_ext(self, target: ResolvedTable, old_column: str, new_column: str) -> None:
+        if old_column == new_column:
+            return
+        enc_old, enc_new = encode_ident(old_column), encode_ident(new_column)
+        if isinstance(target, TempTable):
+            if not self._initialized:
+                return
+            self._duck_conn.execute(
+                f"""
+                UPDATE {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
+                SET column_name = ?
+                WHERE temp_id = ? AND column_name = ?
+                """,
+                [enc_new, target.temp_id, enc_old],
+            )
+            return
+        self._duck_conn.execute(
+            """
+            UPDATE _fs_global._fs_information_schema._fs_columns_ext
+            SET ext_column_name = ?
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ? AND ext_column_name = ?
+            """,
+            [enc_new, *_enc_key(target.database, target.schema, target.table), enc_old],
+        )
+
+    def delete_column_ext_columns(self, target: ResolvedTable, columns: Sequence[str]) -> None:
+        if not columns:
+            return
+        enc_cols = [encode_ident(c) for c in columns]
+        placeholders = ", ".join(["?"] * len(enc_cols))
+        if isinstance(target, TempTable):
+            if not self._initialized:
+                return
+            self._duck_conn.execute(
+                f"""
+                DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
+                WHERE temp_id = ? AND column_name IN ({placeholders})
+                """,
+                [target.temp_id, *enc_cols],
+            )
+            return
+        self._duck_conn.execute(
+            f"""
+            DELETE FROM _fs_global._fs_information_schema._fs_columns_ext
+            WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
+              AND ext_column_name IN ({placeholders})
+            """,
+            [*_enc_key(target.database, target.schema, target.table), *enc_cols],
+        )
 
     def prune_orphaned_temps(self) -> None:
         """Drop physical temp tables whose owning schema was dropped or replaced."""

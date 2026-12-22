@@ -146,3 +146,221 @@ def test_convert_timezone_to_char_offset_null(
 ):
     sql = f"select to_varchar(convert_timezone({zone}, {instant}), '{fmt}')"
     assert cur.execute(sql).fetchall() == [(None,)]
+
+
+def _col_types(description: list[snowflake.connector.cursor.ResultMetadata] | None) -> list[tuple[str, int]]:
+    assert description is not None
+    return [(d.name, d.type_code) for d in description]
+
+
+def test_timestamp_ltz_and_tz_cast_description(cur: snowflake.connector.cursor.SnowflakeCursor):
+    sql = "select '2026-10-26 01:02:03'::timestamp_ltz as l, '2026-10-26 01:02:03'::timestamp_tz as z"
+    cur.execute(sql)
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+    assert _col_types(cur.describe(sql)) == [("L", 6), ("Z", 7)]
+
+    cur.execute("select null::timestamp_ltz as l, null::timestamp_tz as z")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+
+
+def test_to_timestamp_ltz_and_tz(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select to_timestamp_ltz('2026-10-26 01:02:03') as l, to_timestamp_tz('2026-10-26 01:02:03') as z")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+
+    cur.execute("select to_timestamp_ltz(1748179630) as l, to_timestamp_tz(1748179630) as z")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+    expected_dt = datetime.datetime(2025, 5, 25, 13, 27, 10, tzinfo=datetime.UTC)
+    assert cur.fetchall() == [(expected_dt, expected_dt)]
+
+
+def test_current_timestamp_is_ltz(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select current_timestamp() as c")
+    assert _col_types(cur.description) == [("C", 6)]
+
+
+def test_timestamp_ltz_table_metadata(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t_ltz (l timestamp_ltz, z timestamp_tz, n timestamp_ntz)")
+    cur.execute("select * from t_ltz")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7), ("N", 8)]
+
+    cur.execute("describe table t_ltz")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("L", "TIMESTAMP_LTZ(9)"),
+        ("Z", "TIMESTAMP_TZ(9)"),
+        ("N", "TIMESTAMP_NTZ(9)"),
+    ]
+
+    cur.execute(
+        "select column_name, data_type from information_schema.columns "
+        "where table_name = 'T_LTZ' order by ordinal_position"
+    )
+    assert cur.fetchall() == [("L", "TIMESTAMP_LTZ"), ("Z", "TIMESTAMP_TZ"), ("N", "TIMESTAMP_NTZ")]
+
+    cur.execute("show columns in table t_ltz")
+    assert [(r[2], r[3]) for r in cur.fetchall()] == [
+        ("L", '{"type":"TIMESTAMP_LTZ","precision":0,"scale":9,"nullable":true}'),
+        ("Z", '{"type":"TIMESTAMP_TZ","precision":0,"scale":9,"nullable":true}'),
+        ("N", '{"type":"TIMESTAMP_NTZ","precision":0,"scale":9,"nullable":true}'),
+    ]
+
+
+def test_timestamp_ltz_ctas(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table src (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("insert into src values ('2026-10-26 01:02:03', '2026-10-26 01:02:03+00:00')")
+
+    cur.execute("create table from_ctas as select l, z, '2026-10-26 01:02:03'::timestamp_ltz as l2 from src")
+    cur.execute("select * from from_ctas")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7), ("L2", 6)]
+    cur.execute("describe table from_ctas")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("L", "TIMESTAMP_LTZ(9)"),
+        ("Z", "TIMESTAMP_TZ(9)"),
+        ("L2", "TIMESTAMP_LTZ(9)"),
+    ]
+
+
+def test_timestamp_ltz_view(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table src (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("create view v_src as select l, z, '2026-10-26 01:02:03'::timestamp_ltz as l2 from src")
+    cur.execute("select * from v_src")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7), ("L2", 6)]
+    cur.execute("describe view v_src")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("L", "TIMESTAMP_LTZ(9)"),
+        ("Z", "TIMESTAMP_TZ(9)"),
+        ("L2", "TIMESTAMP_LTZ(9)"),
+    ]
+
+
+def test_timestamp_ltz_like_and_clone(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table src (l timestamp_ltz, z timestamp_tz)")
+
+    cur.execute("create table from_like like src")
+    cur.execute("select * from from_like")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+
+    cur.execute("create table from_clone clone src")
+    cur.execute("select * from from_clone")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+
+
+def test_timestamp_ltz_temp_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create temporary table tmp_ltz (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("select * from tmp_ltz")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+    assert _col_types(cur.describe("select * from tmp_ltz")) == [("L", 6), ("Z", 7)]
+
+
+def test_timestamp_ltz_chained_view_and_clean_table_view(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table base_ts (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("create view v_table as select l, z from base_ts")
+    cur.execute("select view_definition from information_schema.views where table_name = 'V_TABLE'")
+    (view_def,) = cur.fetchall()[0]
+    assert "_fs_ltz" not in view_def.lower()
+    assert "_fs_tz" not in view_def.lower()
+
+    cur.execute(
+        "create view v_lit as select '2026-10-26 01:02:03'::timestamp_ltz as l, "
+        "'2026-10-26 01:02:03'::timestamp_tz as z"
+    )
+    cur.execute("create view v_chained as select * from v_lit")
+    cur.execute("select * from v_chained")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+
+
+def test_timestamp_ltz_alter_view_rename(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create view v_orig as select '2026-10-26 01:02:03'::timestamp_ltz as l")
+    cur.execute("alter view v_orig rename to v_renamed")
+    cur.execute("select * from v_renamed")
+    assert _col_types(cur.description) == [("L", 6)]
+    cur.execute("describe view v_renamed")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [("L", "TIMESTAMP_LTZ(9)")]
+
+
+def test_timestamp_ltz_alter_if_exists_missing_preserves_target(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table existing_ltz (l timestamp_ltz)")
+    cur.execute("alter table if exists missing_tbl rename to existing_ltz")
+    cur.execute("select * from existing_ltz")
+    assert _col_types(cur.description) == [("L", 6)]
+
+
+def test_timestamp_ltz_alter_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t_alter (id int)")
+    cur.execute("alter table t_alter add column l timestamp_ltz")
+    cur.execute("select l from t_alter")
+    assert _col_types(cur.description) == [("L", 6)]
+
+    cur.execute("alter table t_alter rename column l to l_renamed")
+    cur.execute("select l_renamed from t_alter")
+    assert _col_types(cur.description) == [("L_RENAMED", 6)]
+
+    cur.execute("alter table t_alter drop column l_renamed")
+    cur.execute("alter table t_alter add column l_renamed timestamp_tz")
+    cur.execute("select l_renamed from t_alter")
+    assert _col_types(cur.description) == [("L_RENAMED", 7)]
+
+
+def test_timestamp_ltz_functions_and_windows(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t_expr (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("insert into t_expr values ('2026-10-26 01:02:03', '2026-10-26 01:02:03+00:00')")
+
+    cur.execute("select min(l) as ml, max(z) as mz from t_expr")
+    assert _col_types(cur.description) == [("ML", 6), ("MZ", 7)]
+
+    cur.execute(
+        "select date_trunc('day', l) as dtl, date_trunc('day', z) as dtz, "
+        "dateadd('day', 1, l) as dal, lag(l) over (order by l) as lagl from t_expr"
+    )
+    assert _col_types(cur.description) == [("DTL", 6), ("DTZ", 7), ("DAL", 6), ("LAGL", 6)]
+
+
+def test_timestamp_ltz_coercion_and_union(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t_expr (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("insert into t_expr values ('2026-10-26 01:02:03', '2026-10-26 01:02:03+00:00')")
+
+    cur.execute(
+        "select coalesce(null, l) as cl, coalesce(l, z) as clz, coalesce(z, l) as czl, "
+        "case when true then l else null end as casel, case when true then l else z end as caselz from t_expr"
+    )
+    assert _col_types(cur.description) == [
+        ("CL", 6),
+        ("CLZ", 7),
+        ("CZL", 7),
+        ("CASEL", 6),
+        ("CASELZ", 7),
+    ]
+
+    cur.execute("select l from t_expr union all select l from t_expr")
+    assert _col_types(cur.description) == [("L", 6)]
+
+    cur.execute("select z from t_expr union all select l from t_expr")
+    assert _col_types(cur.description) == [("Z", 7)]
+
+    cur.execute("select null as x union all select l from t_expr")
+    assert _col_types(cur.description) == [("X", 6)]
+
+    cur.execute("select null::timestamp_tz as x union all select l from t_expr")
+    assert _col_types(cur.description) == [("X", 7)]
+
+
+def test_timestamp_ltz_cte_and_result_scan(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t_expr (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("insert into t_expr values ('2026-10-26 01:02:03', '2026-10-26 01:02:03+00:00')")
+
+    cur.execute("with c as (select l, z from t_expr) select l, z from c")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+    sfqid = cur.sfqid
+    assert sfqid
+    cur.execute(f"select * from table(result_scan('{sfqid}'))")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+
+
+def test_timestamp_ltz_and_tz_extreme_dates(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select '1500-01-01 00:00:00'::timestamp_ltz as l, '9999-12-31 00:00:00'::timestamp_tz as z")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+    assert cur.fetchall() == [
+        (
+            datetime.datetime(1500, 1, 1, 0, 0, tzinfo=datetime.UTC),
+            datetime.datetime(9999, 12, 31, 0, 0, tzinfo=datetime.UTC),
+        )
+    ]

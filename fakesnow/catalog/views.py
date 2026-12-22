@@ -12,6 +12,7 @@ def columns_projection_sql(
     table_name: str,
     char_max_length: str,
     char_octet_length: str,
+    ext_data_type: str,
 ) -> str:
     """Shared Snowflake INFORMATION_SCHEMA.COLUMNS SELECT projection for permanent and temp views."""
     return f"""    {sql_decode(table_catalog)} AS TABLE_CATALOG,
@@ -21,16 +22,19 @@ def columns_projection_sql(
     columns.ordinal_position AS ORDINAL_POSITION,
     columns.column_default AS COLUMN_DEFAULT,
     columns.is_nullable AS IS_NULLABLE,
-    CASE
-        WHEN starts_with(columns.data_type, 'DECIMAL') OR columns.data_type = 'BIGINT' THEN 'NUMBER'
-        WHEN columns.data_type = 'VARCHAR' THEN 'TEXT'
-        WHEN columns.data_type = 'DOUBLE' THEN 'FLOAT'
-        WHEN columns.data_type = 'BLOB' THEN 'BINARY'
-        WHEN columns.data_type = 'TIMESTAMP' THEN 'TIMESTAMP_NTZ'
-        WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN 'TIMESTAMP_TZ'
-        WHEN columns.data_type = 'JSON' THEN 'VARIANT'
-        ELSE columns.data_type
-    END AS DATA_TYPE,
+    COALESCE(
+        {ext_data_type},
+        CASE
+            WHEN starts_with(columns.data_type, 'DECIMAL') OR columns.data_type = 'BIGINT' THEN 'NUMBER'
+            WHEN columns.data_type = 'VARCHAR' THEN 'TEXT'
+            WHEN columns.data_type = 'DOUBLE' THEN 'FLOAT'
+            WHEN columns.data_type = 'BLOB' THEN 'BINARY'
+            WHEN columns.data_type = 'TIMESTAMP' THEN 'TIMESTAMP_NTZ'
+            WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN 'TIMESTAMP_TZ'
+            WHEN columns.data_type = 'JSON' THEN 'VARIANT'
+            ELSE columns.data_type
+        END
+    ) AS DATA_TYPE,
     {char_max_length} AS CHARACTER_MAXIMUM_LENGTH,
     {char_octet_length} AS CHARACTER_OCTET_LENGTH,
     CASE
@@ -216,6 +220,7 @@ def global_init_sql() -> str:
         table_name="columns.table_name",
         char_max_length="ext.ext_character_maximum_length",
         char_octet_length="ext.ext_character_octet_length",
+        ext_data_type="ext.ext_data_type",
     )
     return f"""
 create schema if not exists _fs_global._fs_information_schema;
@@ -228,6 +233,7 @@ create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
     ext_column_name varchar,
     ext_character_maximum_length integer,
     ext_character_octet_length integer,
+    ext_data_type varchar,
     PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
 );
 
@@ -407,7 +413,7 @@ SELECT
         WHEN data_type = 'TEXT' THEN
             '{{"type":"TEXT","length":' || coalesce(character_maximum_length,16777216) || ',"byteLength":' ||
             coalesce(character_octet_length, 67108864) || ',"nullable":' || nullable || ',"fixed":false}}'
-        WHEN data_type in ('TIMESTAMP_NTZ','TIMESTAMP_TZ','TIME') THEN
+        WHEN data_type in ('TIMESTAMP_NTZ','TIMESTAMP_LTZ','TIMESTAMP_TZ','TIME') THEN
             '{{"type":"' || data_type || '","precision":0,"scale":9,"nullable":' || nullable || '}}'
         WHEN data_type = 'FLOAT' THEN '{{"type":"REAL","nullable":' || nullable || '}}'
         WHEN data_type = 'BINARY' THEN

@@ -138,6 +138,35 @@ def test_timestamp_to_sf_struct_rounded() -> None:
     assert result[0]["fraction"].as_py() == 7843000
 
 
+def test_to_sf_timestamp_ltz_uses_two_field_struct() -> None:
+    ts = datetime.datetime(2026, 10, 26, 1, 2, 3, 123456, tzinfo=pytz.utc)
+    table = pa.table(
+        {
+            "L": pa.array([ts], type=pa.timestamp("us", tz="UTC")),
+            "Z": pa.array([ts], type=pa.timestamp("us", tz="UTC")),
+        }
+    )
+    result = to_sf_arrow(table, columns(["TIMESTAMP_LTZ", "TIMESTAMP_TZ"]))
+
+    ltz_field = result.schema.field("L")
+    assert ltz_field.type == pa.struct(
+        [pa.field("epoch", pa.int64(), nullable=False), pa.field("fraction", pa.int32(), nullable=False)]
+    )
+    assert ltz_field.metadata is not None
+    assert ltz_field.metadata[b"logicalType"] == b"TIMESTAMP_LTZ"
+
+    tz_field = result.schema.field("Z")
+    assert tz_field.type == pa.struct(
+        [
+            pa.field("epoch", pa.int64(), nullable=False),
+            pa.field("fraction", pa.int32(), nullable=False),
+            pa.field("timezone", pa.int32(), nullable=False),
+        ]
+    )
+    assert tz_field.metadata is not None
+    assert tz_field.metadata[b"logicalType"] == b"TIMESTAMP_TZ"
+
+
 def test_read_base64_from_actual_snowflake_result() -> None:
     # select
     #         true, 1::int, 2.0::float, to_decimal('12.3456', 10,2), 'hello', 'hello'::varchar(20),
