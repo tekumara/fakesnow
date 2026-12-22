@@ -1136,3 +1136,15 @@ def test_identifier_fully_qualified_without_active_db(_fakesnow: None) -> None:
     with snowflake.connector.connect() as conn, conn.cursor() as cur:
         cur.execute("SELECT id FROM IDENTIFIER('db1.schema1.t1')")
         assert cur.fetchall() == [(42,)]
+
+
+def test_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("CREATE TABLE t_bin (a BINARY(18), b VARBINARY(16))")
+    cur.execute("INSERT INTO t_bin VALUES (X'68656C6C6F', X'00010203')")
+    cur.execute("SELECT a, b FROM t_bin")
+    assert cur.fetchall() == [(b"hello", b"\x00\x01\x02\x03")]
+
+
+def test_cast_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT CAST(X'68656C6C6F' AS BINARY(18))")
+    assert cur.fetchall() == [(b"hello",)]

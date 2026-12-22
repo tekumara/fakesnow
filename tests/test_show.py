@@ -132,6 +132,18 @@ def test_show_columns_temporal_scale(dcur: snowflake.connector.cursor.DictCursor
     assert rows["TS_DEFAULT"]["data_type"] == '{"type":"TIMESTAMP_NTZ","precision":0,"scale":9,"nullable":true}'
 
 
+def test_show_columns_binary_length(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table t_bin (b18 binary(18), vb16 varbinary(16), b binary)")
+    dcur.execute("show columns in table t_bin")
+    rows = {row["column_name"]: row for row in dcur.fetchall()}
+
+    assert rows["B18"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'
+    assert rows["VB16"]["data_type"] == '{"type":"BINARY","length":16,"byteLength":16,"nullable":true,"fixed":true}'
+    assert (
+        rows["B"]["data_type"] == '{"type":"BINARY","length":8388608,"byteLength":8388608,"nullable":true,"fixed":true}'
+    )
+
+
 def test_show_tables_comment(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("create table t_comment (a int) comment = 'initial comment'")
     dcur.execute("show tables like 't_comment'")

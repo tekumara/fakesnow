@@ -289,6 +289,20 @@ def test_info_schema_columns_other(cur: snowflake.connector.cursor.SnowflakeCurs
     ]
 
 
+def test_info_schema_columns_binary_length(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t_bin (b18 binary(18), vb16 varbinary(16))")
+    cur.execute(
+        """
+        select column_name, data_type, character_maximum_length, character_octet_length
+        from information_schema.columns where table_name = 'T_BIN' order by ordinal_position
+        """
+    )
+    assert cur.fetchall() == [
+        ("B18", "BINARY", None, None),
+        ("VB16", "BINARY", None, None),
+    ]
+
+
 def test_info_schema_columns_text(cur: snowflake.connector.cursor.SnowflakeCursor):
     # see https://docs.snowflake.com/en/sql-reference/data-types-text
     cur.execute(
