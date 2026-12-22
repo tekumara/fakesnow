@@ -151,12 +151,22 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_epoch_to_timestamptz(n) AS (
     END
 );
 
-CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamptz(val VARCHAR, scale) AS (
+CREATE OR REPLACE MACRO _fs_global.main._fs_str_to_timestamptz(val) AS (
     CASE
         WHEN regexp_matches(trim(val), '^[+-]?[0-9]+$')
             THEN _fs_global.main._fs_epoch_to_timestamptz(CAST(trim(val) AS BIGINT))
         ELSE CAST(val AS TIMESTAMPTZ)
     END
+);
+
+CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamptz(val JSON, scale) AS (
+    CASE
+        WHEN json_type(val) = 'VARCHAR' THEN _fs_global.main._fs_str_to_timestamptz(val->>'$')
+        ELSE to_timestamp(CAST(val AS DOUBLE) / power(10, scale))
+    END
+),
+(val VARCHAR, scale) AS (
+    _fs_global.main._fs_str_to_timestamptz(val)
 ),
 (val, scale) AS (
     CASE

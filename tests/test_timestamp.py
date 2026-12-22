@@ -255,6 +255,18 @@ def test_to_timestamp_epoch_string_magnitudes(cur: snowflake.connector.cursor.Sn
     assert cur.fetchall() == [(expected, expected)]
 
 
+def test_to_timestamp_tz_variant_number_vs_string(cur: snowflake.connector.cursor.SnowflakeCursor):
+    expected_seconds = datetime.datetime(2969, 5, 3, 0, 0, tzinfo=datetime.UTC)
+    expected_millis = datetime.datetime(1971, 1, 1, 0, 0, tzinfo=datetime.UTC)
+    cur.execute(
+        "select "
+        "to_timestamp_tz(parse_json('31536000000')), "
+        "to_timestamp_tz(parse_json('{\"ts\": 31536000000}'):ts), "
+        "to_timestamp_tz(parse_json('\"31536000000\"'))"
+    )
+    assert cur.fetchall() == [(expected_seconds, expected_seconds, expected_millis)]
+
+
 def test_convert_timezone_two_arg_returns_timestamp_tz(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute(
         "select convert_timezone('UTC', '2026-10-26 01:02:03'::timestamp_ntz) as two_arg, "
