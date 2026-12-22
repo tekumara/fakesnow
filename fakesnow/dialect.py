@@ -189,23 +189,34 @@ def _sha2_sql(gen: DuckDB.Generator, expression: exp.SHA2 | exp.SHA2Digest) -> s
     return f"UNHEX({hashed})" if binary else hashed
 
 
+def _convert_timezone_sql(gen: DuckDB.Generator, expression: exp.ConvertTimezone) -> str:
+    if expression.args.get("source_tz") is None:
+        return gen.func(
+            "_FS_GLOBAL.MAIN._FS_CONVERT_TIMEZONE",
+            expression.args["target_tz"],
+            expression.args["timestamp"],
+        )
+    return DuckDB.Generator.converttimezone_sql(gen, expression)
+
+
 def _time_to_str_sql(gen: DuckDB.Generator, expression: exp.TimeToStr) -> str:
     if (
         isinstance(convert := expression.this, exp.ConvertTimezone)
         and not convert.args.get("source_tz")
         and isinstance(fmt := expression.args.get("format"), exp.Literal)
         and fmt.is_string
-        and len(chunks := _STRFTIME_OFFSET.split(fmt.this)) > 1
+        and fmt.this
     ):
         target_tz = convert.args["target_tz"]
         ts = exp.cast(convert.args["timestamp"].copy(), exp.DataType.Type.TIMESTAMPTZ)
         ts_sql = gen.sql(ts)
         tz_sql = gen.sql(target_tz)
-        local = exp.ConvertTimezone(target_tz=target_tz.copy(), timestamp=ts.copy())
+        local_sql = gen.func("TIMEZONE", target_tz, ts)
+        chunks = _STRFTIME_OFFSET.split(fmt.this)
         parts = [
             f"_FS_GLOBAL.MAIN._FS_TZ_OFFSET({ts_sql}, {tz_sql}, '{':' if chunk == '%:z' else ''}')"
             if chunk in ("%:z", "%z")
-            else gen.func("STRFTIME", local, gen.format_time(exp.TimeToStr(format=exp.Literal.string(chunk))))
+            else gen.func("STRFTIME", local_sql, gen.format_time(exp.TimeToStr(format=exp.Literal.string(chunk))))
             for chunk in chunks
             if chunk
         ]
@@ -300,6 +311,7 @@ class FakesnowDuckDB(DuckDB):
             exp.ToVariant: lambda self, e: self.func("TO_JSON", e.this),
             exp.SHA2: _sha2_sql,
             exp.SHA2Digest: _sha2_sql,
+            exp.ConvertTimezone: _convert_timezone_sql,
             exp.TimeToStr: _time_to_str_sql,
             exp.DateAdd: _dateadd_sql,
             exp.DateDiff: _datediff_sql,

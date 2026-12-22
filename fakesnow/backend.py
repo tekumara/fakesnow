@@ -132,7 +132,32 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamp(val, scale) AS (
     END
 );
 
-CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamptz(val, scale) AS (
+CREATE OR REPLACE MACRO _fs_global.main._fs_convert_timezone(zone, ts) AS (
+    CASE
+        WHEN timezone(zone, CAST(ts AS TIMESTAMPTZ)) IS NOT NULL
+            THEN CAST(ts AS TIMESTAMPTZ)
+    END
+);
+
+CREATE OR REPLACE MACRO _fs_global.main._fs_epoch_to_timestamptz(n) AS (
+    CASE
+        WHEN n > -31536000000 AND n < 31536000000 THEN to_timestamp(n)
+        WHEN n > -31536000000000 AND n < 31536000000000
+            THEN to_timestamp(n // 1000) + to_microseconds((n % 1000) * 1000)
+        WHEN n > -31536000000000000 AND n < 31536000000000000
+            THEN to_timestamp(n // 1000000) + to_microseconds(n % 1000000)
+        ELSE to_timestamp(n // 1000000000) + to_microseconds((n % 1000000000) // 1000)
+    END
+);
+
+CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamptz(val VARCHAR, scale) AS (
+    CASE
+        WHEN regexp_matches(trim(val), '^[+-]?[0-9]+$')
+            THEN _fs_global.main._fs_epoch_to_timestamptz(CAST(trim(val) AS BIGINT))
+        ELSE CAST(val AS TIMESTAMPTZ)
+    END
+),
+(val, scale) AS (
     CASE
         WHEN try_cast(val AS DOUBLE) IS NOT NULL
             THEN to_timestamp(val::DOUBLE / power(10, scale))
@@ -140,10 +165,10 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamptz(val, scale) AS (
     END
 );
 
-CREATE OR REPLACE MACRO _fs_global.main._fs_try_to_timestamptz(val, scale) AS (
+CREATE OR REPLACE MACRO _fs_global.main._fs_try_to_timestamptz(val) AS (
     CASE
-        WHEN try_cast(val AS DOUBLE) IS NOT NULL
-            THEN to_timestamp(val::DOUBLE / power(10, scale))
+        WHEN regexp_matches(trim(val::VARCHAR), '^[+-]?[0-9]+$')
+            THEN _fs_global.main._fs_epoch_to_timestamptz(try_cast(trim(val::VARCHAR) AS BIGINT))
         ELSE COALESCE(
             TRY_CAST(val AS TIMESTAMPTZ),
             TRY_CAST(regexp_replace(val::VARCHAR, ' ([+-]\\d\\d:\\d\\d)$', '\\1') AS TIMESTAMPTZ)

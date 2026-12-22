@@ -210,12 +210,86 @@ def test_to_timestamp_formatted_and_try(cur: snowflake.connector.cursor.Snowflak
     assert cur.fetchall() == [(expected_epoch, expected_epoch, None)]
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("1700000000123", datetime.datetime(2023, 11, 14, 22, 13, 20, 123000, tzinfo=datetime.UTC)),
+        ("1700000000123456", datetime.datetime(2023, 11, 14, 22, 13, 20, 123456, tzinfo=datetime.UTC)),
+        ("1700000000123456789", datetime.datetime(2023, 11, 14, 22, 13, 20, 123456, tzinfo=datetime.UTC)),
+        ("31535999999", datetime.datetime(2969, 5, 2, 23, 59, 59, tzinfo=datetime.UTC)),
+        ("31536000000", datetime.datetime(1971, 1, 1, 0, 0, tzinfo=datetime.UTC)),
+        ("-31535999999", datetime.datetime(970, 8, 31, 0, 0, 1, tzinfo=datetime.UTC)),
+        ("-31536000000", datetime.datetime(1969, 1, 1, 0, 0, tzinfo=datetime.UTC)),
+        ("31535999999999", datetime.datetime(2969, 5, 2, 23, 59, 59, 999000, tzinfo=datetime.UTC)),
+        ("31536000000000", datetime.datetime(1971, 1, 1, 0, 0, tzinfo=datetime.UTC)),
+        ("31536000000000000", datetime.datetime(1971, 1, 1, 0, 0, tzinfo=datetime.UTC)),
+    ],
+)
+def test_try_to_timestamp_epoch_string_magnitudes(
+    cur: snowflake.connector.cursor.SnowflakeCursor, raw: str, expected: datetime.datetime
+):
+    cur.execute(f"select try_to_timestamp_ltz('{raw}'), try_to_timestamp_tz('{raw}')")
+    assert cur.fetchall() == [(expected, expected)]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (" 1700000000000 ", datetime.datetime(2023, 11, 14, 22, 13, 20, tzinfo=datetime.UTC)),
+        ("+1700000000000", datetime.datetime(2023, 11, 14, 22, 13, 20, tzinfo=datetime.UTC)),
+        ("1700000000.5", None),
+        ("999999999999999999999999999999", None),
+    ],
+)
+def test_try_to_timestamp_epoch_string_parsing_edge_cases(
+    cur: snowflake.connector.cursor.SnowflakeCursor, raw: str, expected: datetime.datetime | None
+):
+    cur.execute(f"select try_to_timestamp_ltz('{raw}'), try_to_timestamp_tz('{raw}')")
+    assert cur.fetchall() == [(expected, expected)]
+
+
+def test_to_timestamp_epoch_string_magnitudes(cur: snowflake.connector.cursor.SnowflakeCursor):
+    expected = datetime.datetime(2023, 11, 14, 22, 13, 20, tzinfo=datetime.UTC)
+    cur.execute("select to_timestamp_ltz('1700000000000') as l_ms, to_timestamp_tz('1700000000000000') as z_us")
+    assert _col_types(cur.description) == [("L_MS", 6), ("Z_US", 7)]
+    assert cur.fetchall() == [(expected, expected)]
+
+
 def test_convert_timezone_two_arg_returns_timestamp_tz(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute(
         "select convert_timezone('UTC', '2026-10-26 01:02:03'::timestamp_ntz) as two_arg, "
         "convert_timezone('UTC', 'America/New_York', '2026-10-26 01:02:03'::timestamp_ntz) as three_arg"
     )
     assert _col_types(cur.description) == [("TWO_ARG", 7), ("THREE_ARG", 8)]
+
+
+def test_convert_timezone_two_arg_preserves_instant_and_type_for_timestamp_columns(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+):
+    cur.execute("create temporary table t_ctz (ntz timestamp_ntz, ltz timestamp_ltz, tz timestamp_tz)")
+    cur.execute(
+        "insert into t_ctz values ("
+        "'2024-01-15 15:00:00'::timestamp_ntz, "
+        "'2024-01-15 15:00:00+00:00'::timestamp_ltz, "
+        "'2024-01-15 15:00:00+00:00'::timestamp_tz)"
+    )
+    cur.execute(
+        "select convert_timezone('America/New_York', ntz) as c_ntz, "
+        "convert_timezone('America/New_York', ltz) as c_ltz, "
+        "convert_timezone('America/New_York', tz) as c_tz from t_ctz"
+    )
+    assert _col_types(cur.description) == [("C_NTZ", 7), ("C_LTZ", 7), ("C_TZ", 7)]
+    expected_utc = datetime.datetime(2024, 1, 15, 15, 0, tzinfo=datetime.UTC)
+    row = cur.fetchone()
+    assert row is not None
+    assert [v.astimezone(datetime.UTC) for v in row] == [expected_utc, expected_utc, expected_utc]
+
+
+def test_convert_timezone_to_char_without_offset_uses_target_zone(cur: snowflake.connector.cursor.SnowflakeCursor):
+    sql = (
+        "select to_varchar(convert_timezone('America/New_York', '2024-01-15 15:00:00 +00:00'::timestamp_tz), 'HH24:MI')"
+    )
+    assert cur.execute(sql).fetchall() == [("10:00",)]
 
 
 def test_current_timestamp_is_ltz(cur: snowflake.connector.cursor.SnowflakeCursor):

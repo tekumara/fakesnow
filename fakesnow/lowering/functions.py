@@ -129,7 +129,7 @@ def to_timestamp(expression: Expr) -> Expr:
                 return exp.TryCast(
                     this=exp.Anonymous(
                         this="_fs_global.main._fs_try_to_timestamptz",
-                        expressions=[*expression.expressions, default_scale],
+                        expressions=expression.expressions,
                     ),
                     to=exp.DataType(this=dtype),
                 )
