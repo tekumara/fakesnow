@@ -58,7 +58,7 @@ def test_create_user_properties(cur: snowflake.connector.cursor.SnowflakeCursor)
 
     properties = desc_user(cur, "foo")
     assert properties["NAME"] == "FOO"
-    # login names are case insensitive and stored upper case
+    # login names are case-insensitive and stored upper case
     assert properties["LOGIN_NAME"] == "FOO_LOGIN"
     assert properties["FIRST_NAME"] == "Hello"
     assert properties["LAST_NAME"] == "World"
@@ -141,17 +141,18 @@ def test_alter_user_unset_rsa_public_key(cur: snowflake.connector.cursor.Snowfla
     assert properties["RSA_PUBLIC_KEY"] is None
     assert properties["RSA_PUBLIC_KEY_FP"] is None
 
+
 def test_replace_user_unsets_rsa_key(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute(f"CREATE USER foo EMAIL = 'foo@example.com' RSA_PUBLIC_KEY = '{keys.public_key()}'")
     properties = desc_user(cur, "foo")
     assert properties["RSA_PUBLIC_KEY"] is not None
-    assert properties["EMAIL"] == 'foo@example.com'
+    assert properties["EMAIL"] == "foo@example.com"
 
-    cur.execute(f"CREATE OR REPLACE USER foo EMAIL = 'foo1@example.com'")
+    cur.execute("CREATE OR REPLACE USER foo EMAIL = 'foo1@example.com'")
 
     properties = desc_user(cur, "foo")
     assert properties["RSA_PUBLIC_KEY"] is None
-    assert properties["EMAIL"] == 'foo1@example.com'
+    assert properties["EMAIL"] == "foo1@example.com"
 
 
 def test_alter_user_set_rsa_public_key_accepts_pem(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -508,3 +509,27 @@ def test_create_user_named_if_not_exists(cur: snowflake.connector.cursor.Snowfla
 
     with pytest.raises(ProgrammingError, match="Object 'CREATE USER IF NOT EXISTS' already exists"):
         cur.execute('CREATE USER "CREATE USER IF NOT EXISTS"')
+
+
+# Snowflake implicitly commits an open transaction before DDL, including a statement that turns
+# out to be a no-op, so the IF EXISTS paths must carry the user_status marker _execute commits on.
+# see https://docs.snowflake.com/en/sql-reference/transactions#ddl
+@pytest.mark.parametrize(
+    "noop",
+    [
+        "ALTER USER IF EXISTS missing SET EMAIL = 'a@example.com'",
+        "DROP USER IF EXISTS missing",
+        f"ALTER USER IF EXISTS missing ADD KEY PAIR my_key PUBLIC_KEY = '{keys.public_key()}'",
+        "ALTER USER IF EXISTS missing REMOVE KEY PAIR my_key",
+    ],
+)
+def test_user_ddl_noop_implicitly_commits_transaction(conn: snowflake.connector.SnowflakeConnection, noop: str):
+    with conn.cursor() as cur:
+        cur.execute("CREATE OR REPLACE TABLE noop_ddl_commit (id int)")
+
+        cur.execute("BEGIN")
+        cur.execute("INSERT INTO noop_ddl_commit VALUES (1)")
+        cur.execute(noop)
+
+        conn.rollback()
+        assert cur.execute("SELECT count(*) FROM noop_ddl_commit").fetchone() == (1,)

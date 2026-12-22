@@ -52,7 +52,7 @@ _PROPERTY_COLUMNS = {
 # reports as separate read-only properties.
 _KEY_PROPERTIES = {"RSA_PUBLIC_KEY": "rsa_public_key", "RSA_PUBLIC_KEY_2": "rsa_public_key_2"}
 
-# Login names are case insensitive and stored upper case, so a JWT issuer matches whatever
+# Login names are case-insensitive and stored upper case, so a JWT issuer matches whatever
 # casing the client used.
 _UPPER_CASE_PROPERTIES = {"LOGIN_NAME"}
 
@@ -239,6 +239,15 @@ def _exists(duck_conn: DuckDBPyConnection, name: str) -> bool:
     return bool(rows)
 
 
+def _success_nop() -> Expr:
+    """A statement that does nothing, but is still DDL and so must commit the open transaction.
+
+    The status marker is what _execute commits on, so a no-op carries it too, with the status
+    these statements already reported.
+    """
+    return _with_status(SUCCESS_NOP.copy(), "Statement executed successfully.")
+
+
 def _with_status(expression: Expr, status: str) -> Expr:
     """Report `status` as the statement's single result row, as snowflake does for user DDL."""
     expression.args["user_status"] = status
@@ -278,13 +287,15 @@ def create_user(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
 
     if or_replace:
         _delete_key_pairs(duck_conn, name)
-        for column in duck_conn.sql(f"DESCRIBE {USERS_TABLE}").fetchall():
-            assignments.setdefault(column[0], "NULL")
 
     assignments.setdefault("login_name", _literal(name.upper()))
     assignments.setdefault("display_name", _literal(name))
     assignments["name"] = _literal(name)
     assignments["created_on"] = "now()"
+
+    if or_replace:
+        for column in duck_conn.sql(f"DESCRIBE {USERS_TABLE}").fetchall():
+            assignments.setdefault(column[0], "NULL")
 
     columns = ", ".join(assignments)
     values = ", ".join(assignments.values())
@@ -326,8 +337,8 @@ def alter_user(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
         assignments = _unset_assignments(match["properties"])
 
     if not _exists(duck_conn, name):
-        if re.match(r"USER\s+IF\s+EXISTS\b", statement, re.IGNORECASE):
-            return SUCCESS_NOP.copy()
+        if re.match(r"\bUSER\s+IF\s+EXISTS\b", statement, re.IGNORECASE):
+            return _success_nop()
         raise _does_not_exist(name)
 
     updates = ", ".join(f"{column} = {value}" for column, value in assignments.items())
@@ -354,7 +365,7 @@ def drop_user(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
     name = _unquote_identifier(match["name"])
     if not _exists(duck_conn, name):
         if re.match(r"USER\s+IF\s+EXISTS\b", statement, re.IGNORECASE):
-            return SUCCESS_NOP.copy()
+            return _success_nop()
         raise _does_not_exist(name)
 
     _delete_key_pairs(duck_conn, name)
@@ -426,7 +437,7 @@ def _add_key_pair(match: re.Match[str], statement: str, duck_conn: DuckDBPyConne
 
     name = _key_pair_user(match, duck_conn)
     if name is None:
-        return SUCCESS_NOP.copy()
+        return _success_nop()
 
     rows = duck_conn.sql(
         f"select 1 from {KEY_PAIRS_TABLE} where user_name = {_literal(name)} and name = {_literal(key_name)}"
@@ -459,7 +470,7 @@ def _remove_key_pair(match: re.Match[str], duck_conn: DuckDBPyConnection) -> Exp
 
     name = _key_pair_user(match, duck_conn)
     if name is None:
-        return SUCCESS_NOP.copy()
+        return _success_nop()
 
     where = f"user_name = {_literal(name)} and name = {_literal(key_name)}"
     if not duck_conn.sql(f"select 1 from {KEY_PAIRS_TABLE} where {where}").fetchall():
