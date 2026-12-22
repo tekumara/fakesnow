@@ -141,6 +141,18 @@ def test_alter_user_unset_rsa_public_key(cur: snowflake.connector.cursor.Snowfla
     assert properties["RSA_PUBLIC_KEY"] is None
     assert properties["RSA_PUBLIC_KEY_FP"] is None
 
+def test_replace_user_unsets_rsa_key(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute(f"CREATE USER foo EMAIL = 'foo@example.com' RSA_PUBLIC_KEY = '{keys.public_key()}'")
+    properties = desc_user(cur, "foo")
+    assert properties["RSA_PUBLIC_KEY"] is not None
+    assert properties["EMAIL"] == 'foo@example.com'
+
+    cur.execute(f"CREATE OR REPLACE USER foo EMAIL = 'foo1@example.com'")
+
+    properties = desc_user(cur, "foo")
+    assert properties["RSA_PUBLIC_KEY"] is None
+    assert properties["EMAIL"] == 'foo1@example.com'
+
 
 def test_alter_user_set_rsa_public_key_accepts_pem(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("CREATE USER foo")

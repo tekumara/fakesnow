@@ -278,6 +278,8 @@ def create_user(expression: Expr, duck_conn: DuckDBPyConnection) -> Expr:
 
     if or_replace:
         _delete_key_pairs(duck_conn, name)
+        for column in duck_conn.sql(f"DESCRIBE {USERS_TABLE}").fetchall():
+            assignments.setdefault(column[0], "NULL")
 
     assignments.setdefault("login_name", _literal(name.upper()))
     assignments.setdefault("display_name", _literal(name))
