@@ -217,6 +217,10 @@ def test_rejects_malformed_token(registered: DuckDBPyConnection) -> None:
     assert reason(registered, "not.a.jwt") == (390144, "JWT_TOKEN_INVALID")
 
 
+def test_rejects_invalid_type_token(registered: DuckDBPyConnection) -> None:
+    assert reason(registered, jwt(header={"alg": [], "typ": "JWT"})) == (394305, "JWT_TOKEN_INVALID_ALGORITHM")
+
+
 # Named key pairs, which authenticate the same way as the legacy RSA_PUBLIC_KEY properties.
 
 

@@ -193,7 +193,10 @@ def verify_login_token(duck_conn: DuckDBPyConnection, token: str) -> str:
     """
     header, payload, signature, signed = _claims(token)
 
-    algorithm = _ALGORITHMS.get(header.get("alg", ""))
+    alg_key = header.get("alg", "")
+    if not isinstance(alg_key, str):
+        raise _error(394305, "JWT_TOKEN_INVALID_ALGORITHM")
+    algorithm = _ALGORITHMS.get(alg_key)
     if not algorithm:
         raise _error(394305, "JWT_TOKEN_INVALID_ALGORITHM")
 
