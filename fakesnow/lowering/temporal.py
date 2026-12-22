@@ -1,44 +1,8 @@
-"""AST lowering for Snowflake expressions with cross-pass, catalog, or DuckDB target-IR interactions."""
+"""AST lowering for Snowflake date and timestamp expressions."""
 
 from __future__ import annotations
 
 from sqlglot import Expr, exp
-
-
-def alias_in_join(expression: Expr) -> Expr:
-    if (
-        isinstance(expression, exp.Select)
-        and (aliases := {e.args.get("alias"): e for e in expression.expressions if isinstance(e, exp.Alias)})
-        and (joins := expression.args.get("joins"))
-    ):
-        for j in joins:
-            if (
-                (on := j.args.get("on"))
-                and (col := on.this)
-                and isinstance(col, exp.Column)
-                and (alias := aliases.get(col.this))
-                and not col.table
-            ):
-                col.set("this", alias.this.copy())
-    return expression
-
-
-def create_clone(expression: Expr) -> Expr:
-    """Transform CREATE TABLE ... CLONE ... to CREATE TABLE ... AS SELECT * FROM ...."""
-    if (
-        isinstance(expression, exp.Create)
-        and str(expression.args.get("kind")).upper() == "TABLE"
-        and (clone := expression.find(exp.Clone))
-    ):
-        return exp.Create(
-            this=expression.this,
-            kind="TABLE",
-            replace=expression.args.get("replace"),
-            exists=expression.args.get("exists"),
-            properties=expression.args.get("properties"),
-            expression=exp.Select(expressions=[exp.Star()], from_=exp.From(this=clone.this)),
-        )
-    return expression
 
 
 def _trunc_as_written(expression: Expr) -> Expr:

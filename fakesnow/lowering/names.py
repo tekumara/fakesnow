@@ -1,4 +1,4 @@
-"""Identifier normalization and INFORMATION_SCHEMA redirection."""
+"""Identifier normalization, INFORMATION_SCHEMA redirection, and SELECT-alias resolution."""
 
 from __future__ import annotations
 
@@ -31,4 +31,22 @@ def information_schema_fs(expression: Expr, current_schema: str | None = None) -
     ):
         expression.set("this", exp.Identifier(this=f"_FS_{expression.name}", quoted=False))
         expression.set("db", exp.Identifier(this="_FS_INFORMATION_SCHEMA", quoted=False))
+    return expression
+
+
+def alias_in_join(expression: Expr) -> Expr:
+    if (
+        isinstance(expression, exp.Select)
+        and (aliases := {e.args.get("alias"): e for e in expression.expressions if isinstance(e, exp.Alias)})
+        and (joins := expression.args.get("joins"))
+    ):
+        for j in joins:
+            if (
+                (on := j.args.get("on"))
+                and (col := on.this)
+                and isinstance(col, exp.Column)
+                and (alias := aliases.get(col.this))
+                and not col.table
+            ):
+                col.set("this", alias.this.copy())
     return expression

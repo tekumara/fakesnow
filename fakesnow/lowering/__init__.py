@@ -20,17 +20,15 @@ from sqlglot import Expr, exp
 
 from fakesnow.lowering.expand import (
     alter_table_add_multiple_columns,
+    create_clone,
     create_table_autoincrement,
     expand_create_table_as,
     expand_statements,
 )
-from fakesnow.lowering.functions import (
-    alias_date_trunc_projections,
+from fakesnow.lowering.names import (
     alias_in_join,
-    create_clone,
-    date_trunc_date,
-    to_date,
-    to_timestamp,
+    information_schema_fs,
+    upper_case_unquoted_identifiers,
 )
 from fakesnow.lowering.semi_structured import (
     LIST_RETURNING_ARGS,
@@ -41,9 +39,11 @@ from fakesnow.lowering.semi_structured import (
     json_extract_cast_as_varchar,
     trim_cast_varchar,
 )
-from fakesnow.lowering.types import (
-    information_schema_fs,
-    upper_case_unquoted_identifiers,
+from fakesnow.lowering.temporal import (
+    alias_date_trunc_projections,
+    date_trunc_date,
+    to_date,
+    to_timestamp,
 )
 
 Handler = Callable[[Expr], Expr]

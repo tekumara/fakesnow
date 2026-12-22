@@ -1,4 +1,4 @@
-"""Multi-statement DDL/DML expansions and pure CTAS column expansion."""
+"""DDL/DML statement expansions, CLONE rewriting, and pure CTAS column expansion."""
 
 from __future__ import annotations
 
@@ -118,6 +118,24 @@ def expand_statements(expression: Expr) -> list[Expr]:
     if expander := _EXPANDERS.get(type(expression)):
         return expander(expression)
     return [expression]
+
+
+def create_clone(expression: Expr) -> Expr:
+    """Transform CREATE TABLE ... CLONE ... to CREATE TABLE ... AS SELECT * FROM ...."""
+    if (
+        isinstance(expression, exp.Create)
+        and str(expression.args.get("kind")).upper() == "TABLE"
+        and (clone := expression.find(exp.Clone))
+    ):
+        return exp.Create(
+            this=expression.this,
+            kind="TABLE",
+            replace=expression.args.get("replace"),
+            exists=expression.args.get("exists"),
+            properties=expression.args.get("properties"),
+            expression=exp.Select(expressions=[exp.Star()], from_=exp.From(this=clone.this)),
+        )
+    return expression
 
 
 def expand_create_table_as(expression: Expr, describe_columns: Callable[[Expr], list[str]]) -> Expr:
