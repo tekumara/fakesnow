@@ -63,6 +63,9 @@ class _Snowflake(Snowflake):
         # SQLGlot strips the exp.Table wrapper for NON_TABLE_CREATABLES, dropping
         # schema/database qualifiers and bypassing _resolve_dynamic_identifiers on CREATE TAG.
         NON_TABLE_CREATABLES: ClassVar[set[str]] = Snowflake.Parser.NON_TABLE_CREATABLES - {"TAG"}
+        # sqlglot has no grammar for DESCRIBE USER. Treating USER as a describe style parses it
+        # as exp.Describe(style="USER") with the user name as the target.
+        DESCRIBE_STYLES: ClassVar[set[str]] = {*Snowflake.Parser.DESCRIBE_STYLES, "USER"}
 
         def _parse_show_snowflake(self, this: str, terse: bool = False, iceberg: bool = False) -> exp.Show:
             start = self._index

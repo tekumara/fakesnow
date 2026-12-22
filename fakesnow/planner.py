@@ -13,6 +13,7 @@ import sqlglot
 from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import traverse_scope
 
+from fakesnow import user_ddl
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, is_show_statement, parts_from_var
 from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical, parse_options, statement_type_of
 from fakesnow.lowering import expand_statements
@@ -92,8 +93,15 @@ class CreateFileFormatPlan:
 
 
 @dataclass(frozen=True)
-class CreateUserPlan:
-    name: str
+class UserDdlPlan:
+    """A CREATE/ALTER/DROP/DESCRIBE USER, key pair, or GRANT ROLE TO USER statement.
+
+    The statement is carried unparsed because resolving it needs the users table, which only the
+    engine has; see fakesnow.user_ddl.
+    """
+
+    expression: Expr
+    is_ddl: bool
 
 
 @dataclass(frozen=True)
@@ -164,7 +172,7 @@ Plan = (
     | CreateDatabasePlan
     | CreateStagePlan
     | CreateFileFormatPlan
-    | CreateUserPlan
+    | UserDdlPlan
     | ListStagePlan
     | PutStagePlan
     | CopyIntoPlan
@@ -299,6 +307,10 @@ def _missing_qualifiers(node: exp.Table) -> tuple[bool, bool]:
         return False, False
 
     if node.parent.key == "show":
+        return False, False
+
+    if node.parent.key == "describe" and str(node.parent.args.get("style") or "").upper() == "USER":
+        # DESCRIBE USER names an account-level user rather than a table, so there is nothing to qualify
         return False, False
 
     return not node.args.get("catalog"), not node.args.get("db")
@@ -890,17 +902,8 @@ def plan_statement(
         if create_kind == "FILE FORMAT":
             return _plan_create_file_format(expression, current_database, current_schema)
 
-    if (
-        isinstance(expression, exp.Command)
-        and isinstance(expression.this, str)
-        and expression.this.upper() == "CREATE"
-        and isinstance(expression.expression, str)
-        and expression.expression.strip().upper().startswith("USER")
-    ):
-        _, name, *ignored = expression.expression.strip().split(" ")
-        if ignored:
-            raise NotImplementedError(f"`CREATE USER` with {ignored}")
-        return CreateUserPlan(name=name)
+    if user_ddl.is_user_statement(expression):
+        return UserDdlPlan(expression=expression, is_ddl=user_ddl.is_ddl_statement(expression))
 
     if isinstance(expression, exp.ListStage):
         return _plan_list_stage(expression, current_database, current_schema)

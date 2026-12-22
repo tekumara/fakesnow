@@ -391,11 +391,26 @@ def _show_indexes(
     return ShowQuery(sql=sql)
 
 
+# The users table tracks more properties than SHOW USERS reports, so project its columns
+# explicitly. has_password and has_rsa_public_key are derived rather than stored.
+_SQL_SHOW_USERS = """
+SELECT
+    name, created_on, login_name, display_name, first_name, last_name, email, mins_to_unlock,
+    days_to_expiry, comment, disabled, must_change_password, snowflake_lock, default_warehouse,
+    default_namespace, default_role, default_secondary_roles, ext_authn_duo, ext_authn_uid,
+    mins_to_bypass_mfa, owner, last_success_login, expires_at_time, locked_until_time,
+    case when password is null then 'false' else 'true' end as has_password,
+    case when rsa_public_key is null and rsa_public_key_2 is null then 'false' else 'true' end
+        as has_rsa_public_key,
+FROM _fs_global._fs_information_schema._fs_users
+"""
+
+
 _STATIC_SHOW_SQL: dict[str, str] = {
     "DATABASES": "SELECT * FROM _fs_global._fs_information_schema._fs_show_databases",
     "FUNCTIONS": "SELECT * FROM _fs_global._fs_information_schema._fs_show_functions",
     "PROCEDURES": "SELECT * FROM _fs_global._fs_information_schema._fs_show_procedures",
-    "USERS": "SELECT * FROM _fs_global._fs_information_schema._fs_users",
+    "USERS": _SQL_SHOW_USERS,
     "WAREHOUSES": _SQL_SHOW_WAREHOUSES,
 }
 
