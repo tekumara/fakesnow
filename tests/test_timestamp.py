@@ -304,6 +304,22 @@ def test_convert_timezone_to_char_without_offset_uses_target_zone(cur: snowflake
     assert cur.execute(sql).fetchall() == [("10:00",)]
 
 
+@pytest.mark.xfail(
+    raises=AssertionError,
+    reason="DuckDB TIMESTAMPTZ stores only UTC instants without per-value offsets",
+)
+def test_convert_timezone_two_arg_preserves_offset_and_local_date(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute(
+        "select convert_timezone('America/New_York', '2024-01-15 01:00:00+00:00'::timestamp_tz), "
+        "cast(convert_timezone('America/New_York', '2024-01-15 01:00:00+00:00'::timestamp_tz) as date)"
+    )
+    row = cur.fetchone()
+    assert row is not None
+    ts, local_date = row
+    assert ts.utcoffset() == datetime.timedelta(hours=-5)
+    assert local_date == datetime.date(2024, 1, 14)
+
+
 def test_convert_timezone_two_arg_rejects_invalid_zone(cur: snowflake.connector.cursor.SnowflakeCursor):
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("select convert_timezone('Not/AZone', '2024-01-15 15:00:00+00:00'::timestamp_tz)")
