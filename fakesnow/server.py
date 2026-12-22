@@ -114,7 +114,13 @@ async def login_request(request: Request) -> JSONResponse:
     if db_path := session_params.get("FAKESNOW_DB_PATH"):
         # isolated creates a new in-memory database, rather than using the shared in-memory database
         # so this connection won't share any tables with other connections
-        fs = FakeSnow() if db_path == ":isolated:" else _path_fs.setdefault(str(db_path), FakeSnow(db_path=db_path))
+        if db_path == ":isolated:":
+            fs = FakeSnow()
+        else:
+            path_key = str(db_path)
+            if path_key not in _path_fs:
+                _path_fs[path_key] = FakeSnow(db_path=db_path)
+            fs = _path_fs[path_key]
     else:
         # share the in-memory database across connections
         fs = shared_fs
