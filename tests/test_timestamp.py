@@ -262,9 +262,16 @@ def test_to_timestamp_tz_variant_number_vs_string(cur: snowflake.connector.curso
         "select "
         "to_timestamp_tz(parse_json('31536000000')), "
         "to_timestamp_tz(parse_json('{\"ts\": 31536000000}'):ts), "
-        "to_timestamp_tz(parse_json('\"31536000000\"'))"
+        "to_timestamp_tz(parse_json('\"31536000000\"')), "
+        "to_timestamp_tz(parse_json('null'))"
     )
-    assert cur.fetchall() == [(expected_seconds, expected_seconds, expected_millis)]
+    assert cur.fetchall() == [(expected_seconds, expected_seconds, expected_millis, None)]
+
+
+@pytest.mark.parametrize("raw", ["true", "false"])
+def test_to_timestamp_tz_variant_rejects_boolean(cur: snowflake.connector.cursor.SnowflakeCursor, raw: str):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        cur.execute(f"select to_timestamp_tz(parse_json('{raw}'))")
 
 
 def test_convert_timezone_two_arg_returns_timestamp_tz(cur: snowflake.connector.cursor.SnowflakeCursor):

@@ -162,7 +162,10 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_str_to_timestamptz(val) AS (
 CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamptz(val JSON, scale) AS (
     CASE
         WHEN json_type(val) = 'VARCHAR' THEN _fs_global.main._fs_str_to_timestamptz(val->>'$')
-        ELSE to_timestamp(CAST(val AS DOUBLE) / power(10, scale))
+        WHEN json_type(val) IN ('UBIGINT', 'BIGINT', 'DOUBLE')
+            THEN to_timestamp(CAST(val AS DOUBLE) / power(10, scale))
+        WHEN json_type(val) = 'NULL' THEN NULL::TIMESTAMPTZ
+        ELSE CAST(val::VARCHAR AS TIMESTAMPTZ)
     END
 ),
 (val VARCHAR, scale) AS (
