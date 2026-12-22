@@ -58,28 +58,40 @@ _MACROS_SQL = f"""
 CREATE OR REPLACE MACRO _fs_global.main._fs_date_trunc(part, input DATE) AS CAST(date_trunc(part, input) AS DATE),
     (part, input) AS date_trunc(part, input);
 
-CREATE OR REPLACE MACRO _fs_global.main._fs_flatten(input) AS TABLE
+CREATE OR REPLACE MACRO _fs_global.main._fs_flatten(input, path := '', json_path := '$', is_outer := false) AS TABLE
     SELECT
         hash(TO_JSON(input))::UBIGINT AS SEQ,
         e.k AS KEY,
-        COALESCE(e.k, '[' || (row_number() OVER () - 1) || ']') AS PATH,
-        CASE WHEN e.k IS NOT NULL THEN NULL ELSE (row_number() OVER () - 1)::BIGINT END AS INDEX,
+        path || CASE
+            WHEN e.k IS NOT NULL THEN CASE WHEN path = '' THEN '' ELSE '.' END || e.k
+            WHEN e.empty THEN ''
+            ELSE '[' || (row_number() OVER () - 1) || ']'
+        END AS PATH,
+        CASE WHEN e.k IS NULL AND NOT e.empty THEN (row_number() OVER () - 1)::BIGINT END AS INDEX,
         e.v AS VALUE,
-        TO_JSON(input) AS THIS
+        TO_JSON(input) -> json_path AS THIS
     FROM (
         SELECT UNNEST(
-            CASE WHEN json_type(TO_JSON(input)) = 'OBJECT'
-                 THEN list_transform(
-                    json_keys(TO_JSON(input)),
-                    lambda x: struct_pack(k := x, v := CAST(TO_JSON(input) -> x AS JSON))
-                 )
-                 ELSE list_transform(
-                    CAST(TO_JSON(input) AS JSON[]),
-                    lambda x: struct_pack(k := NULL::VARCHAR, v := x)
-                 )
-            END, recursive := true
+            COALESCE(
+                NULLIF(
+                    CASE json_type(TO_JSON(input), json_path)
+                        WHEN 'OBJECT' THEN list_transform(
+                            json_keys(TO_JSON(input), json_path),
+                            lambda x: struct_pack(
+                                k := x, v := CAST(TO_JSON(input) -> json_path -> x AS JSON), empty := false
+                            )
+                        )
+                        WHEN 'ARRAY' THEN list_transform(
+                            CAST(TO_JSON(input) -> json_path AS JSON[]),
+                            lambda x: struct_pack(k := NULL::VARCHAR, v := x, empty := false)
+                        )
+                    END,
+                    []
+                ),
+                CASE WHEN is_outer THEN [struct_pack(k := NULL::VARCHAR, v := NULL::JSON, empty := true)] END
+            ), recursive := true
         )
-    ) AS e(k, v);
+    ) AS e(k, v, empty);
 
 CREATE OR REPLACE MACRO _fs_global.main._fs_haversine(lat1, lon1, lat2, lon2) AS (
     2 * 6371 * ASIN(SQRT(

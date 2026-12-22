@@ -7,7 +7,7 @@ import snowflake.connector.cursor
 
 from fakesnow.dialect import FakesnowDuckDB, parse_one
 from tests.matchers import IsResultMetadata
-from tests.utils import strip
+from tests.utils import dindent, strip
 
 
 def test_transform_lateral_flatten() -> None:
@@ -195,6 +195,80 @@ def test_flatten_object_this_column(cur: snowflake.connector.cursor.SnowflakeCur
     """)
     rows = cur.fetchall()
     assert json.loads(rows[1][1]) == {"a": 1, "b": 2}
+
+
+def test_flatten_outer_keeps_row_with_empty_array(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table f (id int, tags variant)")
+    cur.execute(
+        """
+        insert into f select 1, parse_json('["a", "b"]')
+        union all select 2, parse_json('[]') union all select 3, parse_json('["c"]')
+        """
+    )
+    cur.execute(
+        "select t.id, f.value::string from f t, lateral flatten(input => t.tags, outer => true) f order by 1, 2"
+    )
+    assert cur.fetchall() == [(1, "a"), (1, "b"), (2, None), (3, "c")]
+
+
+def test_flatten_outer_false_omits_empty_array(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("select * from table(flatten(input => parse_json('[]'), outer => false))")
+    assert cur.fetchall() == []
+
+
+def test_flatten_outer_empty_array_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    # example from https://docs.snowflake.com/en/sql-reference/functions/flatten
+    cur.execute("select key, path, index, value, this from table(flatten(input => parse_json('[]'), outer => true)) f")
+    assert cur.fetchall() == [(None, "", None, None, "[]")]
+
+
+def test_flatten_outer_missing_path(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute(
+        """
+        select key, index, value
+        from table(flatten(input => parse_json('{"a": 1}'), path => 'b', outer => true)) f
+        """
+    )
+    assert cur.fetchall() == [(None, None, None)]
+
+
+def test_flatten_path_nested_array(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("""select f.value from table(flatten(input => parse_json('{"a": {"b": [7, 8]}}'), path => 'a.b')) f""")
+    assert cur.fetchall() == [("7",), ("8",)]
+
+
+def test_flatten_path_columns(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    # example from https://docs.snowflake.com/en/sql-reference/functions/flatten
+    dcur.execute(
+        """
+        select key, path, index, value, this
+        from table(flatten(input => parse_json('{"a":1, "b":[77,88]}'), path => 'b')) f
+        """
+    )
+    assert dindent(dcur.fetchall()) == [
+        {"KEY": None, "PATH": "b[0]", "INDEX": 0, "VALUE": "77", "THIS": "[\n  77,\n  88\n]"},
+        {"KEY": None, "PATH": "b[1]", "INDEX": 1, "VALUE": "88", "THIS": "[\n  77,\n  88\n]"},
+    ]
+
+
+def test_flatten_path_to_object(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute(
+        """
+        select key, path, index, value
+        from table(flatten(input => parse_json('{"c": {"d": "X"}}'), path => 'c')) f
+        """
+    )
+    assert cur.fetchall() == [("d", "c.d", None, '"X"')]
+
+
+def test_flatten_path_to_scalar(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("""select * from table(flatten(input => parse_json('{"a": 1}'), path => 'a')) f""")
+    assert cur.fetchall() == []
+
+
+def test_flatten_named_arguments_in_any_order(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("""select f.value from table(flatten(path => 'a', input => parse_json('{"a": [1, 2]}'))) f""")
+    assert cur.fetchall() == [("1",), ("2",)]
 
 
 def test_flatten_trim_value(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:

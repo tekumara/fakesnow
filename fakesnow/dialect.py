@@ -255,11 +255,19 @@ def _datediff_sql(gen: DuckDB.Generator, expression: exp.DateDiff) -> str:
 def _flatten_sql(gen: DuckDB.Generator, expression: exp.Lateral | exp.TableFromRows) -> str | None:
     if not isinstance(expression.this, exp.Explode):
         return None
-    arg = expression.this.this
-    input_ = arg.expression if isinstance(arg, exp.Kwarg) else arg
+    args = {"input": expression.this.this}
+    for arg in (expression.this.this, *expression.this.expressions):
+        if isinstance(arg, exp.Kwarg):
+            args[arg.name.lower()] = arg.expression
+    macro_args = [gen.sql(args["input"])]
+    if path := args.get("path"):
+        macro_args.append(f"path := {gen.sql(path)}")
+        macro_args.append(f"json_path := {gen.sql(Snowflake().to_json_path(path))}")
+    if outer := args.get("outer"):
+        macro_args.append(f"is_outer := {gen.sql(outer)}")
     alias = gen.sql(expression, "alias")
     alias_sql = f" AS {alias}" if alias else ""
-    return f"{gen.func('_FS_GLOBAL.MAIN._FS_FLATTEN', input_)}{alias_sql}"
+    return f"_FS_GLOBAL.MAIN._FS_FLATTEN({', '.join(macro_args)}){alias_sql}"
 
 
 def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str:
