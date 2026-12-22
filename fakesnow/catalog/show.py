@@ -488,13 +488,19 @@ def describe_table_sql(
     source: str = "_fs_information_schema._fs_columns",
     constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
     constraint_where: str | None = None,
+    ext_source: str = "_fs_global._fs_information_schema._fs_columns_ext",
+    ext_col: str = "ext_column_name",
+    ext_datetime_col: str = "ext_datetime_precision",
+    ext_where: str | None = None,
 ) -> str:
     """Build Snowflake-compatible DESCRIBE TABLE/VIEW SQL."""
+    c_cat = exp.Literal.string(encode_ident(catalog or "")).sql(dialect="duckdb")
+    c_sch = exp.Literal.string(encode_ident(schema or "")).sql(dialect="duckdb")
+    c_tbl = exp.Literal.string(encode_ident(table)).sql(dialect="duckdb")
     if constraint_where is None:
-        c_cat = exp.Literal.string(encode_ident(catalog or "")).sql(dialect="duckdb")
-        c_sch = exp.Literal.string(encode_ident(schema or "")).sql(dialect="duckdb")
-        c_tbl = exp.Literal.string(encode_ident(table)).sql(dialect="duckdb")
         constraint_where = f"database_name = {c_cat} AND schema_name = {c_sch} AND table_name = {c_tbl}"
+    if ext_where is None:
+        ext_where = f"ext_table_catalog = {c_cat} AND ext_table_schema = {c_sch} AND ext_table_name = {c_tbl}"
     cat_lit = exp.Literal.string(catalog or "").sql(dialect="duckdb")
     sch_lit = exp.Literal.string(schema or "").sql(dialect="duckdb")
     tbl_lit = exp.Literal.string(table).sql(dialect="duckdb")
@@ -503,10 +509,8 @@ SELECT
     column_name AS "name",
     CASE WHEN data_type = 'NUMBER' THEN 'NUMBER(' || numeric_precision || ',' || numeric_scale || ')'
          WHEN data_type = 'TEXT' THEN 'VARCHAR(' || coalesce(character_maximum_length,16777216)  || ')'
-         WHEN data_type = 'TIMESTAMP_NTZ' THEN 'TIMESTAMP_NTZ(9)'
-         WHEN data_type = 'TIMESTAMP_LTZ' THEN 'TIMESTAMP_LTZ(9)'
-         WHEN data_type = 'TIMESTAMP_TZ' THEN 'TIMESTAMP_TZ(9)'
-         WHEN data_type = 'TIME' THEN 'TIME(9)'
+         WHEN data_type IN ('TIMESTAMP_NTZ', 'TIMESTAMP_LTZ', 'TIMESTAMP_TZ', 'TIME') THEN
+             data_type || '(' || coalesce(e.datetime_precision, 9) || ')'
          WHEN data_type = 'BINARY' THEN 'BINARY(8388608)'
         ELSE data_type END AS "type",
     'COLUMN' AS "kind",
@@ -529,6 +533,13 @@ LEFT JOIN (
     WHERE {constraint_where}
     GROUP BY col
 ) c ON c.col = column_name
+LEFT JOIN (
+    SELECT
+        {sql_decode(ext_col)} AS col,
+        {ext_datetime_col} AS datetime_precision
+    FROM {ext_source}
+    WHERE {ext_where}
+) e ON e.col = column_name
 WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} AND table_name = {tbl_lit}
 ORDER BY ordinal_position
 """

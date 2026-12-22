@@ -128,7 +128,10 @@ def to_sf_arrow(table: pa.Table, columns: Sequence[Column]) -> pa.Table:
         if pa.types.is_timestamp(arrow_col.type):
             return timestamp_to_sf_struct(arrow_col, include_tz=col.type.kind == TypeKind.TIMESTAMP_TZ)
         if pa.types.is_time(arrow_col.type):
-            return cast(pa.ChunkedArray, pc.multiply(arrow_col.cast(pa.int64()), 1000))
+            assert isinstance(arrow_col.type, (pa.Time32Type, pa.Time64Type))
+            factor = 1_000_000_000 // _UNITS_PER_SECOND[arrow_col.type.unit]
+            as_int64 = arrow_col.cast(pa.int64())
+            return as_int64 if factor == 1 else cast(pa.ChunkedArray, pc.multiply(as_int64, factor))
         if pa.types.is_null(arrow_col.type):
             return arrow_col.cast(pa.string())
         return arrow_col
@@ -146,9 +149,16 @@ def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray, *, include_tz: bool) 
     if not isinstance(ts.type, pa.TimestampType):
         raise ValueError(f"Expected TimestampArray, got {type(ts)}")
 
-    tsa_without_us = cast(pa.Array, pc.floor_temporal(ts, unit="second"))
-    epoch = pc.divide(tsa_without_us.cast(pa.int64()), 1_000_000)
-    fraction = pc.round(pc.multiply(pc.subsecond(ts), 1_000_000_000)).cast(pa.int32())  # type: ignore
+    units_per_second = _UNITS_PER_SECOND[ts.type.unit]
+
+    # Round down to seconds (towards -infinity so pre-1970 fractions remain non-negative).
+    tsa_floored = cast(pa.Array, pc.floor_temporal(ts, unit="second"))
+    floored_int = tsa_floored.cast(pa.int64())
+    epoch = pc.divide(floored_int, units_per_second)
+
+    # Calculate fractional part as exact nanoseconds.
+    rem = cast(pa.Array, pc.subtract(ts.cast(pa.int64()), floored_int))
+    fraction = cast(pa.Array, pc.multiply(rem, 1_000_000_000 // units_per_second)).cast(pa.int32())
     mask = ts.is_null()
 
     arrays: list[Any] = [epoch, fraction]

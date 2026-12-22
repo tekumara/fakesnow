@@ -395,3 +395,36 @@ def test_read_base64_from_actual_snowflake_result() -> None:
         b"byteLength": b"4",
         b"finalType": b"T",
     }
+
+
+def test_to_sf_timestamp_units() -> None:
+    # Pre-1970 timestamp across s, ms, us, and ns Arrow units.
+    table = pa.table(
+        {
+            "TS_S": pa.array([-1191369599], type=pa.timestamp("s")),
+            "TS_MS": pa.array([-1191369598877], type=pa.timestamp("ms")),
+            "TS_US": pa.array([-1191369598876544], type=pa.timestamp("us")),
+            "TS_NS": pa.array([-1191369598876543211], type=pa.timestamp("ns")),
+        }
+    )
+    cols = columns(["TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP", "TIMESTAMP_NS"])
+    sf = to_sf_arrow(table, cols)
+
+    assert sf["TS_S"].to_pylist() == [{"epoch": -1191369599, "fraction": 0}]
+    assert sf["TS_MS"].to_pylist() == [{"epoch": -1191369599, "fraction": 123_000_000}]
+    assert sf["TS_US"].to_pylist() == [{"epoch": -1191369599, "fraction": 123_456_000}]
+    assert sf["TS_NS"].to_pylist() == [{"epoch": -1191369599, "fraction": 123_456_789}]
+
+
+def test_to_sf_time_ns() -> None:
+    table = pa.table(
+        {
+            "T_US": pa.array([86_399_999_999], type=pa.time64("us")),
+            "T_NS": pa.array([86_399_999_999_995], type=pa.time64("ns")),
+        }
+    )
+    cols = columns(["TIME", "TIME_NS"])
+    sf = to_sf_arrow(table, cols)
+
+    assert sf["T_US"].to_pylist() == [86_399_999_999_000]
+    assert sf["T_NS"].to_pylist() == [86_399_999_999_995]

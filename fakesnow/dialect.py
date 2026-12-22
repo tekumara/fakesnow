@@ -117,6 +117,8 @@ _STAR_FILTERS = ("ilike", "except_", "replace", "rename")
 _STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
 # A numeric UTC offset at the end of a timestamp literal, e.g. " +09:00", " -0700", " Z".
 _TIMESTAMP_OFFSET = re.compile(r"(\d)\s+([+-]\d{2}:?(?:\d{2})?|Z)$")
+# A fractional second with 7+ digits (nanosecond precision) in a TIME literal.
+_SUBMICROSECOND_TIME_RE = re.compile(r"\.\d{7,}")
 
 _DUCKDB_DATEADD = DuckDB.Generator.TRANSFORMS[exp.DateAdd]
 _DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
@@ -364,7 +366,24 @@ class FakesnowDuckDB(DuckDB):
             if kind in _SEMI_STRUCTURED_TYPES:
                 return "JSON"
             if kind == exp.DataType.Type.TIMESTAMPNTZ:
+                params = expression.expressions
+                if (
+                    len(params) == 1
+                    and isinstance(params[0], exp.DataTypeParam)
+                    and isinstance(params[0].this, exp.Literal)
+                    and params[0].this.this != "9"
+                ):
+                    return super().datatype_sql(exp.DataType(this=exp.DataType.Type.TIMESTAMP, expressions=params))
                 return "TIMESTAMP"
+            if kind == exp.DataType.Type.TIME and expression.expressions:
+                param = expression.expressions[0]
+                if (
+                    isinstance(param, exp.DataTypeParam)
+                    and isinstance(param.this, exp.Literal)
+                    and isinstance(param.this.this, str)
+                    and int(param.this.this) > 6
+                ):
+                    return "TIME_NS"
             if kind == exp.DataType.Type.FLOAT:
                 return "DOUBLE"
             if kind in _INTEGER_TYPES or (
@@ -452,6 +471,14 @@ class FakesnowDuckDB(DuckDB):
             return "CAST(((RANDOM() - 0.5) * 9223372036854775807) AS BIGINT)"
 
         def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
+            if (
+                expression.to.this == exp.DataType.Type.TIME
+                and not expression.to.expressions
+                and isinstance(expression.this, exp.Literal)
+                and expression.this.is_string
+                and _SUBMICROSECOND_TIME_RE.search(expression.this.this)
+            ):
+                return f"CAST({self.sql(expression, 'this')} AS TIME_NS)"
             if (
                 expression.to.this in _TIMESTAMP_WITH_OFFSET_TYPES
                 and isinstance(expression.this, exp.Literal)

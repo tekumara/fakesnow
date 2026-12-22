@@ -29,8 +29,9 @@ def columns_projection_sql(
             WHEN columns.data_type = 'VARCHAR' THEN 'TEXT'
             WHEN columns.data_type = 'DOUBLE' THEN 'FLOAT'
             WHEN columns.data_type = 'BLOB' THEN 'BINARY'
-            WHEN columns.data_type = 'TIMESTAMP' THEN 'TIMESTAMP_NTZ'
+            WHEN columns.data_type IN ('TIMESTAMP', 'TIMESTAMP_S', 'TIMESTAMP_MS', 'TIMESTAMP_NS') THEN 'TIMESTAMP_NTZ'
             WHEN columns.data_type = 'TIMESTAMP WITH TIME ZONE' THEN 'TIMESTAMP_LTZ'
+            WHEN columns.data_type IN ('TIME', 'TIME_NS') THEN 'TIME'
             WHEN columns.data_type = 'JSON' THEN 'VARIANT'
             ELSE columns.data_type
         END
@@ -233,6 +234,7 @@ create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
     ext_column_name varchar,
     ext_character_maximum_length integer,
     ext_character_octet_length integer,
+    ext_datetime_precision integer,
     ext_data_type varchar,
     PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
 );
@@ -414,7 +416,8 @@ SELECT
             '{{"type":"TEXT","length":' || coalesce(character_maximum_length,16777216) || ',"byteLength":' ||
             coalesce(character_octet_length, 67108864) || ',"nullable":' || nullable || ',"fixed":false}}'
         WHEN data_type in ('TIMESTAMP_NTZ','TIMESTAMP_LTZ','TIMESTAMP_TZ','TIME') THEN
-            '{{"type":"' || data_type || '","precision":0,"scale":9,"nullable":' || nullable || '}}'
+            '{{"type":"' || data_type || '","precision":0,"scale":' ||
+            coalesce(datetime_precision, 9) || ',"nullable":' || nullable || '}}'
         WHEN data_type = 'FLOAT' THEN '{{"type":"REAL","nullable":' || nullable || '}}'
         WHEN data_type = 'BINARY' THEN
             '{{"type":"BINARY","length":8388608,"byteLength":8388608,"nullable":' || nullable || ',"fixed":true}}'
@@ -429,8 +432,16 @@ SELECT
     '' as "autoincrement",
     NULL as "schema_evolution_record"
 FROM (
-    SELECT *, CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable
-    FROM _fs_global._fs_information_schema._fs_columns
+    SELECT
+        cols.*,
+        CASE WHEN cols.is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable,
+        ext.ext_datetime_precision AS datetime_precision
+    FROM _fs_global._fs_information_schema._fs_columns cols
+    LEFT JOIN _fs_global._fs_information_schema._fs_columns_ext ext
+      ON {sql_decode("ext.ext_table_catalog")} = cols.table_catalog
+     AND {sql_decode("ext.ext_table_schema")} = cols.table_schema
+     AND {sql_decode("ext.ext_table_name")} = cols.table_name
+     AND {sql_decode("ext.ext_column_name")} = cols.column_name
 )
 ORDER BY table_catalog, table_schema, table_name, ordinal_position;
 

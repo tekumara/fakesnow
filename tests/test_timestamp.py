@@ -606,3 +606,17 @@ def test_alter_column_rejects_incompatible_type_change(
     assert _col_types(cur.description) == [("C", src_code)]
     cur.execute("describe table t_alter_type")
     assert [(r[0], r[1]) for r in cur.fetchall()] == [("C", src_fmt)]
+
+
+def test_timestamp_s_and_ms_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_ts_prec (ts0 timestamp(0), ts3 timestamp(3))")
+    cur.execute("insert into t_ts_prec values (timestamp '1932-04-01 00:00:01', timestamp '1932-04-01 00:00:01.123')")
+    assert cur.execute("select ts0, ts3 from t_ts_prec").fetchall() == [
+        (datetime.datetime(1932, 4, 1, 0, 0, 1), datetime.datetime(1932, 4, 1, 0, 0, 1, 123000))
+    ]
+
+
+def test_time_nanosecond_precision(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_time_ns (t9 time(9))")
+    cur.execute("insert into t_time_ns values (time '23:59:59.999999995')")
+    assert cur.execute("select cast(t9 as varchar) from t_time_ns").fetchall() == [("23:59:59.999999995",)]

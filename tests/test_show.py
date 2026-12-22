@@ -117,6 +117,21 @@ def test_show_columns_not_null(dcur: snowflake.connector.cursor.DictCursor):
     assert rows["OPT"]["data_type"] == '{"type":"TEXT","length":10,"byteLength":40,"nullable":true,"fixed":false}'
 
 
+def test_show_columns_temporal_scale(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute(
+        "create table t_temporal "
+        "(t0 time(0), ts3 timestamp_ntz(3), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6), ts_default timestamp)"
+    )
+    dcur.execute("show columns in table t_temporal")
+    rows = {row["column_name"]: row for row in dcur.fetchall()}
+
+    assert rows["T0"]["data_type"] == '{"type":"TIME","precision":0,"scale":0,"nullable":true}'
+    assert rows["TS3"]["data_type"] == '{"type":"TIMESTAMP_NTZ","precision":0,"scale":3,"nullable":true}'
+    assert rows["LTZ3"]["data_type"] == '{"type":"TIMESTAMP_LTZ","precision":0,"scale":3,"nullable":true}'
+    assert rows["TZ6"]["data_type"] == '{"type":"TIMESTAMP_TZ","precision":0,"scale":6,"nullable":true}'
+    assert rows["TS_DEFAULT"]["data_type"] == '{"type":"TIMESTAMP_NTZ","precision":0,"scale":9,"nullable":true}'
+
+
 def test_show_tables_comment(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("create table t_comment (a int) comment = 'initial comment'")
     dcur.execute("show tables like 't_comment'")
