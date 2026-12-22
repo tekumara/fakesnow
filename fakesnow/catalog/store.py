@@ -15,9 +15,9 @@ from sqlglot import exp
 
 from fakesnow.backend import decode_ident, encode_ident, sql_decode
 from fakesnow.catalog.views import columns_projection_sql, tables_projection_sql
-from fakesnow.dialect import FakesnowDuckDB
+from fakesnow.dialect import FakesnowDuckDB, ident_logical
 from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.types import normalize_ident
+from fakesnow.types import TypeKind, normalize_ident
 
 TEMP_CATALOG = "temp"
 TEMP_SCHEMA = "main"
@@ -180,6 +180,15 @@ JOIN duckdb_tables() t
 JOIN duckdb_schemas() s
   ON s.oid = r.owner_schema_oid;
 """
+
+
+@dataclass(frozen=True)
+class ColumnMeta:
+    """DuckDB-erased Snowflake column metadata stored in _fs_columns_ext / _fs_temp_columns_ext."""
+
+    column: str
+    char_max_length: int | None = None
+    data_type: TypeKind | None = None
 
 
 class DeclaredConstraint(NamedTuple):
@@ -479,21 +488,21 @@ class TableMetadataStore:
                 enc_key,
             )
 
-    def _column_ext_target(self, target: ResolvedTable) -> tuple[str, str, str, str, list[str]]:
+    def _column_ext_target(self, target: ResolvedTable) -> tuple[str, str, str, list[str], str]:
         if isinstance(target, TempTable):
             return (
                 f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}",
-                "column_name",
-                "data_type",
+                "temp_id",
                 "temp_id = ?",
                 [target.temp_id],
+                "",
             )
         return (
             "_fs_global._fs_information_schema._fs_columns_ext",
-            "ext_column_name",
-            "ext_data_type",
+            "ext_table_catalog, ext_table_schema, ext_table_name",
             "ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?",
             [*_enc_key(target.database, target.schema, target.table)],
+            "ext_",
         )
 
     def relation_columns(self, target: ResolvedTable) -> set[str]:
@@ -508,10 +517,6 @@ class TableMetadataStore:
             key,
         ).fetchall()
         return {decode_ident(str(col)) for (col,) in rows}
-
-    def delete_permanent_column_ext(self, target: PermanentTable) -> None:
-        table_sql, _, _, where_sql, key_params = self._column_ext_target(target)
-        self._duck_conn.execute(f"DELETE FROM {table_sql} WHERE {where_sql}", key_params)
 
     def rename_permanent_table_meta(self, old: PermanentTable, new: PermanentTable) -> None:
         self.delete_permanent_table_meta(new)
@@ -608,137 +613,133 @@ class TableMetadataStore:
         if touch_last_altered and isinstance(target, TempTable):
             self.touch_temp_last_altered(target.temp_id)
 
-    def write_text_lengths(self, target: ResolvedTable, lengths: Sequence[tuple[str, int]]) -> None:
-        if isinstance(target, TempTable):
-            self._duck_conn.executemany(
-                f"""
-                INSERT INTO {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
-                    (temp_id, column_name, character_maximum_length, character_octet_length)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (temp_id, column_name)
-                DO UPDATE SET
-                    character_maximum_length = excluded.character_maximum_length,
-                    character_octet_length = excluded.character_octet_length
-                """,
-                [
-                    (target.temp_id, encode_ident(col_name), size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
-                    for col_name, size in lengths
-                ],
-            )
+    def write_column_meta(self, target: ResolvedTable, metas: Sequence[ColumnMeta]) -> None:
+        """Upsert erased Snowflake column metadata, deleting rows whose attributes all clear to None."""
+        if not metas:
             return
-
-        enc_db, enc_schema, enc_table = _enc_key(target.database, target.schema, target.table)
+        to_delete = [m.column for m in metas if m.char_max_length is None and m.data_type is None]
+        if to_delete:
+            self.delete_column_meta(target, to_delete)
+        to_upsert = [m for m in metas if m.char_max_length is not None or m.data_type is not None]
+        if not to_upsert:
+            return
+        if isinstance(target, TempTable):
+            self.ensure_initialized()
+        table_sql, key_cols, _, key_params, p = self._column_ext_target(target)
+        placeholders = ", ".join(["?"] * (len(key_params) + 4))
         self._duck_conn.executemany(
-            """
-            INSERT INTO _fs_global._fs_information_schema._fs_columns_ext
-                (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name,
-                 ext_character_maximum_length, ext_character_octet_length)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT (ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
-            DO UPDATE SET
-                ext_character_maximum_length = excluded.ext_character_maximum_length,
-                ext_character_octet_length = excluded.ext_character_octet_length
-            """,
+            f"INSERT INTO {table_sql} ({key_cols}, {p}column_name, {p}character_maximum_length, "
+            f"{p}character_octet_length, {p}data_type) VALUES ({placeholders}) "
+            f"ON CONFLICT ({key_cols}, {p}column_name) DO UPDATE SET "
+            f"{p}character_maximum_length = excluded.{p}character_maximum_length, "
+            f"{p}character_octet_length = excluded.{p}character_octet_length, "
+            f"{p}data_type = excluded.{p}data_type",
             [
-                (enc_db, enc_schema, enc_table, encode_ident(col_name), size, min(size * 4, MAX_VARCHAR_OCTET_LENGTH))
-                for col_name, size in lengths
+                (
+                    *key_params,
+                    encode_ident(m.column),
+                    m.char_max_length,
+                    min(m.char_max_length * 4, MAX_VARCHAR_OCTET_LENGTH) if m.char_max_length is not None else None,
+                    m.data_type.value.upper() if m.data_type is not None else None,
+                )
+                for m in to_upsert
             ],
         )
 
-    def read_text_lengths(self, src: ResolvedTable) -> list[tuple[str, int]]:
-        if isinstance(src, TempTable):
+    def read_column_meta(self, src: ResolvedTable) -> list[ColumnMeta]:
+        """Read all stored ColumnMeta rows for a resolved relation."""
+        if isinstance(src, TempTable) and not self._initialized:
+            return []
+        table_sql, _, where_sql, key_params, p = self._column_ext_target(src)
+        rows = self._duck_conn.execute(
+            f"SELECT {p}column_name, {p}character_maximum_length, {p}data_type FROM {table_sql} WHERE {where_sql}",
+            key_params,
+        ).fetchall()
+        return [
+            ColumnMeta(
+                column=decode_ident(str(col)),
+                char_max_length=int(length) if length is not None else None,
+                data_type=TypeKind(str(dt).lower()) if dt is not None else None,
+            )
+            for col, length, dt in rows
+        ]
+
+    def relation_type_overrides(self, duck_catalog: str, duck_schema: str, duck_table: str) -> dict[str, TypeKind]:
+        """Return logical {column_name: TypeKind} overrides for a DuckDB physical table/view reference."""
+        if duck_catalog == TEMP_CATALOG and duck_schema == TEMP_SCHEMA and duck_table.startswith(TEMP_TABLE_PREFIX):
+            if not self._initialized:
+                return {}
             rows = self._duck_conn.execute(
                 f"""
-                SELECT column_name, character_maximum_length
-                FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}
-                WHERE temp_id = ? AND character_maximum_length IS NOT NULL
+                SELECT ext.column_name, ext.data_type
+                FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} ext
+                JOIN {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
+                  ON r.temp_id = ext.temp_id
+                WHERE r.physical_name = ? AND ext.data_type IS NOT NULL
                 """,
-                [src.temp_id],
+                [duck_table],
             ).fetchall()
         else:
             rows = self._duck_conn.execute(
                 """
-                SELECT ext_column_name, ext_character_maximum_length
+                SELECT ext_column_name, ext_data_type
                 FROM _fs_global._fs_information_schema._fs_columns_ext
-                WHERE ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?
-                  AND ext_character_maximum_length IS NOT NULL
+                WHERE upper(ext_table_catalog) = upper(?)
+                  AND upper(ext_table_schema) = upper(?)
+                  AND ext_table_name = ?
+                  AND ext_data_type IS NOT NULL
                 """,
-                [*_enc_key(src.database, src.schema, src.table)],
+                [duck_catalog, duck_schema, duck_table],
             ).fetchall()
+        return {decode_ident(str(col)): TypeKind(str(dt).lower()) for col, dt in rows}
 
-        return [(decode_ident(str(col)), int(size)) for col, size in rows]
-
-    def write_column_types(self, target: ResolvedTable, column_types: Sequence[tuple[str, str | None]]) -> None:
-        if not column_types:
-            return
-        if isinstance(target, TempTable):
-            self.ensure_initialized()
-        table_sql, col_col, type_col, _, key_params = self._column_ext_target(target)
-        key_cols = "temp_id" if isinstance(target, TempTable) else "ext_table_catalog, ext_table_schema, ext_table_name"
-        placeholders = ", ".join(["?"] * (len(key_params) + 2))
-        self._duck_conn.executemany(
-            f"INSERT INTO {table_sql} ({key_cols}, {col_col}, {type_col}) VALUES ({placeholders}) "
-            f"ON CONFLICT ({key_cols}, {col_col}) DO UPDATE SET {type_col} = excluded.{type_col}",
-            [(*key_params, encode_ident(col_name), data_type) for col_name, data_type in column_types],
-        )
-
-    def read_column_types(self, src: ResolvedTable) -> list[tuple[str, str]]:
-        if isinstance(src, TempTable) and not self._initialized:
-            return []
-        table_sql, col_col, type_col, where_sql, key_params = self._column_ext_target(src)
-        rows = self._duck_conn.execute(
-            f"SELECT {col_col}, {type_col} FROM {table_sql} WHERE {where_sql} AND {type_col} IS NOT NULL",
-            key_params,
-        ).fetchall()
-        return [(decode_ident(str(col)), str(data_type)) for col, data_type in rows]
-
-    def lookup_tz_columns(self, catalog: str, schema: str, table: str) -> set[str]:
-        """Return DuckDB-encoded column names recorded as TIMESTAMP_TZ for a DuckDB table reference."""
-        if catalog == TEMP_CATALOG and schema == TEMP_SCHEMA and table.startswith(TEMP_TABLE_PREFIX):
-            if not self._initialized:
-                return set()
-            rows = self._duck_conn.execute(
-                f"""
-                SELECT ext.column_name
-                FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} ext
-                JOIN {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
-                  ON r.temp_id = ext.temp_id
-                WHERE r.physical_name = ? AND ext.data_type = 'TIMESTAMP_TZ'
-                """,
-                [table],
-            ).fetchall()
-            return {str(col) for (col,) in rows}
+    def view_tz_columns(
+        self,
+        table: exp.Table,
+        current_database: str | None,
+        current_schema: str | None,
+    ) -> dict[str, bool]:
+        """If a bound Table is a user view with TIMESTAMPTZ columns, return {logical_col: is_tz}."""
+        if table.catalog == TEMP_CATALOG and table.db == TEMP_SCHEMA and table.name.startswith(TEMP_TABLE_PREFIX):
+            key = (TEMP_CATALOG, TEMP_SCHEMA, table.name)
+        else:
+            logical_name = ident_logical(table.this)
+            logical_db = ident_logical(table.args.get("catalog")) or current_database
+            logical_schema = ident_logical(table.args.get("db")) or current_schema
+            if not (logical_db and logical_schema and logical_name) or logical_schema == "_FS_INFORMATION_SCHEMA":
+                return {}
+            key = _enc_key(logical_db, logical_schema, logical_name)
 
         rows = self._duck_conn.execute(
-            """
-            SELECT ext_column_name
-            FROM _fs_global._fs_information_schema._fs_columns_ext
-            WHERE upper(ext_table_catalog) = upper(?)
-              AND upper(ext_table_schema) = upper(?)
-              AND ext_table_name = ?
-              AND ext_data_type = 'TIMESTAMP_TZ'
-            """,
-            [catalog, schema, table],
+            "SELECT c.column_name, v.database_name, v.schema_name, v.view_name FROM duckdb_views() v "
+            "JOIN duckdb_columns() c ON c.database_name = v.database_name "
+            " AND c.schema_name = v.schema_name AND c.table_name = v.view_name "
+            "WHERE upper(v.database_name) = upper(?) AND upper(v.schema_name) = upper(?) "
+            " AND v.view_name = ? AND c.data_type = 'TIMESTAMP WITH TIME ZONE'",
+            [*key],
         ).fetchall()
-        return {str(col) for (col,) in rows}
+        if not rows:
+            return {}
+        overrides = self.relation_type_overrides(str(rows[0][1]), str(rows[0][2]), str(rows[0][3]))
+        return {(col := decode_ident(str(row[0]))): overrides.get(col) == TypeKind.TIMESTAMP_TZ for row in rows}
 
-    def rename_column_ext(self, target: ResolvedTable, old_column: str, new_column: str) -> None:
+    def rename_column_meta(self, target: ResolvedTable, old_column: str, new_column: str) -> None:
         if old_column == new_column or (isinstance(target, TempTable) and not self._initialized):
             return
-        table_sql, col_col, _, where_sql, key_params = self._column_ext_target(target)
+        table_sql, _, where_sql, key_params, p = self._column_ext_target(target)
         self._duck_conn.execute(
-            f"UPDATE {table_sql} SET {col_col} = ? WHERE {where_sql} AND {col_col} = ?",
+            f"UPDATE {table_sql} SET {p}column_name = ? WHERE {where_sql} AND {p}column_name = ?",
             [encode_ident(new_column), *key_params, encode_ident(old_column)],
         )
 
-    def delete_column_ext_columns(self, target: ResolvedTable, columns: Sequence[str]) -> None:
+    def delete_column_meta(self, target: ResolvedTable, columns: Sequence[str]) -> None:
         if not columns or (isinstance(target, TempTable) and not self._initialized):
             return
         enc_cols = [encode_ident(c) for c in columns]
         placeholders = ", ".join(["?"] * len(enc_cols))
-        table_sql, col_col, _, where_sql, key_params = self._column_ext_target(target)
+        table_sql, _, where_sql, key_params, p = self._column_ext_target(target)
         self._duck_conn.execute(
-            f"DELETE FROM {table_sql} WHERE {where_sql} AND {col_col} IN ({placeholders})",
+            f"DELETE FROM {table_sql} WHERE {where_sql} AND {p}column_name IN ({placeholders})",
             [*key_params, *enc_cols],
         )
 

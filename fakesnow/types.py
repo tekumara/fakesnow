@@ -64,8 +64,6 @@ _DUCKDB_TO_KIND: dict[str, TypeKind] = {
     "JSON": TypeKind.VARIANT,
     "TIME": TypeKind.TIME,
     "TIMESTAMP WITH TIME ZONE": TypeKind.TIMESTAMP_LTZ,
-    "TIMESTAMP_LTZ": TypeKind.TIMESTAMP_LTZ,
-    "TIMESTAMP_TZ": TypeKind.TIMESTAMP_TZ,
     "TIMESTAMP_NS": TypeKind.TIMESTAMP_NTZ,
     "TIMESTAMP": TypeKind.TIMESTAMP_NTZ,
     "UBIGINT": TypeKind.FIXED,

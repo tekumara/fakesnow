@@ -138,7 +138,7 @@ def to_sf_arrow(table: pa.Table, columns: Sequence[Column]) -> pa.Table:
     return pa.Table.from_arrays(arrays, schema=to_sf_schema(schema, columns))
 
 
-def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray, *, include_tz: bool | None = None) -> pa.Array:
+def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray, *, include_tz: bool) -> pa.Array:
     """Convert a PyArrow timestamp array to Snowflake's {epoch, fraction[, timezone]} struct."""
     if isinstance(ts, pa.ChunkedArray):
         ts = ts.combine_chunks()
@@ -156,7 +156,7 @@ def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray, *, include_tz: bool |
         pa.field("epoch", nullable=False, type=pa.int64()),
         pa.field("fraction", nullable=False, type=pa.int32()),
     ]
-    if ts.type.tz if include_tz is None else include_tz:
+    if include_tz:
         assert ts.type.tz == "UTC", f"Timezone {ts.type.tz} not yet supported"
         arrays.append(pa.array([1440] * len(ts), type=pa.int32()))
         fields.append(pa.field("timezone", nullable=False, type=pa.int32()))

@@ -7,7 +7,8 @@ import re
 import sys
 import uuid
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -18,12 +19,12 @@ import snowflake.connector.errors
 from sqlglot import Expr, exp
 from sqlglot.errors import ParseError, TokenError
 
-from fakesnow.backend import DuckDBInstance, DuckDBSession, decode_ident, describe_rows_to_columns, translate_errors
-from fakesnow.catalog import Catalog, ResolvedTable, global_init_sql
+from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns, translate_errors
+from fakesnow.catalog import Catalog, global_init_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import FakesnowDuckDB, parse_one, statement_type_of, syntax_error
 from fakesnow.lowering import expand_create_table_as, lower_ast
-from fakesnow.plan_types import TIMESTAMP_TZ, TIMESTAMPTZ_DUCKDB, infer_query_is_tz, mark_tz_casts, resolve_tz_columns
+from fakesnow.plan_types import refine_columns
 from fakesnow.planner import (
     CopyIntoPlan,
     CreateDatabasePlan,
@@ -168,7 +169,6 @@ class Session:
         self.variables: dict[str, Expr] = {}
         self.catalog = Catalog(duck.raw)
         self.results_cache = results_cache
-        self._cache_results = True
         self.storage = storage
         self._autocommit = autocommit
         self._in_transaction = False
@@ -239,19 +239,57 @@ class Session:
             self._duck.raw.begin()
             self._in_transaction = True
 
+    def _plan(self, expression: Expr, params: Sequence[Any] | dict[Any, Any] | None = None) -> Plan:
+        return plan_statement(
+            expression,
+            current_database=self._database,
+            current_schema=self._schema,
+            database_set=self.database_set,
+            schema_set=self.schema_set,
+            variables=self.variables,
+            params=params,
+        )
+
+    def _lookup_result_scan(self, sfqid: str) -> QueryResult:
+        if (source := self.results_cache.get(sfqid)) is None:
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"Statement {sfqid} not found", errno=709, sqlstate="02000"
+            )
+        if source.is_put:
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"Result for query {sfqid} has expired", errno=710, sqlstate="02000"
+            )
+        return source
+
     def _describe_columns(
-        self, command: str, params: Sequence[Any] | dict[Any, Any] | None = None
+        self, expression: Expr, params: Sequence[Any] | dict[Any, Any] | None = None
     ) -> tuple[str, tuple[Column, ...]]:
-        """Execute an internal DESCRIBE without inserting it into the shared results cache."""
-        prev = self._cache_results
-        self._cache_results = False
-        try:
-            res = self.execute(f"DESCRIBE {command}", params)
-        finally:
-            self._cache_results = prev
-        assert isinstance(res, QueryResult)
-        rows = list(zip(*(col.to_pylist() for col in res.table.columns), strict=True))
-        return res.sfqid, describe_rows_to_columns(rows)
+        """Describe a parsed query's output columns via DuckDB DESCRIBE without executing or caching it."""
+        with _translate_plan_errors():
+            plan = self._plan(expression, params)
+            if isinstance(plan, ResultScanPlan):
+                return str(uuid.uuid4()), self._lookup_result_scan(plan.sfqid).columns
+            if not (isinstance(plan, SqlPlan) and plan.steps):
+                raise NotImplementedError(expression.sql(dialect="snowflake"))
+
+            transformed = lower_ast(plan.steps[-1].expression, current_schema=self._schema)
+            bound = self.catalog.prepare(transformed, self._database, self._schema)
+            sql = bound.expression.sql(dialect=FakesnowDuckDB)
+            if not sql:
+                raise NotImplementedError(bound.expression.sql(dialect="snowflake"))
+            step_params = plan.params if bound.expression.find(exp.Placeholder) else None
+            mat = self._duck.execute_relation(f"DESCRIBE {sql}", step_params, transformed=bound.expression)
+            assert mat is not None
+            rows = list(zip(*(col.to_pylist() for col in mat[0].columns), strict=True))
+            cols = refine_columns(
+                self._duck.raw,
+                self.catalog,
+                bound.expression,
+                describe_rows_to_columns(rows),
+                current_database=self._database,
+                current_schema=self._schema,
+            )
+            return str(uuid.uuid4()), cols
 
     def describe(self, command: str) -> DescribeResult:
         """Describe a statement without executing it when possible (Snowflake describeOnly)."""
@@ -266,10 +304,8 @@ class Session:
             sfqid = str(uuid.uuid4())
             cols = tuple(Column(f"number of rows {op}", SnowflakeType.fixed()) for op in merge_operations(expression))
         elif isinstance(expression, exp.Select):
-            describe = expression.transform(lambda e: exp.Null() if isinstance(e, exp.Placeholder) else e).sql(
-                dialect="snowflake"
-            )
-            sfqid, cols = self._describe_columns(describe)
+            describe_expr = expression.transform(lambda e: exp.Null() if isinstance(e, exp.Placeholder) else e)
+            sfqid, cols = self._describe_columns(describe_expr)
 
         return DescribeResult(
             sfqid=sfqid,
@@ -283,7 +319,7 @@ class Session:
         self, command: str, params: Sequence[Any] | dict[Any, Any] | None = None
     ) -> tuple[str, tuple[Column, ...]]:
         """Describe a query's result columns via DESCRIBE (DB-API cursor.describe)."""
-        return self._describe_columns(command, params)
+        return self._describe_columns(parse_one(command), params)
 
     def execute(
         self,
@@ -311,22 +347,8 @@ class Session:
         params: Sequence[Any] | dict[Any, Any] | None = None,
     ) -> QueryResult | UploadSpec:
         """Plan and execute an already-parsed Snowflake AST."""
-        try:
-            plan = plan_statement(
-                expression,
-                current_database=self._database,
-                current_schema=self._schema,
-                database_set=self.database_set,
-                schema_set=self.schema_set,
-                variables=self.variables,
-                params=params,
-            )
-            return self._execute_plan(plan)
-        except ParseError as e:
-            raise syntax_error(e) from None
-        except NotImplementedError as e:
-            msg = f"{e} not implemented. Please raise an issue via https://github.com/tekumara/fakesnow/issues/new"
-            raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=9999, sqlstate="99999") from e
+        with _translate_plan_errors():
+            return self._execute_plan(self._plan(expression, params))
 
     def _try_batch_insert(
         self,
@@ -464,8 +486,7 @@ class Session:
             self._duck.raw.unregister(df_view)
 
     def _cache(self, result: QueryResult) -> QueryResult:
-        if self._cache_results:
-            self.results_cache[result.sfqid] = result
+        self.results_cache[result.sfqid] = result
         return result
 
     def _cache_table(
@@ -491,14 +512,7 @@ class Session:
                 return self._cache(QueryResult.status(message, statement_type=stmt_type))
 
             case ResultScanPlan(sfqid=sfqid):
-                if (source := self.results_cache.get(sfqid)) is None:
-                    raise snowflake.connector.errors.ProgrammingError(
-                        msg=f"Statement {sfqid} not found", errno=709, sqlstate="02000"
-                    )
-                if source.is_put:
-                    raise snowflake.connector.errors.ProgrammingError(
-                        msg=f"Result for query {sfqid} has expired", errno=710, sqlstate="02000"
-                    )
+                source = self._lookup_result_scan(sfqid)
                 return self._cache_table((source.table, source.columns), StatementType.SELECT)
 
             case SetVariablePlan(name=name, value=value):
@@ -682,14 +696,6 @@ class Session:
             return self._duck.describe_column_names(desc_sql, desc_params, transformed=bound.expression)
 
         transformed = expand_create_table_as(bound.expression, _describe_select_columns)
-        if (
-            isinstance(transformed, exp.Create)
-            and str(transformed.args.get("kind") or "").upper() == "VIEW"
-            and isinstance(transformed.expression, Expr)
-        ):
-            # Mark explicit TIMESTAMP_LTZ/TZ casts inside stored views so DuckDB's expanded plan
-            # preserves them when queried; regular SELECTs stay unmarked at runtime.
-            transformed.set("expression", transformed.expression.transform(mark_tz_casts, copy=False))
         sql = transformed.sql(dialect=FakesnowDuckDB)
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))
@@ -699,25 +705,9 @@ class Session:
         if step.is_dml:
             self._begin_implicit_tx_if_needed()
 
-        # Infer CTAS/CREATE VIEW column types before executing DDL so self-referential
-        # CREATE OR REPLACE [TEMP] TABLE t AS SELECT ... FROM t still sees the prior relation and metadata.
-        inferred_is_tz = (
-            infer_query_is_tz(self._duck.raw, self.catalog, transformed.expression)
-            if (
-                bound.infer_column_types
-                and bound.target is not None
-                and isinstance(transformed, exp.Create)
-                and isinstance(transformed.expression, Expr)
-            )
-            else None
-        )
-
         step_params = params if transformed.find(exp.Placeholder) else None
         mat = self._duck.execute_relation(sql, step_params, transformed=transformed)
         bound.commit(in_transaction=self._in_transaction)
-
-        if inferred_is_tz is not None and bound.target is not None:
-            self._record_inferred_column_types(bound.target, inferred_is_tz)
 
         if step.switch_to_schema is not None:
             db, sc = step.switch_to_schema
@@ -775,42 +765,28 @@ class Session:
             mat = self._duck.execute_relation(self.catalog.describe_sql(bound, self._database, self._schema))
         elif mat is not None:
             table, cols = mat
-            if isinstance(transformed, exp.Describe) and isinstance(transformed.this, Expr):
-                table = self._resolve_describe_tz_types(table, transformed.this)
-            else:
-                cols = resolve_tz_columns(self._duck.raw, self.catalog, transformed, cols)
+            cols = refine_columns(
+                self._duck.raw,
+                self.catalog,
+                transformed,
+                cols,
+                current_database=self._database,
+                current_schema=self._schema,
+            )
             mat = (table, cols)
 
         return self._cache_table(mat, statement_type)
 
-    def _record_inferred_column_types(self, target: ResolvedTable, inferred_is_tz: list[bool]) -> None:
-        """Persist inferred TIMESTAMP_TZ column types for CTAS and CREATE VIEW."""
-        if not any(inferred_is_tz):
-            return
-        described = self._duck.raw.execute(f"DESCRIBE {target.duckdb_table_sql()}").fetchall()
-        if len(inferred_is_tz) != len(described):
-            return
-        pairs: list[tuple[str, str | None]] = [
-            (decode_ident(str(name)), TIMESTAMP_TZ)
-            for (name, col_type, *_rest), is_tz in zip(described, inferred_is_tz, strict=True)
-            if col_type == TIMESTAMPTZ_DUCKDB and is_tz
-        ]
-        if pairs:
-            self.catalog.write_column_types(target, pairs)
 
-    def _resolve_describe_tz_types(self, table: pa.Table, inner_expr: Expr) -> pa.Table:
-        """Refine TIMESTAMP WITH TIME ZONE entries in DuckDB DESCRIBE <query> results to TIMESTAMP_TZ."""
-        types = table.column(1).to_pylist()
-        if TIMESTAMPTZ_DUCKDB not in types:
-            return table
-        inferred = infer_query_is_tz(self._duck.raw, self.catalog, inner_expr)
-        if inferred is None or len(inferred) != len(types):
-            return table
-        refined = [
-            TIMESTAMP_TZ if (col_type == TIMESTAMPTZ_DUCKDB and is_tz) else col_type
-            for col_type, is_tz in zip(types, inferred, strict=True)
-        ]
-        return table.set_column(1, table.schema.field(1), pa.array(refined, type=table.schema.field(1).type))
+@contextmanager
+def _translate_plan_errors() -> Generator[None]:
+    try:
+        yield
+    except ParseError as e:
+        raise syntax_error(e) from None
+    except NotImplementedError as e:
+        msg = f"{e} not implemented. Please raise an issue via https://github.com/tekumara/fakesnow/issues/new"
+        raise snowflake.connector.errors.ProgrammingError(msg=msg, errno=9999, sqlstate="99999") from e
 
 
 def _affected_count(mat: tuple[pa.Table, tuple[Column, ...]] | None) -> int:

@@ -8,7 +8,7 @@ import pyarrow as pa
 import pytz
 
 from fakesnow.backend import describe_rows_to_columns
-from fakesnow.types import Column
+from fakesnow.types import Column, SnowflakeType, TypeKind
 from fakesnow.wire.codec import (
     timestamp_to_sf_struct,
     to_arrow_ipc,
@@ -91,7 +91,7 @@ def test_timestamp_to_sf_struct():
     # this is what duckdb returns
     timestamp_array = pa.array([timestamp], type=pa.timestamp("us", tz="UTC"))
 
-    result = timestamp_to_sf_struct(timestamp_array)
+    result = timestamp_to_sf_struct(timestamp_array, include_tz=True)
 
     assert result == pa.StructArray.from_arrays(
         arrays=[
@@ -110,7 +110,7 @@ def test_timestamp_to_sf_struct():
     # this is what duckdb returns
     timestamp_array = pa.array([timestamp], type=pa.timestamp("us"))
 
-    result = timestamp_to_sf_struct(timestamp_array)
+    result = timestamp_to_sf_struct(timestamp_array, include_tz=False)
 
     assert result == pa.StructArray.from_arrays(
         arrays=[
@@ -133,7 +133,7 @@ def test_timestamp_to_sf_struct_rounded() -> None:
     timestamp_array = pa.array([timestamp], type=pa.timestamp("us"))
 
     # This should not raise ArrowInvalid
-    result = timestamp_to_sf_struct(timestamp_array)
+    result = timestamp_to_sf_struct(timestamp_array, include_tz=False)
 
     assert result[0]["fraction"].as_py() == 7843000
 
@@ -146,7 +146,11 @@ def test_to_sf_timestamp_ltz_uses_two_field_struct() -> None:
             "Z": pa.array([ts], type=pa.timestamp("us", tz="UTC")),
         }
     )
-    result = to_sf_arrow(table, columns(["TIMESTAMP_LTZ", "TIMESTAMP_TZ"]))
+    sf_cols = (
+        Column("L", SnowflakeType(TypeKind.TIMESTAMP_LTZ, precision=0, scale=9)),
+        Column("Z", SnowflakeType(TypeKind.TIMESTAMP_TZ, precision=0, scale=9)),
+    )
+    result = to_sf_arrow(table, sf_cols)
 
     ltz_field = result.schema.field("L")
     assert ltz_field.type == pa.struct(

@@ -426,3 +426,65 @@ def test_timestamp_ltz_cte_and_result_scan(cur: snowflake.connector.cursor.Snowf
     assert sfqid
     cur.execute(f"select * from table(result_scan('{sfqid}'))")
     assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+
+
+def test_view_with_tz_cast_has_clean_definition(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create view v_tz_cast as select '2026-10-26 01:02:03'::timestamp_tz as ts")
+    cur.execute("select view_definition from information_schema.views where table_name = 'V_TZ_CAST'")
+    (view_def,) = cur.fetchall()[0]
+    assert "_fs_tz" not in view_def.lower()
+    assert "__fs_tz__" not in view_def.lower()
+
+    cur.execute("select * from v_tz_cast")
+    assert _col_types(cur.description) == [("TS", 7)]
+
+
+def test_timestamp_tz_permanent_table_self_replace(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t_self_perm (l timestamp_ltz, z timestamp_tz)")
+    cur.execute("create or replace table t_self_perm as select * from t_self_perm")
+    cur.execute("select * from t_self_perm")
+    assert _col_types(cur.description) == [("L", 6), ("Z", 7)]
+    cur.execute("describe table t_self_perm")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [("L", "TIMESTAMP_LTZ(9)"), ("Z", "TIMESTAMP_TZ(9)")]
+
+
+def test_view_downcast_preserves_ltz(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t_down (z timestamp_tz)")
+    cur.execute("create view v_down as select z::timestamp_ltz as l from t_down")
+    cur.execute("select * from v_down")
+    assert _col_types(cur.description) == [("L", 6)]
+    cur.execute("describe view v_down")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [("L", "TIMESTAMP_LTZ(9)")]
+
+
+@pytest.mark.xfail(
+    raises=pytest.fail.Exception,
+    reason="fakesnow does not yet reject incompatible ALTER COLUMN SET DATA TYPE changes (Snowflake error 002108)",
+)
+@pytest.mark.parametrize(
+    ("src_sql", "dst_sql", "src_fmt", "dst_fmt", "src_code"),
+    [
+        ("timestamp_tz", "timestamp_ltz", "TIMESTAMP_TZ(9)", "TIMESTAMP_LTZ(9)", 7),
+        ("timestamp_tz", "varchar(20)", "TIMESTAMP_TZ(9)", "VARCHAR(20)", 7),
+        ("varchar(20)", "timestamp_tz", "VARCHAR(20)", "TIMESTAMP_TZ(9)", 2),
+    ],
+)
+def test_alter_column_rejects_incompatible_type_change(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    src_sql: str,
+    dst_sql: str,
+    src_fmt: str,
+    dst_fmt: str,
+    src_code: int,
+):
+    cur.execute(f"create table t_alter_type (c {src_sql})")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_info:
+        cur.execute(f"alter table t_alter_type alter column c set data type {dst_sql}")
+    assert exc_info.value.errno == 2108
+    assert exc_info.value.sqlstate == "22000"
+    assert f"cannot change column C from type {src_fmt} to {dst_fmt}" in (exc_info.value.msg or "")
+
+    cur.execute("select c from t_alter_type")
+    assert _col_types(cur.description) == [("C", src_code)]
+    cur.execute("describe table t_alter_type")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [("C", src_fmt)]
