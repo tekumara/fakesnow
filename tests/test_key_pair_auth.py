@@ -205,6 +205,23 @@ def test_rejects_missing_issue_time(registered: DuckDBPyConnection) -> None:
     assert reason(registered, jwt(iat=None)) == (394301, "JWT_TOKEN_MISSING_ISSUE_OR_EXPIRATION_TIME")
 
 
+def test_rejects_token_issued_in_the_future(registered: DuckDBPyConnection) -> None:
+    # a clock ahead of snowflake's doesn't buy a token a longer life than the issue window
+    issued = int(time.time()) + 300
+    assert reason(registered, jwt(iat=issued, exp=issued + 600)) == (394302, "JWT_TOKEN_INVALID_ISSUE_TIME")
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")], ids=["inf", "-inf", "nan"])
+@pytest.mark.parametrize("claim", ["iat", "exp"])
+def test_rejects_non_finite_time_claim(registered: DuckDBPyConnection, claim: str, value: float) -> None:
+    # json admits Infinity and NaN, which compare false against every bound
+    now = int(time.time())
+    assert reason(registered, jwt(**{"iat": now, "exp": now + 600, claim: value})) == (
+        394301,
+        "JWT_TOKEN_MISSING_ISSUE_OR_EXPIRATION_TIME",
+    )
+
+
 def test_rejects_mismatched_issuer_and_subject(registered: DuckDBPyConnection) -> None:
     assert reason(registered, jwt(sub=f"{ACCOUNT}.SOMEONEELSE")) == (390144, "JWT_TOKEN_INVALID")
 

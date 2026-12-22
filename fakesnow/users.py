@@ -21,6 +21,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -200,14 +201,23 @@ def verify_login_token(duck_conn: DuckDBPyConnection, token: str) -> str:
     if not algorithm:
         raise _error(394305, "JWT_TOKEN_INVALID_ALGORITHM")
 
+    # json admits Infinity and NaN, and every comparison against either is false, so a token
+    # carrying one would slip through the window checks below rather than being caught by them.
     issued_at, expires_at = payload.get("iat"), payload.get("exp")
-    if not isinstance(issued_at, (int, float)) or not isinstance(expires_at, (int, float)):
+    if (
+        not isinstance(issued_at, (int, float))
+        or not isinstance(expires_at, (int, float))
+        or not math.isfinite(issued_at)
+        or not math.isfinite(expires_at)
+    ):
         raise _error(394301, "JWT_TOKEN_MISSING_ISSUE_OR_EXPIRATION_TIME")
 
     now = time.time()
     if now >= expires_at:
         raise _error(394303, "JWT_TOKEN_INVALID_EXPIRATION_TIME")
-    if now - issued_at > MAX_ISSUE_AGE_SECONDS:
+    # A token issued in the future is as invalid as a stale one. Without the lower bound it
+    # would authenticate until its own expiry, however far off that is.
+    if not 0 <= now - issued_at <= MAX_ISSUE_AGE_SECONDS:
         raise _error(394302, "JWT_TOKEN_INVALID_ISSUE_TIME")
 
     login_name, key_fingerprint = _issuer_user_and_fingerprint(payload)
