@@ -58,28 +58,30 @@ _MACROS_SQL = f"""
 CREATE OR REPLACE MACRO _fs_global.main._fs_date_trunc(part, input DATE) AS CAST(date_trunc(part, input) AS DATE),
     (part, input) AS date_trunc(part, input);
 
-CREATE OR REPLACE MACRO _fs_global.main._fs_flatten(input) AS TABLE
+CREATE OR REPLACE MACRO _fs_global.main._fs_flatten(input, path := '', json_path := '$', is_outer := false) AS TABLE
+    WITH src AS (
+        SELECT j, j -> json_path AS t, json_type(j, json_path) AS jt
+        FROM (SELECT TO_JSON(input) AS j)
+    )
     SELECT
-        hash(TO_JSON(input))::UBIGINT AS SEQ,
-        e.k AS KEY,
-        COALESCE(e.k, '[' || (row_number() OVER () - 1) || ']') AS PATH,
-        CASE WHEN e.k IS NOT NULL THEN NULL ELSE (row_number() OVER () - 1)::BIGINT END AS INDEX,
-        e.v AS VALUE,
-        TO_JSON(input) AS THIS
-    FROM (
-        SELECT UNNEST(
-            CASE WHEN json_type(TO_JSON(input)) = 'OBJECT'
-                 THEN list_transform(
-                    json_keys(TO_JSON(input)),
-                    lambda x: struct_pack(k := x, v := CAST(TO_JSON(input) -> x AS JSON))
-                 )
-                 ELSE list_transform(
-                    CAST(TO_JSON(input) AS JSON[]),
-                    lambda x: struct_pack(k := NULL::VARCHAR, v := x)
-                 )
-            END, recursive := true
-        )
-    ) AS e(k, v);
+        hash(j)::UBIGINT AS SEQ,
+        CASE WHEN jt = 'OBJECT' THEN e.key END AS KEY,
+        CASE
+            WHEN e.key IS NULL THEN CASE WHEN jt IN ('OBJECT', 'ARRAY') THEN path END
+            WHEN jt = 'ARRAY' THEN path || '[' || e.key || ']'
+            WHEN regexp_matches(e.key, '^[\\p{{L}}_][\\p{{L}}\\p{{N}}_]*$')
+            THEN concat_ws('.', NULLIF(path, ''), e.key)
+            ELSE path || '[''' || replace(
+                replace(replace(e.key, '\\', '\\\\'), '''', '\\'''), chr(10), '\\n'
+            ) || ''']'
+        END AS PATH,
+        CASE WHEN jt = 'ARRAY' THEN e.key::BIGINT END AS INDEX,
+        e.value AS VALUE,
+        CASE WHEN jt IN ('OBJECT', 'ARRAY') THEN t END AS THIS
+    FROM src
+    LEFT JOIN json_each(j, json_path) e ON jt IN ('OBJECT', 'ARRAY')
+    WHERE e.key IS NOT NULL OR is_outer
+    ORDER BY e.id;
 
 CREATE OR REPLACE MACRO _fs_global.main._fs_haversine(lat1, lon1, lat2, lon2) AS (
     2 * 6371 * ASIN(SQRT(

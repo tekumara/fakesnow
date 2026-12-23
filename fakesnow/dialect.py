@@ -255,11 +255,36 @@ def _datediff_sql(gen: DuckDB.Generator, expression: exp.DateDiff) -> str:
 def _flatten_sql(gen: DuckDB.Generator, expression: exp.Lateral | exp.TableFromRows) -> str | None:
     if not isinstance(expression.this, exp.Explode):
         return None
-    arg = expression.this.this
-    input_ = arg.expression if isinstance(arg, exp.Kwarg) else arg
+    names = ("input", "path", "outer")
+    args: dict[str, Expr] = {}
+    for i, arg in enumerate((expression.this.this, *expression.this.expressions)):
+        if isinstance(arg, exp.Kwarg):
+            args[arg.name.lower()] = arg.expression
+        elif i < len(names):
+            args[names[i]] = arg
+    macro_args = [gen.sql(args["input"])]
+    if path := args.get("path"):
+        json_path = Snowflake().to_json_path(path)
+        if isinstance(json_path, exp.JSONPath):
+            out = ""
+            for part in json_path.expressions:
+                if isinstance(part, exp.JSONPathKey):
+                    key = part.this
+                    if key.isidentifier():
+                        out = f"{out}.{key}" if out else key
+                    else:
+                        escaped = key.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
+                        out += f"['{escaped}']"
+                elif isinstance(part, exp.JSONPathSubscript):
+                    out += f"[{part.this}]"
+            path = exp.Literal.string(out)
+        macro_args.append(f"path := {gen.sql(path)}")
+        macro_args.append(f"json_path := {gen.sql(json_path)}")
+    if outer := args.get("outer"):
+        macro_args.append(f"is_outer := {gen.sql(outer)}")
     alias = gen.sql(expression, "alias")
     alias_sql = f" AS {alias}" if alias else ""
-    return f"{gen.func('_FS_GLOBAL.MAIN._FS_FLATTEN', input_)}{alias_sql}"
+    return f"_FS_GLOBAL.MAIN._FS_FLATTEN({', '.join(macro_args)}){alias_sql}"
 
 
 def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str:
