@@ -253,6 +253,9 @@ def _from_source(expr: exp.Copy) -> str:
         assert isinstance(from_table, exp.From), f"{from_table.__class__} is not a From"
         assert isinstance(from_table.this, exp.Table), f"{from_table.__class__} is not a Table"
         var = from_table.this.this
+        # the stage can also be quoted as a string, eg: '@"stage1"', which write_pandas does
+        if isinstance(var, exp.Literal) and var.is_string and var.name.startswith("@"):
+            return var.name
         if not isinstance(var, exp.Var):
             # not a very helpful message, but this is what Snowflake returns
             raise snowflake.connector.errors.ProgrammingError(
