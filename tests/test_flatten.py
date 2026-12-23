@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 import snowflake.connector
 import snowflake.connector.cursor
 
@@ -225,11 +226,26 @@ def test_flatten_outer_empty_array_columns(cur: snowflake.connector.cursor.Snowf
 def test_flatten_outer_missing_path(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute(
         """
-        select key, index, value
+        select key, path, index, value, this
         from table(flatten(input => parse_json('{"a": 1}'), path => 'b', outer => true)) f
         """
     )
-    assert cur.fetchall() == [(None, None, None)]
+    assert cur.fetchall() == [(None, None, None, None, None)]
+
+
+def test_flatten_outer_path_to_scalar(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute(
+        """
+        select key, path, index, value, this
+        from table(flatten(input => parse_json('{"a": 1}'), path => 'a', outer => true)) f
+        """
+    )
+    assert cur.fetchall() == [(None, None, None, None, None)]
+
+
+def test_flatten_positional_arguments(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("""select key, path, index, value, this from table(flatten(parse_json('{"a": []}'), 'a', true)) f""")
+    assert cur.fetchall() == [(None, "a", None, None, "[]")]
 
 
 def test_flatten_path_nested_array(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
@@ -269,6 +285,44 @@ def test_flatten_path_to_scalar(cur: snowflake.connector.cursor.SnowflakeCursor)
 def test_flatten_named_arguments_in_any_order(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("""select f.value from table(flatten(path => 'a', input => parse_json('{"a": [1, 2]}'))) f""")
     assert cur.fetchall() == [("1",), ("2",)]
+
+
+@pytest.mark.parametrize(
+    ("doc", "expected_path"),
+    [
+        ('{"": 42}', "['']"),
+        ('{"a.b": 1}', "['a.b']"),
+        ('{"1a": 1}', "['1a']"),
+        ('{"a$b": 1}', "['a$b']"),
+        ('{"café2": 1}', "café2"),
+        ('{"a\'b": 1}', "['a\\'b']"),
+        ('{"a\\\\b": 1}', "['a\\\\b']"),
+        ('{"a\\nb": 1}', "['a\\nb']"),
+    ],
+)
+def test_flatten_object_key_path_quoting(
+    cur: snowflake.connector.cursor.SnowflakeCursor, doc: str, expected_path: str
+) -> None:
+    cur.execute("select path from table(flatten(input => parse_json(%s)))", (doc,))
+    assert cur.fetchall() == [(expected_path,)]
+
+
+@pytest.mark.parametrize(
+    ("doc", "path", "expected_paths"),
+    [
+        ('{"a.b": {"c.d": 1}}', '"a.b"', ["['a.b']['c.d']"]),
+        ('{"a": {"b.c": [1, 2]}}', 'a."b.c"', ["a['b.c'][0]", "a['b.c'][1]"]),
+        ('{"a": {"b": [1, 2]}}', 'a."b"', ["a.b[0]", "a.b[1]"]),
+        ('{"a": {"b\'c": [1]}}', 'a."b\'c"', ["a['b\\'c'][0]"]),
+        ('{"a": {"1b": [1]}}', 'a."1b"', ["a['1b'][0]"]),
+    ],
+)
+def test_flatten_path_quoted_key(
+    cur: snowflake.connector.cursor.SnowflakeCursor, doc: str, path: str, expected_paths: list[str]
+) -> None:
+    sql_path = path.replace("'", "''")
+    cur.execute(f"select path from table(flatten(input => parse_json(%s), path => '{sql_path}'))", (doc,))
+    assert cur.fetchall() == [(p,) for p in expected_paths]
 
 
 def test_flatten_trim_value(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
