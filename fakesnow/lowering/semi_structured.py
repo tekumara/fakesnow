@@ -157,6 +157,8 @@ def trim_cast_varchar(expression: Expr) -> Expr:
     operand = expression.this
     if isinstance(operand, exp.Cast) and operand.to.this in (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT):
         return expression
-    return exp.Trim(
-        this=exp.Cast(this=operand, to=exp.DataType(this=exp.DataType.Type.VARCHAR, nested=False, prefix=False))
+    # replace only the operand, the node also holds the side (LTRIM, RTRIM) and the characters to trim
+    expression.set(
+        "this", exp.Cast(this=operand, to=exp.DataType(this=exp.DataType.Type.VARCHAR, nested=False, prefix=False))
     )
+    return expression
