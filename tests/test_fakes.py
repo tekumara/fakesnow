@@ -781,6 +781,16 @@ def test_trim_cast_varchar(cur: snowflake.connector.cursor.SnowflakeCursor):
     assert cur.fetchall() == [("v11", "21")]
 
 
+def test_trim_one_side(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select ltrim('  a  '), rtrim('  a  ')")
+    assert cur.fetchall() == [("a  ", "  a")]
+
+
+def test_trim_characters(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select ltrim('#000000123', '0#'), rtrim('$125.00', '0.'), trim('*-*ABC-*-', '*-')")
+    assert cur.fetchall() == [("123", "$125", "ABC")]
+
+
 def test_unquoted_identifiers_are_upper_cased(dcur: snowflake.connector.cursor.SnowflakeCursor):
     dcur.execute("create table customers (id int, first_name varchar, last_name varchar)")
     dcur.execute("insert into customers values (1, 'Jenny', 'P')")

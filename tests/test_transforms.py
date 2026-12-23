@@ -519,6 +519,15 @@ def test_trim_cast_varchar() -> None:
     )
 
 
+def test_trim_cast_varchar_keeps_side_and_characters() -> None:
+    assert (
+        sqlglot.parse_one("SELECT LTRIM(col), RTRIM(col, 'x') FROM table1")
+        .transform(trim_cast_varchar)
+        .sql(dialect="duckdb")
+        == "SELECT LTRIM(CAST(col AS TEXT)), RTRIM(CAST(col AS TEXT), 'x') FROM table1"
+    )
+
+
 def test_upper_case_unquoted_identifiers() -> None:
     assert (
         sqlglot.parse_one('select name, "lower_col" as fname from "my_table"')
