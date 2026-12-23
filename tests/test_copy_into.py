@@ -970,6 +970,24 @@ def test_copy_parquet_schema_uses_literal_stage_path(dcur: snowflake.connector.c
         assert dcur.fetchall() == [{"A": 3}]
 
 
+@pytest.mark.parametrize("stage_ref", ["'@literal_ref_stage'", """'@"LITERAL_REF_STAGE"'"""])
+def test_copy_transform_from_string_literal_stage(dcur: snowflake.connector.cursor.DictCursor, stage_ref: str) -> None:
+    """A stage reference in a transformation can be a string literal, as sent by write_pandas."""
+    dcur.execute("CREATE TABLE literal_ref_target (a INT)")
+    dcur.execute("CREATE STAGE literal_ref_stage")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        path = f"{tmp_dir}/data.parquet"
+        pd.DataFrame({"a": [7]}).to_parquet(path)
+        dcur.execute(f"PUT 'file://{path}' @literal_ref_stage AUTO_COMPRESS=FALSE")
+
+    dcur.execute(f"""
+        COPY INTO literal_ref_target FROM (SELECT $1:"a" AS a FROM {stage_ref})
+        FILE_FORMAT = (TYPE = 'PARQUET')
+    """)
+    dcur.execute("SELECT * FROM literal_ref_target")
+    assert dcur.fetchall() == [{"A": 7}]
+
+
 def test_copy_parquet_match_by_column_name_case_sensitive(
     dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client
 ) -> None:

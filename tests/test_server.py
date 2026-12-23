@@ -18,6 +18,7 @@ import pytest
 import pytz
 import requests
 import snowflake.connector
+import snowflake.connector.pandas_tools
 from dirty_equals import IsDatetime, IsInt, IsStr, IsUUID
 from pandas.testing import assert_frame_equal
 from snowflake.connector.constants import QueryStatus
@@ -1310,3 +1311,15 @@ def test_server_fetch_multiple_arrow_batches(scur: snowflake.connector.cursor.Sn
 def test_server_empty_array_bindings(server_query: ServerQuery) -> None:
     assert server_query("CREATE TABLE empty_batch (id INT)")["success"]
     assert server_query("INSERT INTO empty_batch VALUES (?)", {"1": {"type": "FIXED", "value": []}})["success"]
+
+
+def test_server_write_pandas_into_existing_table(sdcur: snowflake.connector.cursor.DictCursor) -> None:
+    sdcur.execute("CREATE TABLE write_pandas_target (ID INT, NAME VARCHAR)")
+
+    success, nchunks, nrows, _ = snowflake.connector.pandas_tools.write_pandas(
+        sdcur.connection, pd.DataFrame({"ID": [1], "NAME": ["a"]}), "WRITE_PANDAS_TARGET"
+    )
+
+    assert (success, nchunks, nrows) == (True, 1, 1)
+    sdcur.execute("SELECT * FROM write_pandas_target")
+    assert sdcur.fetchall() == [{"ID": 1, "NAME": "a"}]
