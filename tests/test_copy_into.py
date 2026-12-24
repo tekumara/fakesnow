@@ -671,6 +671,45 @@ def test_copy_default_nulls(dcur: snowflake.connector.cursor.DictCursor) -> None
         ]
 
 
+def test_copy_csv_null_if_with_a_single_quote(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    dcur.execute("CREATE TABLE null_if_quote_target (value VARCHAR, id INTEGER)")
+    path = tmp_path / "data.csv"
+    path.write_text("o'clock,1\n")
+    dcur.execute(f"PUT 'file://{path}' @%null_if_quote_target")
+
+    dcur.execute(
+        "COPY INTO null_if_quote_target FROM @%null_if_quote_target FILE_FORMAT = (TYPE = CSV NULL_IF = ('o''clock'))"
+    )
+    dcur.execute("SELECT * FROM null_if_quote_target")
+    assert dcur.fetchall() == [{"VALUE": None, "ID": 1}]
+
+
+def test_copy_csv_single_quote_delimiter(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    dcur.execute("CREATE TABLE quote_delimiter_target (a VARCHAR, b VARCHAR)")
+    path = tmp_path / "data.csv"
+    path.write_text("x'y\n")
+    dcur.execute(f"PUT 'file://{path}' @%quote_delimiter_target")
+
+    dcur.execute(
+        "COPY INTO quote_delimiter_target FROM @%quote_delimiter_target FILE_FORMAT = (TYPE = CSV FIELD_DELIMITER = '''')"
+    )
+    dcur.execute("SELECT * FROM quote_delimiter_target")
+    assert dcur.fetchall() == [{"A": "x", "B": "y"}]
+
+
+def test_copy_csv_enclosed_by_single_quote(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    dcur.execute("CREATE TABLE quote_enclosed_target (value VARCHAR, id INTEGER)")
+    path = tmp_path / "data.csv"
+    path.write_text("'a,b',1\n")
+    dcur.execute(f"PUT 'file://{path}' @%quote_enclosed_target")
+
+    dcur.execute(
+        "COPY INTO quote_enclosed_target FROM @%quote_enclosed_target FILE_FORMAT = (TYPE = CSV FIELD_OPTIONALLY_ENCLOSED_BY = '''')"
+    )
+    dcur.execute("SELECT * FROM quote_enclosed_target")
+    assert dcur.fetchall() == [{"VALUE": "a,b", "ID": 1}]
+
+
 @pytest.mark.parametrize(
     ("column_type", "csv_field", "expected"),
     [
