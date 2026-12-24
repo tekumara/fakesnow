@@ -566,17 +566,50 @@ def test_temporary_view_reads_its_table_as_it_is_now(cur: snowflake.connector.cu
     assert cur.fetchall() == [(1,), (2,)]
 
 
-def test_alter_table_rename_temporary_view(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    cur.execute("CREATE TEMPORARY VIEW before_v AS SELECT 1 AS x")
+@pytest.mark.parametrize(
+    "rename_stmt",
+    [
+        "ALTER TABLE v_dynamic RENAME TO v_dynamic2",
+        "ALTER TABLE IDENTIFIER('v_dynamic') RENAME TO v_dynamic2",
+        "ALTER TABLE v_dynamic RENAME TO IDENTIFIER('v_dynamic2')",
+    ],
+)
+def test_alter_table_rename_temporary_view(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    rename_stmt: str,
+) -> None:
+    cur.execute("CREATE TEMPORARY VIEW v_dynamic AS SELECT 1 AS x")
 
-    cur.execute("ALTER TABLE before_v RENAME TO after_v")
+    cur.execute(rename_stmt)
     assert cur.fetchall() == [("Statement executed successfully.",)]
-    cur.execute("SELECT x FROM after_v")
+    cur.execute("SELECT x FROM v_dynamic2")
     assert cur.fetchall() == [(1,)]
 
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        cur.execute("SELECT x FROM before_v")
+        cur.execute("SELECT x FROM v_dynamic")
     assert excinfo.value.errno == 2003
+
+
+@pytest.mark.parametrize(
+    "rename_stmt",
+    [
+        "ALTER TABLE schema1.IDENTIFIER('v_dynamic') RENAME TO v_dynamic2",
+        "ALTER TABLE v_dynamic RENAME TO schema1.IDENTIFIER('v_dynamic2')",
+        "ALTER TABLE IDENTIFIER('v_dynamic') AT(OFFSET => -10) RENAME TO v_dynamic2",
+    ],
+)
+def test_alter_table_rename_temporary_view_rejects_discarded_identifier_parts(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    rename_stmt: str,
+) -> None:
+    cur.execute("CREATE TEMPORARY VIEW v_dynamic AS SELECT 1 AS x")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(rename_stmt)
+    # Snowflake raises 1003 (syntax error); fakesnow rejects via the kind check (2203).
+    assert excinfo.value.errno in (1003, 2203)
+    cur.execute("SELECT x FROM v_dynamic")
+    assert cur.fetchall() == [(1,)]
 
 
 def test_temporary_view_isolated_between_sessions(_fakesnow: None) -> None:

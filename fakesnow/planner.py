@@ -404,8 +404,8 @@ def _resolve_dynamic_identifiers(expression: Expr, binder: ParamBinder) -> Expr:
 
     def _mark(node: Expr) -> Expr:
         resolved = _transform(node)
-        if resolved is not node:
-            # its qualifiers and clauses outside IDENTIFIER(...) are dropped
+        if resolved is not node and any(key != "this" and value for key, value in node.args.items()):
+            # its qualifiers and clauses outside IDENTIFIER(...) were dropped
             resolved.meta["identifier"] = True
         return resolved
 

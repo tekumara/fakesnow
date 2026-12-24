@@ -583,7 +583,7 @@ class Catalog(TableMetadataStore):
             # every action only declared a constraint, which Snowflake records without enforcing
             return True, resolved
 
-        if (new_tbl := _alter_rename_target(expression)) and (new_name := ident_logical(new_tbl.this)):
+        if rename_target and (new_name := ident_logical(rename_target.this)):
             if isinstance(resolved, PermanentTable):
                 # DuckDB's ALTER TABLE/VIEW RENAME keeps permanent relations in the same database and schema.
                 # ALTER ... IF EXISTS on a missing relation renames nothing, so move no metadata.
@@ -594,8 +594,8 @@ class Catalog(TableMetadataStore):
                     effects.append(partial(self.rename_permanent_table_meta, resolved, new_target))
                 return False, new_target
 
-            new_db = ident_logical(new_tbl.args.get("catalog")) or resolved.database
-            new_schema = ident_logical(new_tbl.args.get("db")) or resolved.schema
+            new_db = ident_logical(rename_target.args.get("catalog")) or resolved.database
+            new_schema = ident_logical(rename_target.args.get("db")) or resolved.schema
             new_schema_oid = self.schema_oid(new_db, new_schema)
             if new_schema_oid is None:
                 raise snowflake.connector.errors.ProgrammingError(
@@ -836,7 +836,7 @@ def _alter_rename_target(expression: exp.Alter) -> exp.Table | None:
 
 
 def _is_plain_name(table: exp.Table | None) -> bool:
-    """Whether a table is named only by non-empty identifiers, eg: not by IDENTIFIER() or with an AT clause."""
+    """Whether a table is named only by non-empty identifiers, without dropped IDENTIFIER() parts or extra clauses."""
     return (
         table is not None
         and table.this is not None
