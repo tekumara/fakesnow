@@ -402,7 +402,14 @@ def _resolve_dynamic_identifiers(expression: Expr, binder: ParamBinder) -> Expr:
             return exp.Table(this=parts[2], db=parts[1], catalog=parts[0])
         return exp.Table(this=exp.Identifier(this=val, quoted=False))
 
-    return expression.transform(_transform, copy=False)
+    def _mark(node: Expr) -> Expr:
+        resolved = _transform(node)
+        if resolved is not node:
+            # its qualifiers and clauses outside IDENTIFIER(...) are dropped
+            resolved.meta["identifier"] = True
+        return resolved
+
+    return expression.transform(_mark, copy=False)
 
 
 def _is_tag_nop(expression: Expr) -> bool:

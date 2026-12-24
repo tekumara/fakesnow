@@ -566,6 +566,19 @@ def test_temporary_view_reads_its_table_as_it_is_now(cur: snowflake.connector.cu
     assert cur.fetchall() == [(1,), (2,)]
 
 
+def test_alter_table_rename_temporary_view(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("CREATE TEMPORARY VIEW before_v AS SELECT 1 AS x")
+
+    cur.execute("ALTER TABLE before_v RENAME TO after_v")
+    assert cur.fetchall() == [("Statement executed successfully.",)]
+    cur.execute("SELECT x FROM after_v")
+    assert cur.fetchall() == [(1,)]
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("SELECT x FROM before_v")
+    assert excinfo.value.errno == 2003
+
+
 def test_temporary_view_isolated_between_sessions(_fakesnow: None) -> None:
     with (
         snowflake.connector.connect(database="db1", schema="schema1") as conn1,
