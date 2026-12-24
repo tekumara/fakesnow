@@ -1,12 +1,11 @@
 [files]
-# ignore CHANGELOG because it contains commit SHAs
-extend-exclude = ["CHANGELOG.md", "notebooks/*"]
+# ignore CHANGELOG because it contains commit SHAs, and the test keys because a base64 PEM body
+# spells words by chance, differently for every key generated
+extend-exclude = ["CHANGELOG.md", "notebooks/*", "tests/fixtures/keys/*"]
 
 [default]
 extend-ignore-identifiers-re = [
-    "\\bINSERTs\\b" # https://github.com/crate-ci/typos/issues/745
+    "\\bINSERTs\\b", # https://github.com/crate-ci/typos/issues/745
+    # the JWT header field, https://datatracker.ietf.org/doc/html/rfc7519#section-5.1
+    "\\btyp\\b",
 ]
-
-[default.extend-words]
-# Snowflake SHOW WAREHOUSES column name
-pendings = "pendings"

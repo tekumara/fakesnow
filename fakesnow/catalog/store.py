@@ -11,8 +11,9 @@ from typing import Any, Literal, NamedTuple, cast
 import duckdb
 import snowflake.connector.errors
 from duckdb import DuckDBPyConnection
-from sqlglot import exp
+from sqlglot import Expr, exp
 
+from fakesnow import user_ddl
 from fakesnow.backend import decode_ident, encode_ident, sql_decode
 from fakesnow.catalog.views import columns_projection_sql, tables_projection_sql
 from fakesnow.dialect import FakesnowDuckDB, ident_logical
@@ -911,16 +912,11 @@ class TableMetadataStore:
             sqlstate="02000",
         )
 
-    def create_user(self, name: str) -> str:
-        """Insert a user row into _fs_users and return the Snowflake status message."""
-        self._duck_conn.execute(
-            """
-            INSERT INTO _fs_global._fs_information_schema._fs_users (name, created_on)
-            VALUES (?, CURRENT_TIMESTAMP)
-            """,
-            [name],
-        )
-        return f"User {name} successfully created."
+    def plan_user_ddl(self, expression: Expr) -> user_ddl.UserDdlResult:
+        """Resolve a user statement against the users tables, raising as snowflake would."""
+        result = user_ddl.plan(expression, self._duck_conn)
+        assert result is not None, f"not a user statement: {expression.sql()}"
+        return result
 
     def show_database_exists(self, logical_db: str) -> bool:
         with self._duck_conn.cursor() as cur:

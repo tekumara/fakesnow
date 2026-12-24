@@ -265,13 +265,16 @@ LEFT JOIN duckdb_columns ddb_columns
 where schema_name != '_fs_information_schema'
   and columns.table_catalog != 'temp';
 
--- Replicates the output structure of https://docs.snowflake.com/en/sql-reference/sql/show-users
+-- Holds the user properties of https://docs.snowflake.com/en/sql-reference/sql/desc-user that
+-- fakesnow tracks. SHOW USERS and DESC USER project from here rather than selecting everything,
+-- because each reports a different subset. has_password and has_rsa_public_key are derived.
 create table if not exists _fs_global._fs_information_schema._fs_users (
-    name varchar,
+    name varchar PRIMARY KEY,
     created_on TIMESTAMPTZ,
     login_name varchar,
     display_name varchar,
     first_name varchar,
+    middle_name varchar,
     last_name varchar,
     email varchar,
     mins_to_unlock varchar,
@@ -291,8 +294,34 @@ create table if not exists _fs_global._fs_information_schema._fs_users (
     last_success_login TIMESTAMPTZ,
     expires_at_time TIMESTAMPTZ,
     locked_until_time TIMESTAMPTZ,
-    has_password varchar,
-    has_rsa_public_key varchar,
+    password varchar,
+    password_last_set_time TIMESTAMPTZ,
+    type varchar,
+    rsa_public_key varchar,
+    rsa_public_key_fp varchar,
+    rsa_public_key_last_set_time TIMESTAMPTZ,
+    rsa_public_key_2 varchar,
+    rsa_public_key_2_fp varchar,
+    rsa_public_key_2_last_set_time TIMESTAMPTZ,
+);
+
+-- Named key pairs registered with ALTER USER ... ADD KEY PAIR, which supersedes the legacy
+-- RSA_PUBLIC_KEY user properties above. Holds the columns of
+-- https://docs.snowflake.com/en/sql-reference/sql/show-user-key-pairs plus the public key
+-- itself, which snowflake stores but never reports back.
+create table if not exists _fs_global._fs_information_schema._fs_user_key_pairs (
+    name varchar,
+    user_name varchar,
+    public_key varchar,
+    fingerprint varchar,
+    role_scope varchar,
+    comment varchar,
+    created_on TIMESTAMPTZ,
+    created_by varchar,
+    last_used_on TIMESTAMPTZ,
+    expires_at TIMESTAMPTZ,
+    rotated_to varchar,
+    PRIMARY KEY(user_name, name)
 );
 
 CREATE TABLE IF NOT EXISTS _fs_global._fs_information_schema._fs_stages (

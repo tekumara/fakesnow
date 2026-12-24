@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import secrets
+import uuid
 from base64 import b64encode
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from fakesnow import users
 from fakesnow.engine import FakeSnow, Session
 from fakesnow.storage import StageStorage
 from fakesnow.types import SERVER_VERSION, DescribeResult, QueryResult, StatementType, UploadSpec
@@ -190,6 +192,14 @@ class ConnectorApi:
             self._buckets[fs.storage.bucket_id] = fs.storage
         else:
             fs = self.shared_fs
+
+        if (body_json["data"].get("AUTHENTICATOR") or "").upper() == "SNOWFLAKE_JWT" and (
+            error := await run_in_threadpool(_verify_key_pair, fs, body_json["data"].get("TOKEN") or "")
+        ):
+            if owned_fs is not None:
+                self._buckets.pop(owned_fs.storage.bucket_id, None)
+                owned_fs.close()
+            return error
 
         token = secrets.token_urlsafe(32)
         try:
@@ -466,3 +476,28 @@ class ConnectorApi:
             return JSONResponse({"data": {"queries": []}, "success": True})
 
         return JSONResponse({"data": {"queries": [{"status": "SUCCESS"}]}, "success": True})
+
+
+def _verify_key_pair(fs: FakeSnow, token: str) -> JSONResponse | None:
+    """Check a key-pair login JWT, returning snowflake's login failure response if it is rejected.
+
+    Snowflake tells the client no more than that the token is invalid, and records the specific
+    reason for SYSTEM$GET_LOGIN_FAILURE_DETAILS, so log the reason here instead.
+    """
+    try:
+        login_name = users.verify_login_token(fs.duck_conn, token)
+    except users.JwtError as e:
+        failure_id = str(uuid.uuid4())
+        logger.info(f"Key-pair login rejected {failure_id}: {e.errno} {e.name}")
+        return JSONResponse(
+            {
+                "data": {"nextAction": "RETRY_LOGIN", "authnMethod": "KEY_PAIR"},
+                "code": str(users.JWT_TOKEN_INVALID),
+                "message": f"JWT token is invalid. [{failure_id}]",
+                "success": False,
+                "headers": None,
+            }
+        )
+
+    logger.info(f"Key-pair login {login_name!r}")
+    return None
