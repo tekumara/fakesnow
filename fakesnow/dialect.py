@@ -64,6 +64,14 @@ class _Snowflake(Snowflake):
         # schema/database qualifiers and bypassing _resolve_dynamic_identifiers on CREATE TAG.
         NON_TABLE_CREATABLES: ClassVar[set[str]] = Snowflake.Parser.NON_TABLE_CREATABLES - {"TAG"}
 
+        def _parse_alter_table_rename(self) -> exp.AlterRename | exp.RenameColumn | None:
+            # SQLGlot makes TO optional, which Snowflake requires, so record whether it was there.
+            to = self._match_text_seq("TO", advance=False)
+            rename = super()._parse_alter_table_rename()
+            if isinstance(rename, exp.AlterRename) and to:
+                rename.meta["to"] = True
+            return rename
+
         def _parse_show_snowflake(self, this: str, terse: bool = False, iceberg: bool = False) -> exp.Show:
             start = self._index
             show = super()._parse_show_snowflake(this, terse=terse, iceberg=iceberg)

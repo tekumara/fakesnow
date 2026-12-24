@@ -35,7 +35,7 @@ from fakesnow.catalog.store import (
     stage_not_found_error,
 )
 from fakesnow.catalog.views import per_db_init_sql
-from fakesnow.dialect import ident_logical
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical
 from fakesnow.plan_types import infer_column_types
 from fakesnow.storage import StageStorage, is_table_stage
 from fakesnow.types import DEFAULT_VARCHAR_LENGTH, SnowflakeType, TypeKind
@@ -558,7 +558,16 @@ class Catalog(TableMetadataStore):
             return False, None
 
         alter_kind = str(expression.args.get("kind") or "").upper()
-        if isinstance(resolved, TempTable) and resolved.kind != alter_kind:
+        rename_target = _alter_rename_target(expression)
+        # Snowflake's ALTER TABLE ... RENAME TO renames a view too
+        renames_view = (
+            alter_kind == "TABLE"
+            and all(key in ("this", "kind", "exists", "actions") for key, value in expression.args.items() if value)
+            and _is_plain_name(target)
+            and _is_plain_name(rename_target)
+            and bool(rename_target and rename_target.parent and rename_target.parent.meta.get("to"))
+        )
+        if isinstance(resolved, TempTable) and resolved.kind != alter_kind and not renames_view:
             raise snowflake.connector.errors.ProgrammingError(
                 msg=(
                     "SQL compilation error: "
@@ -574,7 +583,7 @@ class Catalog(TableMetadataStore):
             # every action only declared a constraint, which Snowflake records without enforcing
             return True, resolved
 
-        if (new_tbl := _alter_rename_target(expression)) and (new_name := ident_logical(new_tbl.this)):
+        if rename_target and (new_name := ident_logical(rename_target.this)):
             if isinstance(resolved, PermanentTable):
                 # DuckDB's ALTER TABLE/VIEW RENAME keeps permanent relations in the same database and schema.
                 # ALTER ... IF EXISTS on a missing relation renames nothing, so move no metadata.
@@ -585,8 +594,8 @@ class Catalog(TableMetadataStore):
                     effects.append(partial(self.rename_permanent_table_meta, resolved, new_target))
                 return False, new_target
 
-            new_db = ident_logical(new_tbl.args.get("catalog")) or resolved.database
-            new_schema = ident_logical(new_tbl.args.get("db")) or resolved.schema
+            new_db = ident_logical(rename_target.args.get("catalog")) or resolved.database
+            new_schema = ident_logical(rename_target.args.get("db")) or resolved.schema
             new_schema_oid = self.schema_oid(new_db, new_schema)
             if new_schema_oid is None:
                 raise snowflake.connector.errors.ProgrammingError(
@@ -824,6 +833,23 @@ def _alter_rename_target(expression: exp.Alter) -> exp.Table | None:
     if len(actions) == 1 and isinstance(actions[0], exp.AlterRename) and isinstance(actions[0].this, exp.Table):
         return actions[0].this
     return None
+
+
+def _is_plain_name(table: exp.Table | None) -> bool:
+    """Whether a table is named only by non-empty identifiers, without dropped IDENTIFIER() parts or extra clauses."""
+    return (
+        table is not None
+        and table.this is not None
+        and not table.meta.get("identifier")
+        and all(
+            key in ("this", "db", "catalog")
+            and isinstance(value, exp.Identifier)
+            and value.name
+            and (value.quoted or value.name.lower() not in SNOWFLAKE_RESERVED_NAMES)
+            for key, value in table.args.items()
+            if value is not None
+        )
+    )
 
 
 def _extract_target_table(node: Expr | None) -> exp.Table | None:
