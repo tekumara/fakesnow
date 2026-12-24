@@ -2,6 +2,69 @@
 
 # Changelog
 
+## [0.15.0](https://github.com/tekumara/fakesnow/compare/v0.14.2...v0.15.0) (2026-12-24)
+
+
+### ci
+
+* release 0.15.0 ([6f1e58d](https://github.com/tekumara/fakesnow/commit/6f1e58deac3eb976a6576a8bd9a6b4ee0e51a766))
+
+
+### Features
+
+* bind LIKE and LIMIT parameters in SHOW statements ([85d0dd4](https://github.com/tekumara/fakesnow/commit/85d0dd476e8bbd3fe40556a9fbbfd67fd55b22ea))
+* enforce Snowflake 255-character object name length limit ([#552](https://github.com/tekumara/fakesnow/issues/552)) ([ae488d3](https://github.com/tekumara/fakesnow/commit/ae488d33f29947cc0d91f36ed3e15148c26da317))
+* preserve TIMESTAMP_LTZ type metadata via bound plan inference ([0d65979](https://github.com/tekumara/fakesnow/commit/0d65979189acdb92685cfe5fe77d206e1f163646))
+* support OUTER and PATH arguments in FLATTEN ([#556](https://github.com/tekumara/fakesnow/issues/556)) ([4047454](https://github.com/tekumara/fakesnow/commit/4047454a517a9803dcc768fc73298ad3c0ea6534))
+* support SHOW SCHEMAS IN &lt;db&gt; without DATABASE keyword ([180333f](https://github.com/tekumara/fakesnow/commit/180333f0b0d617eab78803ee2b31538ad01c73f7))
+* support string literal stage references in COPY INTO transformations ([#557](https://github.com/tekumara/fakesnow/issues/557)) ([cc2ba4c](https://github.com/tekumara/fakesnow/commit/cc2ba4cebd86a77828253aec9b0ce4f0f18968cc))
+* translate DuckDB unknown timezone errors to Snowflake 100094 ([7245ee4](https://github.com/tekumara/fakesnow/commit/7245ee4c7236858be6934e6c5d233b3adbd80279))
+
+
+### Bug Fixes
+
+* allow ALTER TABLE ... RENAME TO of a temporary view ([#561](https://github.com/tekumara/fakesnow/issues/561)) ([bff9d4c](https://github.com/tekumara/fakesnow/commit/bff9d4c67a3b1db5b0421ea3eee3e46d1d45feb6))
+* apply LIKE and LIMIT bindings in SHOW SCHEMAS and SHOW DATABASES ([b3fb9be](https://github.com/tekumara/fakesnow/commit/b3fb9bedc32cda56e510220c5fd4bb67e65e13f7))
+* auto-scale epoch timestamp strings and preserve 2-arg CONVERT_TIMEZONE semantics ([044461c](https://github.com/tekumara/fakesnow/commit/044461ca9c45d15b061f3474b759b063240f5e1e))
+* bind numeric placeholders by explicit index in SHOW statements ([7148995](https://github.com/tekumara/fakesnow/commit/714899567db5e46f0e8a84fa352811cd51d2fa9c))
+* clear previous result and update metadata on cursor.describe() ([46b3550](https://github.com/tekumara/fakesnow/commit/46b3550b24043366d9d51da291f5e10145d81941))
+* do not cache internal DESCRIBE results in results_cache ([68d9599](https://github.com/tekumara/fakesnow/commit/68d95998dde5349f675f7f31ae89b2053db87bcd))
+* do not commit active transaction on ALTER TABLE CLUSTER BY ([df49da1](https://github.com/tekumara/fakesnow/commit/df49da132e4fc257d2e742302a6be7bb331385b9))
+* enforce identifier length limit on CREATE TAG and JOIN USING ([fdf8379](https://github.com/tekumara/fakesnow/commit/fdf83790446044158cd5ae3db8f8a102b9edfe86))
+* handle StrToTime, CONVERT_TIMEZONE, TRY_TO_TIMESTAMP, and DDL edge cases for TZ inference ([87a1225](https://github.com/tekumara/fakesnow/commit/87a122579f5bcde088d63cd6f8fa33159745dfda))
+* keep numeric VARIANT inputs on numeric path in _fs_to_timestamptz ([d0173ce](https://github.com/tekumara/fakesnow/commit/d0173ce1b85080d9874bf228796dee63793311f9))
+* keep the side and characters in LTRIM, RTRIM and TRIM ([#558](https://github.com/tekumara/fakesnow/issues/558)) ([14cac82](https://github.com/tekumara/fakesnow/commit/14cac82d6bc4f1214c17dc1ae6aa2ac922c0b6c0))
+* preserve statement type for parseable nop_regexes matches ([c797b4e](https://github.com/tekumara/fakesnow/commit/c797b4e16ff4f796dfb226c7275cd17d3da2949b))
+* read a single quote in a CSV file format's NULL_IF, FIELD_DELIMITER or FIELD_OPTIONALLY_ENCLOSED_BY ([#562](https://github.com/tekumara/fakesnow/issues/562)) ([6b6c04a](https://github.com/tekumara/fakesnow/commit/6b6c04a455c65d524c18b91c92c9eedff5cceb09))
+* reject boolean VARIANT inputs in _fs_to_timestamptz ([39a565b](https://github.com/tekumara/fakesnow/commit/39a565b31c9b8781a4db71378cf8fc15c5511127))
+* reject IN TABLE and multipart scopes in SHOW SCHEMAS ([91c49e5](https://github.com/tekumara/fakesnow/commit/91c49e51fc40afb464cd51b6c98a56f9902ad5f6))
+* reject multi-part qualified target columns in MERGE ([739f9ab](https://github.com/tekumara/fakesnow/commit/739f9ab9a6a06e145c8d9dfdba21e269775c1177))
+* reject multi-statement SQL even when matching nop_regexes ([a4f444f](https://github.com/tekumara/fakesnow/commit/a4f444fc85c2969d29ae4240f6b88d95d973a4cf))
+* reject non-plain RESULT_SCAN queries instead of returning wrong schema ([040e424](https://github.com/tekumara/fakesnow/commit/040e42411a2085ea214a4a4e78ad9555f3fd8ab6))
+* return errno 904 for missing sequence in NEXTVAL ([bdcf8c1](https://github.com/tekumara/fakesnow/commit/bdcf8c10454f8866a1a1124a203e448cb7b3211b))
+* return errno 904 for single-part IDENTIFIER() over 255 chars ([a1a658a](https://github.com/tekumara/fakesnow/commit/a1a658a287efc45cbf0f965e16c4b7f538b9c2f7))
+* return upload instructions for HTTP array-bound PUT ([35dc95e](https://github.com/tekumara/fakesnow/commit/35dc95efc52656edc63daf770ad06bfea01d732d))
+* return uppercase INFORMATION_SCHEMA sorted first in SHOW SCHEMAS ([2b69122](https://github.com/tekumara/fakesnow/commit/2b691226c0c14aa981863e3f01a904607026d000))
+* route SQL API and execute_string through Session.execute ([22fd587](https://github.com/tekumara/fakesnow/commit/22fd587a002554c22ab4366ecb4fae39b7254616))
+* use bucket-relative keys for internal stage load history ([3a53962](https://github.com/tekumara/fakesnow/commit/3a539625db7e47475f8578bb9925b93418c30fec))
+
+
+### Performance Improvements
+
+* encode quoted identifiers directly in identifier_sql without AST copy ([283f42a](https://github.com/tekumara/fakesnow/commit/283f42a6cf86bb30f74a090677a7e169bd0f3349))
+
+
+### Code Refactoring
+
+* default DuckDB TIMESTAMPTZ to TIMESTAMP_LTZ and simplify TZ taint inference ([0b0d6ae](https://github.com/tekumara/fakesnow/commit/0b0d6ae850cd35708dd93726f7975cc4a7e218bb))
+* defer PUA identifier encoding to FakesnowDuckDB codegen ([029786d](https://github.com/tekumara/fakesnow/commit/029786dcc63c65f6effb8150f6a6f046321424c9))
+* encapsulate TZ type recovery and unify ColumnMeta storage ([821a6f7](https://github.com/tekumara/fakesnow/commit/821a6f786f082c598374b960cb3053f6a007fa6c))
+* move leaf SQL lowerings into FakesnowDuckDB.Generator ([d2a0c39](https://github.com/tekumara/fakesnow/commit/d2a0c39585cf2c048f25399e83f762bf005adbd3))
+* move numeric_agg_implicit_cast into FakesnowDuckDB.Generator ([0178565](https://github.com/tekumara/fakesnow/commit/017856543485cb98c708f5f96385dbcf6b3feb0e))
+* regroup lowering modules into names, temporal, and expand ([b429ecb](https://github.com/tekumara/fakesnow/commit/b429ecb29173fe367d977cb9545889041c47c87c))
+* separate protocol adapters, planner, 4-pass lowering, and catalog ([#549](https://github.com/tekumara/fakesnow/issues/549)) ([d85ab54](https://github.com/tekumara/fakesnow/commit/d85ab549dd8e294cdaf9b13a3dca50bb16e58e61))
+* simplify engine, catalog, planner, lowering, wire, and tests ([3de3af0](https://github.com/tekumara/fakesnow/commit/3de3af068164823f626fef6b3aa7cfc5e3924c3d))
+
 ## [0.14.2](https://github.com/tekumara/fakesnow/compare/v0.14.1...v0.14.2) (2026-12-19)
 
 
