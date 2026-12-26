@@ -2,6 +2,19 @@
 
 # Changelog
 
+## [0.15.1](https://github.com/tekumara/fakesnow/compare/v0.15.0...v0.15.1) (2026-12-26)
+
+
+### Features
+
+* support JSON arrays in ARRAY_DISTINCT, ARRAY_SORT, and ARRAY_TO_STRING ([#564](https://github.com/tekumara/fakesnow/issues/564)) ([317624b](https://github.com/tekumara/fakesnow/commit/317624be87c447975928b008b27380e8ee413d0f))
+
+
+### Bug Fixes
+
+* preserve table alias and joins when resolving IDENTIFIER() ([4869237](https://github.com/tekumara/fakesnow/commit/4869237e446b2a3c1550427c647c725515783cab))
+* preserve TIME and TIMESTAMP precision and handle all Arrow temporal units ([#551](https://github.com/tekumara/fakesnow/issues/551)) ([a5a8fa6](https://github.com/tekumara/fakesnow/commit/a5a8fa675caa5639dae2f57e49158f7703788c4c))
+
 ## [0.15.0](https://github.com/tekumara/fakesnow/compare/v0.14.2...v0.15.0) (2026-12-24)
 
 
