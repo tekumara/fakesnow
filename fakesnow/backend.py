@@ -414,7 +414,7 @@ class DuckDBSession:
 
     def attach_database(self, logical_db: str, *, db_path: Path | None = None) -> None:
         enc_db = encode_ident(logical_db)
-        db_file = f"{db_path / enc_db}.db" if db_path else ":memory:"
+        db_file = f"{db_path / enc_db}.db".replace("'", "''") if db_path else ":memory:"
         with translate_errors():
             self.raw.execute(f"ATTACH DATABASE '{db_file}' AS \"{enc_db}\"")
 
@@ -426,5 +426,6 @@ class DuckDBSession:
     def set_schema(self, logical_db: str, logical_schema: str | None) -> None:
         enc_db = encode_ident(logical_db)
         duck_schema = _duck_schema_name(logical_schema) if logical_schema else "main"
+        schema = f"{enc_db}.{duck_schema}".replace("'", "''")
         with translate_errors(is_use_op=True):
-            self.raw.execute(f"SET schema='{enc_db}.{duck_schema}'")
+            self.raw.execute(f"SET schema='{schema}'")
