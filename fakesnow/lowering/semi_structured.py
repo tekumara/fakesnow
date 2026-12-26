@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from sqlglot import Expr, exp
+from sqlglot.dialects.dialect import array_sort_order
 
 _SIMPLE_JSON_KEY = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -71,6 +72,22 @@ def _is_list_arg(expression: Expr) -> bool:
     return node.arg_key in _LIST_ARG_KEYS.get(type(parent), ())
 
 
+def _returns_json(expression: Expr) -> bool:
+    """Identify operands whose SQL carries a JSON array."""
+    if isinstance(expression, (exp.Split, exp.ParseJSON, exp.Flatten, exp.JSONFormat)):
+        return True
+    if isinstance(expression, exp.Cast):
+        return expression.to.this in (exp.DType.JSON, exp.DType.VARIANT, exp.DType.ARRAY)
+    if isinstance(expression, exp.Anonymous):
+        return expression.name.upper() in ("JSON_ARRAY", "TO_JSON")
+    # The generator serializes ARRAY_AGG after its ordering or window clause.
+    if isinstance(expression, exp.Window):
+        expression = expression.this
+    if isinstance(expression, exp.WithinGroup):
+        expression = expression.this
+    return isinstance(expression, exp.ArrayAgg)
+
+
 def array_construct_etc(expression: Expr) -> Expr:
     """Convert DuckDB LIST-producing array expressions to JSON outside LIST argument positions."""
     if not (
@@ -86,6 +103,72 @@ def array_construct_etc(expression: Expr) -> Expr:
     if isinstance(expression, exp.Array):
         return exp.Anonymous(this="json_array", expressions=expression.expressions)
     return exp.Cast(this=expression, to=exp.DataType(this=exp.DataType.Type.JSON, nested=False))
+
+
+def _with_list(values: Expr, name: exp.Identifier, body: Expr) -> Expr:
+    """Bind a list once while using it in a list expression."""
+    return exp.func(
+        "list_extract",
+        exp.func("list_transform", exp.Array(expressions=[values]), exp.Lambda(this=body, expressions=[name])),
+        1,
+    )
+
+
+def _json_list_keys(items: exp.Identifier) -> Expr:
+    value = exp.to_identifier("value")
+    variant = exp.DataType(this=exp.DType.USERDEFINED, kind="VARIANT")
+    numeric = exp.In(
+        this=exp.func("json_type", value.copy()),
+        expressions=[exp.Literal.string(kind) for kind in ("BIGINT", "UBIGINT", "DOUBLE")],
+    )
+    # Use one numeric type for comparisons and keep VARIANT's comparison for other JSON types.
+    key = exp.If(
+        this=numeric,
+        true=exp.cast(exp.cast(value, "DOUBLE"), variant),
+        false=exp.cast(value, variant),
+    )
+    return exp.func("list_transform", items.copy(), exp.Lambda(this=key, expressions=[value]))
+
+
+def _first_occurrences(items: exp.Identifier, keys: exp.Identifier) -> Expr:
+    value, index = map(exp.to_identifier, ("value", "idx"))
+    key = exp.func("list_extract", keys.copy(), index.copy())
+    first = exp.EQ(this=exp.func("list_position", keys.copy(), key), expression=index.copy())
+    return exp.func("list_filter", items.copy(), exp.Lambda(this=first, expressions=[value, index]))
+
+
+def array_list_operation(expression: Expr) -> Expr:
+    """Accept arrays stored as JSON as well as native LISTs."""
+    operand = expression.this
+    if not _returns_json(operand.unnest()):
+        return array_construct_etc(expression)
+
+    if isinstance(expression, exp.ArrayToString):
+        # Casting from scalar JSON decodes JSON strings for ARRAY_TO_STRING.
+        json_array = exp.cast(operand, "JSON")
+        expression.set("this", exp.cast(json_array, exp.DataType(this=exp.DType.USERDEFINED, kind="VARCHAR[]")))
+        return expression
+
+    items = exp.to_identifier("items")
+    values = exp.cast(exp.cast(operand, "JSON"), exp.DataType(this=exp.DType.USERDEFINED, kind="JSON[]"))
+    if isinstance(expression, exp.ArrayDistinct):
+        keys = exp.to_identifier("keys")
+        result = _with_list(_json_list_keys(items), keys, _first_occurrences(items, keys))
+    elif isinstance(expression, exp.ArraySort):
+        ascending, nulls_first = array_sort_order(expression) or (True, False)
+        positions = exp.func(
+            "list_grade_up",
+            _json_list_keys(items),
+            exp.Literal.string("ASC" if ascending else "DESC"),
+            exp.Literal.string("NULLS FIRST" if nulls_first else "NULLS LAST"),
+        )
+        result = exp.func("list_select", items.copy(), positions)
+    else:
+        return expression
+
+    result = _with_list(values, items, result)
+    # Keep JSON-backed results in the same representation as other JSON arrays.
+    return exp.func("to_json", result)
 
 
 def flatten_value_cast_as_varchar(expression: Expr) -> Expr:
