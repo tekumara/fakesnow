@@ -33,6 +33,7 @@ from fakesnow.lowering.names import (
 from fakesnow.lowering.semi_structured import (
     LIST_RETURNING_ARGS,
     array_construct_etc,
+    array_list_operation,
     flatten_value_cast_as_varchar,
     indices_to_json_extract,
     json_extract_cased_as_varchar,
@@ -95,6 +96,9 @@ _PASS2_CORE: DispatchTable = {
     exp.Array: array_construct_etc,
     exp.GenerateSeries: array_construct_etc,
     **dict.fromkeys(LIST_RETURNING_ARGS, array_construct_etc),
+    exp.ArrayDistinct: array_list_operation,
+    exp.ArraySort: array_list_operation,
+    exp.ArrayToString: array_list_operation,
     exp.DateTrunc: date_trunc_date,
     exp.TimestampTrunc: date_trunc_date,
     exp.Select: alias_in_join,

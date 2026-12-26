@@ -73,6 +73,46 @@ def test_array_distinct(cur: snowflake.connector.cursor.SnowflakeCursor):
     assert indent(cur.fetchall()) == [("[\n  1\n]",)]
 
 
+def test_array_distinct_split(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_distinct(split('b,a,a', ','))")
+    assert indent(cur.fetchall()) == [('[\n  "b",\n  "a"\n]',)]
+
+
+def test_array_sort_split(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_sort(split('b,a', ','))")
+    assert indent(cur.fetchall()) == [('[\n  "a",\n  "b"\n]',)]
+
+
+def test_array_sort_native_list_alias(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_max(array_sort(a))::varchar from (select regexp_substr_all('b a', '[a-z]') as a)")
+    assert cur.fetchall() == [("b",)]
+
+
+def test_array_sort_json_numbers(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_sort(parse_json('[10,2,1.5,1]'))")
+    assert indent(cur.fetchall()) == [("[\n  1,\n  1.5,\n  2,\n  10\n]",)]
+
+
+def test_array_distinct_json_numbers(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_distinct(parse_json('[1,1.0,2,2.0]'))")
+    assert indent(cur.fetchall()) == [("[\n  1,\n  2\n]",)]
+
+
+def test_array_to_string_split(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select array_to_string(split('b,a', ','), '|')")
+    assert cur.fetchall() == [("b|a",)]
+
+
+def test_array_sort_distinct_flatten(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute(
+        """
+        select array_sort(array_distinct(array_flatten(array_agg(x))))
+        from (select split('b,a', ',') as x union all select split('a,c', ','))
+        """
+    )
+    assert indent(cur.fetchall()) == [('[\n  "a",\n  "b",\n  "c"\n]',)]
+
+
 def test_array_cat_of_array_slice(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select array_cat(array_slice(array_construct(1, 2, 3), 0, 2), array_construct(4, 5)) as a")
     assert indent(cur.fetchall()) == [("[\n  1,\n  2,\n  4,\n  5\n]",)]
