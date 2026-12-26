@@ -193,9 +193,13 @@ def _json_object_sql(gen: DuckDB.Generator, expression: exp.JSONObject) -> str:
 def _sha2_sql(gen: DuckDB.Generator, expression: exp.SHA2 | exp.SHA2Digest) -> str:
     binary = isinstance(expression, exp.SHA2Digest)
     length = expression.args.get("length")
-    if length is not None and not (isinstance(length, exp.Literal) and str(length.this) == "256"):
+    size = length.this if isinstance(length, exp.Literal) else None
+    if length is None or size == "256":
+        hashed = gen.func("SHA256", expression.this)
+    elif size in ("224", "384", "512"):
+        hashed = gen.func("system.main._fs_sha2_hex", expression.this, length)
+    else:
         return gen.func("SHA2_BINARY" if binary else "SHA2", expression.this, length)
-    hashed = gen.func("SHA256", expression.this)
     return f"UNHEX({hashed})" if binary else hashed
 
 

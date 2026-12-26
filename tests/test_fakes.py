@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import re
 import tempfile
 from decimal import Decimal
@@ -757,6 +758,45 @@ def test_sha2(cur: snowflake.connector.cursor.SnowflakeCursor):
     assert cur.fetchall() == [
         ("1dbd59f661d68b90724f21084396b865497173e4d2714f4d91cf05fa5fc5e18d",) * 4,
     ]
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [
+        (224, hashlib.sha224(b"a").hexdigest()),
+        (384, hashlib.sha384(b"a").hexdigest()),
+        (512, hashlib.sha512(b"a").hexdigest()),
+    ],
+)
+def test_sha2_digest_size(cur: snowflake.connector.cursor.SnowflakeCursor, size: int, expected: str):
+    cur.execute(f"select sha2('a', {size})")
+    assert cur.fetchall() == [(expected,)]
+
+
+def test_sha2_hex_alias(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select sha2_hex('a', 512)")
+    assert cur.fetchall() == [(hashlib.sha512(b"a").hexdigest(),)]
+
+
+@pytest.mark.parametrize(
+    ("size_arg", "expected"),
+    [
+        ("", hashlib.sha256(b"a").digest()),
+        (", 224", hashlib.sha224(b"a").digest()),
+        (", 256", hashlib.sha256(b"a").digest()),
+        (", 384", hashlib.sha384(b"a").digest()),
+        (", 512", hashlib.sha512(b"a").digest()),
+    ],
+)
+def test_sha2_binary(cur: snowflake.connector.cursor.SnowflakeCursor, size_arg: str, expected: bytes):
+    cur.execute(f"select sha2_binary('a'{size_arg})")
+    assert cur.fetchall() == [(expected,)]
+
+
+@pytest.mark.parametrize("function", ["sha2", "sha2_hex", "sha2_binary"])
+def test_sha2_null_message(cur: snowflake.connector.cursor.SnowflakeCursor, function: str):
+    cur.execute(f"select {function}(null, 512)")
+    assert cur.fetchall() == [(None,)]
 
 
 def test_try_to_decimal(cur: snowflake.connector.cursor.SnowflakeCursor):

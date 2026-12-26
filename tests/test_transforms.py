@@ -565,15 +565,6 @@ def test_sha256() -> None:
         == "INSERT INTO table1 (name) SELECT SHA256('foo')"
     )
 
-    # values with hash length other than 256 are not transformed to SHA256
-    assert (
-        _gen("insert into table1 (name) select sha2('foo', 224)") == "INSERT INTO table1 (name) SELECT SHA2('foo', 224)"
-    )
-    assert (
-        _gen("insert into table1 (name) select sha2_hex('foo', 224)")
-        == "INSERT INTO table1 (name) SELECT SHA2('foo', 224)"
-    )
-
     # values with unrecognised args signature fail parsing
     with pytest.raises(snowflake.connector.errors.ProgrammingError):
         parse_one("insert into table1 (name) select sha2_hex()")
@@ -592,17 +583,32 @@ def test_sha256_binary() -> None:
         == "INSERT INTO table1 (name) SELECT UNHEX(SHA256('foo'))"
     )
 
-    # values with hash length other than 256 are not transformed to SHA256
-    assert (
-        _gen("insert into table1 (name) select sha2_binary('foo', 224)")
-        == "INSERT INTO table1 (name) SELECT SHA2_BINARY('foo', 224)"
-    )
-
     # values with unrecognised args signature fail parsing
     with pytest.raises(snowflake.connector.errors.ProgrammingError):
         parse_one("insert into table1 (name) select sha2_binary()")
     with pytest.raises(snowflake.connector.errors.ProgrammingError):
         parse_one("insert into table1 (name) select sha2_binary('foo', 256, 'wtf')")
+
+
+@pytest.mark.parametrize("function", ["sha2", "sha2_hex"])
+def test_sha224_hex(function: str) -> None:
+    assert (
+        _gen(f"insert into table1 (name) select {function}('foo', 224)")
+        == "INSERT INTO table1 (name) SELECT SYSTEM.MAIN._FS_SHA2_HEX('foo', 224)"
+    )
+
+
+def test_sha224_binary() -> None:
+    assert (
+        _gen("insert into table1 (name) select sha2_binary('foo', 224)")
+        == "INSERT INTO table1 (name) SELECT UNHEX(SYSTEM.MAIN._FS_SHA2_HEX('foo', 224))"
+    )
+
+
+def test_sha2_unsupported_size() -> None:
+    assert (
+        _gen("insert into table1 (name) select sha2('foo', 100)") == "INSERT INTO table1 (name) SELECT SHA2('foo', 100)"
+    )
 
 
 def test_numeric_agg_implicit_cast() -> None:
