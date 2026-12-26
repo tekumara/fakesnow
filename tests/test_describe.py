@@ -238,6 +238,32 @@ def test_describe_table_temporary_table_keys(dcur: snowflake.connector.cursor.Di
     ]
 
 
+def test_describe_table_temporal_precision(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute(
+        "create table t_temporal (t0 time(0), t9 time(9), ts3 timestamp_ntz(3), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6))"
+    )
+    dcur.execute("describe table t_temporal")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("T0", "TIME(0)"),
+        ("T9", "TIME(9)"),
+        ("TS3", "TIMESTAMP_NTZ(3)"),
+        ("LTZ3", "TIMESTAMP_LTZ(3)"),
+        ("TZ6", "TIMESTAMP_TZ(6)"),
+    ]
+
+
+def test_describe_temporary_table_temporal_precision(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create temporary table t_temporal_tmp (t0 time(0), ts3 timestamp(3), tz6 timestamp_tz(6))")
+    dcur.execute("describe table t_temporal_tmp")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("T0", "TIME(0)"),
+        ("TS3", "TIMESTAMP_NTZ(3)"),
+        ("TZ6", "TIMESTAMP_TZ(6)"),
+    ]
+
+
 def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """

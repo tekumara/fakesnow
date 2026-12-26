@@ -17,6 +17,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 from fakesnow.catalog.show import ShowQuery, build_show_query, describe_info_schema_sql, describe_table_sql
 from fakesnow.catalog.store import (
     TEMP_CATALOG,
+    TEMP_COLUMNS_EXT_TABLE,
     TEMP_CONSTRAINTS_TABLE,
     TEMP_INFO_COLUMNS_VIEW,
     TEMP_INFO_LOAD_HISTORY_VIEW,
@@ -38,7 +39,7 @@ from fakesnow.catalog.views import per_db_init_sql
 from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical
 from fakesnow.plan_types import infer_column_types
 from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.types import DEFAULT_VARCHAR_LENGTH, SnowflakeType, TypeKind
+from fakesnow.types import DEFAULT_TIME_SCALE, DEFAULT_VARCHAR_LENGTH, SnowflakeType, TypeKind
 
 if TYPE_CHECKING:
     from fakesnow.backend import DuckDBSession
@@ -150,6 +151,10 @@ class Catalog(TableMetadataStore):
                 source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}",
                 constraint_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}",
                 constraint_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
+                ext_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}",
+                ext_col="column_name",
+                ext_datetime_col="datetime_precision",
+                ext_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
             )
 
         table = bound.expression.find(exp.Table)
@@ -877,23 +882,40 @@ def _pop_create_comment(expression: exp.Create) -> str | None:
 
 
 _TEXT_DATA_TYPES = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT)
+_DATETIME_DATA_TYPES = (
+    exp.DataType.Type.TIME,
+    exp.DataType.Type.TIMESTAMP,
+    exp.DataType.Type.TIMESTAMPNTZ,
+    exp.DataType.Type.TIMESTAMPTZ,
+    exp.DataType.Type.TIMESTAMPLTZ,
+)
 
 
-def _text_length_from_dtype(dtype: exp.DataType) -> int:
+def _param_int_from_dtype(dtype: exp.DataType, default: int) -> int:
     if (
-        (dt_size := dtype.find(exp.DataTypeParam))
-        and isinstance(dt_size.this, exp.Literal)
-        and isinstance(dt_size.this.this, str)
+        (dt_param := dtype.find(exp.DataTypeParam))
+        and isinstance(dt_param.this, exp.Literal)
+        and isinstance(dt_param.this.this, str)
     ):
-        return int(dt_size.this.this)
-    return DEFAULT_VARCHAR_LENGTH
+        return int(dt_param.this.this)
+    return default
+
+
+def _column_meta_from_dtype(col_name: str, dtype: exp.DataType) -> ColumnMeta | None:
+    if dtype.this in _TEXT_DATA_TYPES:
+        return ColumnMeta(col_name, char_max_length=_param_int_from_dtype(dtype, DEFAULT_VARCHAR_LENGTH))
+    if dtype.this in _DATETIME_DATA_TYPES:
+        precision = _param_int_from_dtype(dtype, DEFAULT_TIME_SCALE)
+        data_type = TypeKind.TIMESTAMP_TZ if dtype.this == exp.DataType.Type.TIMESTAMPTZ else None
+        return ColumnMeta(col_name, datetime_precision=precision, data_type=data_type)
+    return None
 
 
 def _extract_column_meta(
     expression: exp.Create | exp.Alter,
     existing_columns: set[str] | None = None,
 ) -> list[ColumnMeta]:
-    """Extract DuckDB-erased column metadata (VARCHAR lengths and TIMESTAMP_TZ overrides).
+    """Extract DuckDB-erased column metadata (VARCHAR lengths, temporal precisions, TIMESTAMP_TZ overrides).
 
     DuckDB TIMESTAMPTZ defaults to TIMESTAMP_LTZ, so only TIMESTAMP_TZ needs a data_type override.
     For ALTER COLUMN SET DATA TYPE, emitting ColumnMeta(col) with None fields clears prior overrides.
@@ -914,26 +936,21 @@ def _extract_column_meta(
         if isinstance(e, exp.ColumnDef) and isinstance(e.kind, exp.DataType) and (col_name := ident_logical(e.this)):
             if e.args.get("exists") and existing_columns and col_name in existing_columns:
                 continue
-            if e.kind.this in _TEXT_DATA_TYPES:
-                metas.append(ColumnMeta(col_name, char_max_length=_text_length_from_dtype(e.kind)))
-            elif e.kind.this == exp.DataType.Type.TIMESTAMPTZ:
-                metas.append(ColumnMeta(col_name, data_type=TypeKind.TIMESTAMP_TZ))
+            if meta := _column_meta_from_dtype(col_name, e.kind):
+                metas.append(meta)
         elif (
             isinstance(e, exp.AlterColumn)
             and isinstance(dtype := e.args.get("dtype"), exp.DataType)
             and (col_name := _column_name(e.this))
         ):
-            if dtype.this in _TEXT_DATA_TYPES:
-                metas.append(ColumnMeta(col_name, char_max_length=_text_length_from_dtype(dtype)))
-            elif dtype.this == exp.DataType.Type.TIMESTAMPTZ:
-                metas.append(ColumnMeta(col_name, data_type=TypeKind.TIMESTAMP_TZ))
-            else:
-                metas.append(ColumnMeta(col_name))
+            metas.append(_column_meta_from_dtype(col_name, dtype) or ColumnMeta(col_name))
         elif not isinstance(e, (exp.ColumnDef, exp.AlterColumn)):
             dts = [dt for dt in e.find_all(exp.DataType) if dt.this in _TEXT_DATA_TYPES]
             col_name = e.alias if isinstance(e, exp.Alias) else e.name
             if dts and col_name:
-                size = _text_length_from_dtype(dts[0]) if len(dts) == 1 else DEFAULT_VARCHAR_LENGTH
+                size = (
+                    _param_int_from_dtype(dts[0], DEFAULT_VARCHAR_LENGTH) if len(dts) == 1 else DEFAULT_VARCHAR_LENGTH
+                )
                 metas.append(ColumnMeta(col_name, char_max_length=size))
 
     return metas
