@@ -887,6 +887,65 @@ def test_identifier_table_rejects_reserved_column_name(cur: snowflake.connector.
     assert (excinfo.value.errno, excinfo.value.sqlstate) == (1003, "42000")
 
 
+def test_identifier_table_alias(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table a (id int)")
+    cur.execute("insert into a values (1), (2)")
+    cur.execute("select e.id from identifier('a') e order by id")
+    assert cur.fetchall() == [(1,), (2,)]
+
+
+@pytest.mark.parametrize(
+    ("dml", "expected"),
+    [
+        pytest.param(
+            "update target set val = 'new' from identifier('a') join b on a.id = b.id where target.id = a.id",
+            [(1, "new"), (2, "orig")],
+            id="update-from-join",
+        ),
+        pytest.param(
+            "delete from target using identifier('a') join b on a.id = b.id where target.id = a.id",
+            [(2, "orig")],
+            id="delete-using-join",
+        ),
+    ],
+)
+def test_identifier_dml_preserves_join(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    dml: str,
+    expected: list[tuple[int, str]],
+):
+    cur.execute("create table target (id int, val varchar)")
+    cur.execute("insert into target values (1, 'orig'), (2, 'orig')")
+    cur.execute("create table a (id int)")
+    cur.execute("insert into a values (1), (2)")
+    cur.execute("create table b (id int)")
+    cur.execute("insert into b values (1)")
+
+    cur.execute(dml)
+    cur.execute("select * from target order by id")
+    assert cur.fetchall() == expected
+
+
+def test_identifier_join_resolves_nested_identifier(_fakesnow: None):
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table target (id int, val varchar)")
+        cur.execute("insert into target values (1, 'orig'), (2, 'orig')")
+        cur.execute("create table a (id int)")
+        cur.execute("insert into a values (1), (2)")
+        cur.execute("create table b (id int)")
+        cur.execute("insert into b values (1)")
+
+        cur.execute(
+            "update target set val = 'new' from identifier(?) join identifier(?) on a.id = b.id where target.id = a.id",
+            ("a", "b"),
+        )
+        cur.execute("select * from target order by id")
+        assert cur.fetchall() == [(1, "new"), (2, "orig")]
+
+
 def test_timestamp_ltz_with_precision(cur: snowflake.connector.cursor.SnowflakeCursor):
     # snowflake accepts a precision on TIMESTAMP_LTZ, duckdb's TIMESTAMPTZ does not
     cur.execute("CREATE TABLE example (ts TIMESTAMP_LTZ(9))")

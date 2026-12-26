@@ -382,34 +382,33 @@ def _resolve_dynamic_identifiers(expression: Expr, binder: ParamBinder) -> Expr:
                 sqlstate="42000",
             )
         if is_single_quoted:
-            return exp.Table(this=exp.Identifier(this=inner, quoted=True))
+            parts = [exp.Identifier(this=inner, quoted=True)]
+        else:
+            parts = []
+            for p in val.split("."):
+                if p.startswith('"') and p.endswith('"'):
+                    parts.append(exp.Identifier(this=p[1:-1], quoted=True))
+                elif p.lower() in SNOWFLAKE_RESERVED_NAMES:
+                    # Quote reserved names so FakesnowDuckDB leaves only real SQL keywords unquoted;
+                    # uppercase first because quoted lowercase identifiers are treated as case-sensitive.
+                    parts.append(exp.Identifier(this=p.upper(), quoted=True))
+                else:
+                    parts.append(exp.Identifier(this=p, quoted=False))
+            if len(parts) > 3:
+                parts = [exp.Identifier(this=val, quoted=False)]
 
-        parts: list[exp.Identifier] = []
-        for p in val.split("."):
-            if p.startswith('"') and p.endswith('"'):
-                parts.append(exp.Identifier(this=p[1:-1], quoted=True))
-            elif p.lower() in SNOWFLAKE_RESERVED_NAMES:
-                # Quote reserved names so FakesnowDuckDB leaves only real SQL keywords unquoted;
-                # uppercase first because quoted lowercase identifiers are treated as case-sensitive.
-                parts.append(exp.Identifier(this=p.upper(), quoted=True))
-            else:
-                parts.append(exp.Identifier(this=p, quoted=False))
-        if len(parts) == 1:
-            return exp.Table(this=parts[0])
-        if len(parts) == 2:
-            return exp.Table(this=parts[1], db=parts[0])
-        if len(parts) == 3:
-            return exp.Table(this=parts[2], db=parts[1], catalog=parts[0])
-        return exp.Table(this=exp.Identifier(this=val, quoted=False))
+        if node.args.get("db") or node.args.get("catalog"):
+            # outer qualifiers outside IDENTIFIER(...) were dropped
+            node.meta["identifier"] = True
+        # Update name parts in place so alias, joins, pivots, sample, etc. are preserved
+        # and transform() still recurses into children (e.g. joined IDENTIFIER() tables).
+        catalog, db, this = [None, None, *parts][-3:]
+        node.set("this", this)
+        node.set("db", db)
+        node.set("catalog", catalog)
+        return node
 
-    def _mark(node: Expr) -> Expr:
-        resolved = _transform(node)
-        if resolved is not node and any(key != "this" and value for key, value in node.args.items()):
-            # its qualifiers and clauses outside IDENTIFIER(...) were dropped
-            resolved.meta["identifier"] = True
-        return resolved
-
-    return expression.transform(_mark, copy=False)
+    return expression.transform(_transform, copy=False)
 
 
 def _is_tag_nop(expression: Expr) -> bool:
