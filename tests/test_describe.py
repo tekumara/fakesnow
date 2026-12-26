@@ -264,6 +264,27 @@ def test_describe_temporary_table_temporal_precision(dcur: snowflake.connector.c
     ]
 
 
+def test_describe_table_binary_length(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table t_bin (b18 binary(18), vb16 varbinary(16), b binary)")
+    dcur.execute("describe table t_bin")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("B18", "BINARY(18)"),
+        ("VB16", "BINARY(16)"),
+        ("B", "BINARY(8388608)"),
+    ]
+
+
+def test_describe_temporary_table_binary_length(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create temporary table t_bin_tmp (b18 binary(18), b binary)")
+    dcur.execute("describe table t_bin_tmp")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("B18", "BINARY(18)"),
+        ("B", "BINARY(8388608)"),
+    ]
+
+
 def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """
