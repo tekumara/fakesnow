@@ -53,6 +53,7 @@ class BoundStatement:
     target: ResolvedTable | None
     _commit: Callable[[bool], None]
     no_op: bool = False
+    status_message: str | None = None
 
     def commit(self, *, in_transaction: bool) -> None:
         self._commit(in_transaction)
@@ -219,6 +220,7 @@ class Catalog(TableMetadataStore):
         effects: list[Callable[[], None]] = []
         resolved_target: ResolvedTable | None = None
         infer_source: Expr | None = None
+        status_message: str | None = None
 
         def _commit(in_transaction: bool) -> None:
             for op in effects:
@@ -227,7 +229,9 @@ class Catalog(TableMetadataStore):
                 self.prune_orphaned_temps()
 
         def make_bound(target: ResolvedTable | None, *, no_op: bool = False) -> BoundStatement:
-            return BoundStatement(expression=expression, target=target, _commit=_commit, no_op=no_op)
+            return BoundStatement(
+                expression=expression, target=target, _commit=_commit, no_op=no_op, status_message=status_message
+            )
 
         live = self.live_temp_tables()
         skip_ids: set[int] = set()
@@ -237,7 +241,7 @@ class Catalog(TableMetadataStore):
             "TABLE",
             "VIEW",
         ):
-            resolved_target, infer_source = self._prepare_create_relation(
+            resolved_target, infer_source, table_already_exists = self._prepare_create_relation(
                 expression,
                 current_database,
                 current_schema,
@@ -247,6 +251,8 @@ class Catalog(TableMetadataStore):
                 is_temporary=bool(expression.find(exp.TemporaryProperty)),
                 kind="VIEW" if create_kind == "VIEW" else "TABLE",
             )
+            if table_already_exists and resolved_target is not None:
+                status_message = f"{resolved_target.table} already exists, statement succeeded."
         elif (
             isinstance(expression, exp.Comment)
             and str(expression.args.get("kind") or "").upper() == "TABLE"
@@ -277,6 +283,15 @@ class Catalog(TableMetadataStore):
                 effects,
                 skip_ids,
             )
+            if (
+                drop_kind == "TABLE"
+                and expression.args.get("exists")
+                and isinstance(resolved_target, PermanentTable)
+                and not self.permanent_relation_exists(
+                    resolved_target.database, resolved_target.schema, resolved_target.table
+                )
+            ):
+                status_message = f"Drop statement executed successfully ({resolved_target.table} already dropped)."
         elif isinstance(expression, exp.Alter) and (
             (alter_kind := str(expression.args.get("kind") or "").upper()) == "TABLE"
             or (alter_kind == "VIEW" and _alter_rename_target(expression) is not None)
@@ -343,10 +358,10 @@ class Catalog(TableMetadataStore):
         *,
         is_temporary: bool,
         kind: RelationKind = "TABLE",
-    ) -> tuple[ResolvedTable | None, Expr | None]:
+    ) -> tuple[ResolvedTable | None, Expr | None, bool]:
         target = _extract_target_table(expression.this)
         if target is None:
-            return None, None
+            return None, None, False
         skip_ids.add(id(target))
 
         # Always strip Snowflake's COMMENT = ... property before DuckDB sees the statement.
@@ -362,7 +377,7 @@ class Catalog(TableMetadataStore):
         db = ident_logical(target.args.get("catalog")) or current_database
         schema = ident_logical(target.args.get("db")) or current_schema
         if not (db and schema and table_name):
-            return None, None
+            return None, None, False
 
         if_not_exists = bool(expression.args.get("exists"))
         replaced_temp: TempTable | None = None
@@ -388,7 +403,7 @@ class Catalog(TableMetadataStore):
                 if if_not_exists:
                     # Let DuckDB treat CREATE TEMPORARY TABLE IF NOT EXISTS <existing> as a no-op.
                     _set_temp_target(target, existing.physical_name)
-                    return existing, None
+                    return existing, None, kind == "TABLE"
                 if not replace:
                     raise snowflake.connector.errors.ProgrammingError(
                         msg=f"SQL compilation error:\nObject '{table_name}' already exists.",
@@ -417,7 +432,12 @@ class Catalog(TableMetadataStore):
             resolved = PermanentTable(database=db, schema=schema, table=table_name)
             if if_not_exists and self.permanent_relation_exists(db, schema, table_name):
                 # DuckDB treats CREATE TABLE/VIEW IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
-                return resolved, None
+                table_already_exists = (
+                    kind == "TABLE"
+                    and not expression.args.get("replace")
+                    and self.permanent_table_exists_exact(db, schema, table_name)
+                )
+                return resolved, None, table_already_exists
 
         # Capture LIKE source before rewriting references so we can propagate VARCHAR(N) lengths and TZ types.
         like_source = (
@@ -450,7 +470,7 @@ class Catalog(TableMetadataStore):
             isinstance(e, exp.ColumnDef) for e in expression.this.expressions
         )
         infer_source = expression.expression if isinstance(expression.expression, Expr) and not has_col_defs else None
-        return resolved, infer_source
+        return resolved, infer_source, False
 
     def _prepare_table_comment(
         self,

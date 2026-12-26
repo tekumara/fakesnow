@@ -343,6 +343,17 @@ def test_description_create_alter_drop_table(dcur: snowflake.connector.cursor.Di
     assert dcur.description == [ResultMetadata(name='status', type_code=2, display_size=16777216, internal_size=16777216, precision=None, scale=None, is_nullable=True)]  # fmt: skip
 
 
+def test_create_table_if_not_exists_status(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table t (id int)")
+    dcur.execute("create table if not exists t (id int)")
+    assert dcur.fetchall() == [{"status": "T already exists, statement succeeded."}]
+
+
+def test_drop_table_if_exists_status(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("drop table if exists missing")
+    assert dcur.fetchall() == [{"status": "Drop statement executed successfully (MISSING already dropped)."}]
+
+
 def test_description_create_drop_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("create view example(id) as select 1")
     assert dcur.fetchall() == [{"status": "View EXAMPLE successfully created."}]
