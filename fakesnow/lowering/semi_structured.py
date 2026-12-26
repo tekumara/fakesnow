@@ -130,13 +130,6 @@ def _json_list_keys(items: exp.Identifier) -> Expr:
     return exp.func("list_transform", items.copy(), exp.Lambda(this=key, expressions=[value]))
 
 
-def _first_occurrences(items: exp.Identifier, keys: exp.Identifier) -> Expr:
-    value, index = map(exp.to_identifier, ("value", "idx"))
-    key = exp.func("list_extract", keys.copy(), index.copy())
-    first = exp.EQ(this=exp.func("list_position", keys.copy(), key), expression=index.copy())
-    return exp.func("list_filter", items.copy(), exp.Lambda(this=first, expressions=[value, index]))
-
-
 def array_list_operation(expression: Expr) -> Expr:
     """Accept arrays stored as JSON as well as native LISTs."""
     operand = expression.this
@@ -152,8 +145,11 @@ def array_list_operation(expression: Expr) -> Expr:
     items = exp.to_identifier("items")
     values = exp.cast(exp.cast(operand, "JSON"), exp.DataType(this=exp.DType.USERDEFINED, kind="JSON[]"))
     if isinstance(expression, exp.ArrayDistinct):
-        keys = exp.to_identifier("keys")
-        result = _with_list(_json_list_keys(items), keys, _first_occurrences(items, keys))
+        keys, value, index = map(exp.to_identifier, ("keys", "value", "idx"))
+        key = exp.func("list_extract", keys.copy(), index.copy())
+        first = exp.EQ(this=exp.func("list_position", keys.copy(), key), expression=index.copy())
+        filtered = exp.func("list_filter", items.copy(), exp.Lambda(this=first, expressions=[value, index]))
+        result = _with_list(_json_list_keys(items), keys, filtered)
     elif isinstance(expression, exp.ArraySort):
         ascending, nulls_first = array_sort_order(expression) or (True, False)
         positions = exp.func(

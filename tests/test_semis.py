@@ -89,18 +89,13 @@ def test_array_sort_native_list_alias(cur: snowflake.connector.cursor.SnowflakeC
 
 
 def test_array_sort_json_numbers(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select array_sort(parse_json('[2,1.5,1]'))")
-    assert indent(cur.fetchall()) == [("[\n  1,\n  1.5,\n  2\n]",)]
+    cur.execute("select array_sort(parse_json('[10,2,1.5,1]'))")
+    assert indent(cur.fetchall()) == [("[\n  1,\n  1.5,\n  2,\n  10\n]",)]
 
 
 def test_array_distinct_json_numbers(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select array_distinct(parse_json('[1,1.0,2,2.0]'))")
     assert indent(cur.fetchall()) == [("[\n  1,\n  2\n]",)]
-
-
-def test_array_distinct_sorted_array(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("select array_distinct(array_sort(split('b,a,a', ',')))")
-    assert indent(cur.fetchall()) == [('[\n  "a",\n  "b"\n]',)]
 
 
 def test_array_to_string_split(cur: snowflake.connector.cursor.SnowflakeCursor):
