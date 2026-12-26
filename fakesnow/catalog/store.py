@@ -10,6 +10,7 @@ from typing import Any, Literal, NamedTuple, cast
 
 import duckdb
 import snowflake.connector.errors
+import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import exp
 
@@ -529,6 +530,154 @@ class TableMetadataStore:
                 f"WHERE {db_col} = ? AND {schema_col} = ? AND {tbl_col} = ?",
                 params,
             )
+
+    def move_permanent_table(self, old: PermanentTable, new: PermanentTable) -> None:
+        """Move a permanent table across schemas or databases by recreating its DDL, data, comments, and metadata."""
+        enc_old = _enc_key(old.database, old.schema, old.table)
+        enc_new = _enc_key(new.database, new.schema, new.table)
+        rows = self._duck_conn.execute(
+            """
+            SELECT sql, comment FROM duckdb_tables()
+            WHERE NOT temporary
+              AND upper(database_name) = upper(?)
+              AND upper(schema_name) = upper(?)
+              AND table_name = ?
+            LIMIT 1
+            """,
+            [*enc_old],
+        ).fetchall()
+        if not rows:
+            return
+        ddl_sql, table_comment = rows[0]
+        col_comments = self._duck_conn.execute(
+            """
+            SELECT column_name, comment FROM duckdb_columns()
+            WHERE upper(database_name) = upper(?)
+              AND upper(schema_name) = upper(?)
+              AND table_name = ?
+              AND comment IS NOT NULL
+            """,
+            [*enc_old],
+        ).fetchall()
+
+        create_expr = sqlglot.parse_one(ddl_sql, read="duckdb")
+        assert isinstance(create_expr, exp.Create) and isinstance(create_expr.this, exp.Schema)
+        create_expr.this.set(
+            "this",
+            exp.Table(
+                catalog=exp.Identifier(this=enc_new[0], quoted=True),
+                db=exp.Identifier(this=enc_new[1], quoted=True),
+                this=exp.Identifier(this=enc_new[2], quoted=True),
+            ),
+        )
+        self._duck_conn.execute(create_expr.sql(dialect="duckdb"))
+        self._duck_conn.execute(f"INSERT INTO {new.duckdb_table_sql()} SELECT * FROM {old.duckdb_table_sql()}")
+
+        if table_comment is not None:
+            self.write_table_comment(new, table_comment)
+        for col_name, col_comment in col_comments:
+            col_sql = exp.Identifier(this=col_name, quoted=True).sql(dialect="duckdb")
+            comment_lit = exp.Literal.string(col_comment).sql(dialect="duckdb")
+            self._duck_conn.execute(f"COMMENT ON COLUMN {new.duckdb_table_sql()}.{col_sql} IS {comment_lit}")
+
+        self.rename_permanent_table_meta(old, new)
+        if old.database.upper() == new.database.upper():
+            self._duck_conn.execute(
+                f"UPDATE {_load_history_table_sql(new.database)} "
+                "SET SCHEMA_NAME = ?, TABLE_NAME = ? "
+                "WHERE SCHEMA_NAME = ? AND TABLE_NAME = ?",
+                [new.schema, new.table, old.schema, old.table],
+            )
+        self._duck_conn.execute(f"DROP TABLE {old.duckdb_table_sql()}")
+
+    def rename_schema(self, database: str, old_schema: str, new_schema: str) -> None:
+        """Emulate ALTER SCHEMA RENAME TO in DuckDB by moving objects to a new schema and dropping the old one."""
+        enc_db = encode_ident(database)
+        enc_old = encode_ident(old_schema)
+        enc_new = encode_ident(new_schema)
+        db_sql = exp.Identifier(this=enc_db, quoted=True).sql(dialect="duckdb")
+        old_sql = exp.Identifier(this=enc_old, quoted=True).sql(dialect="duckdb")
+        new_sql = exp.Identifier(this=enc_new, quoted=True).sql(dialect="duckdb")
+
+        self._duck_conn.execute(f"CREATE SCHEMA {db_sql}.{new_sql}")
+
+        tables = self._duck_conn.execute(
+            """
+            SELECT table_name FROM duckdb_tables()
+            WHERE NOT temporary
+              AND upper(database_name) = upper(?)
+              AND upper(schema_name) = upper(?)
+            """,
+            [enc_db, enc_old],
+        ).fetchall()
+        for (table_name,) in tables:
+            logical_table = decode_ident(str(table_name))
+            self.move_permanent_table(
+                PermanentTable(database, old_schema, logical_table),
+                PermanentTable(database, new_schema, logical_table),
+            )
+
+        views = self._duck_conn.execute(
+            """
+            SELECT view_name, sql FROM duckdb_views()
+            WHERE NOT temporary
+              AND upper(database_name) = upper(?)
+              AND upper(schema_name) = upper(?)
+            """,
+            [enc_db, enc_old],
+        ).fetchall()
+        for view_name, view_sql in views:
+            view_expr = sqlglot.parse_one(view_sql, read="duckdb")
+            assert isinstance(view_expr, exp.Create)
+            view_expr.set(
+                "this",
+                exp.Table(
+                    catalog=exp.Identifier(this=enc_db, quoted=True),
+                    db=exp.Identifier(this=enc_new, quoted=True),
+                    this=exp.Identifier(this=view_name, quoted=True),
+                ),
+            )
+            if view_expr.expression is not None:
+                for ref in view_expr.expression.find_all(exp.Table):
+                    if isinstance(ref.args.get("db"), exp.Identifier) and ref.db.upper() == enc_old.upper():
+                        ref.set("db", exp.Identifier(this=enc_new, quoted=True))
+            self._duck_conn.execute(view_expr.sql(dialect="duckdb"))
+            logical_view = decode_ident(str(view_name))
+            self.rename_permanent_table_meta(
+                PermanentTable(database, old_schema, logical_view),
+                PermanentTable(database, new_schema, logical_view),
+            )
+
+        if self._initialized:
+            new_oid = self.schema_oid(database, new_schema)
+            assert new_oid is not None
+            self._duck_conn.execute(
+                f"""
+                UPDATE {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE}
+                SET schema_name = ?, owner_schema_oid = ?
+                WHERE upper(database_name) = upper(?) AND upper(schema_name) = upper(?)
+                """,
+                [enc_new, new_oid, enc_db, enc_old],
+            )
+
+        self._duck_conn.execute(
+            """
+            UPDATE _fs_global._fs_information_schema._fs_stages
+            SET schema_name = ?
+            WHERE database_name = ? AND schema_name = ?
+            """,
+            [new_schema, database, old_schema],
+        )
+        self._duck_conn.execute(
+            """
+            UPDATE _fs_global._fs_information_schema._fs_file_formats
+            SET schema_name = ?
+            WHERE database_name = ? AND schema_name = ?
+            """,
+            [new_schema, database, old_schema],
+        )
+
+        self._duck_conn.execute(f"DROP SCHEMA {db_sql}.{old_sql} CASCADE")
 
     def _constraint_target(self, target: ResolvedTable) -> tuple[str, str, list[str]]:
         if isinstance(target, TempTable):

@@ -565,6 +565,50 @@ def raw_identifier(name: str, *, quoted: bool | None = None) -> exp.Identifier:
     return ident
 
 
+_ALTER_SCHEMA_RENAME_RE = re.compile(r"^\s*SCHEMA\s+(?P<rest>.+\bRENAME\s+TO\b.+)$", re.IGNORECASE | re.DOTALL)
+
+
+def _to_schema_table(table: exp.Table) -> exp.Table | None:
+    if table.args.get("catalog") is not None or not isinstance(table.this, exp.Identifier):
+        return None
+    return exp.Table(catalog=table.args.get("db"), db=table.this)
+
+
+def _rewrite_alter_schema_rename(expression: Expr) -> Expr:
+    if (
+        not isinstance(expression, exp.Command)
+        or str(expression.this).upper() != "ALTER"
+        or not isinstance(expression.expression, str)
+    ):
+        return expression
+    match = _ALTER_SCHEMA_RENAME_RE.match(expression.expression)
+    if not match:
+        return expression
+    try:
+        parsed = sqlglot.parse_one(f"ALTER TABLE {match.group('rest')}", read=_Snowflake)
+    except ParseError:
+        return expression
+    actions = parsed.args.get("actions") or []
+    if (
+        not isinstance(parsed, exp.Alter)
+        or not isinstance(parsed.this, exp.Table)
+        or len(actions) != 1
+        or not isinstance(actions[0], exp.AlterRename)
+        or not isinstance(actions[0].this, exp.Table)
+    ):
+        return expression
+    old_schema = _to_schema_table(parsed.this)
+    new_schema = _to_schema_table(actions[0].this)
+    if old_schema is None or new_schema is None:
+        return expression
+    return exp.Alter(
+        this=old_schema,
+        kind="SCHEMA",
+        exists=bool(parsed.args.get("exists")),
+        actions=[exp.AlterRename(this=new_schema)],
+    )
+
+
 def parse_one(command: str) -> Expr:
     try:
         expressions = [
@@ -582,7 +626,7 @@ def parse_one(command: str) -> Expr:
             errno=8,
             sqlstate="0A000",
         )
-    return expressions[0]
+    return _rewrite_alter_schema_rename(expressions[0])
 
 
 def statement_type_of(expression: Expr) -> StatementType:
