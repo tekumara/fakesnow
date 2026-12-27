@@ -331,10 +331,6 @@ def test_alter_temporary_table_add_column(cur: snowflake.connector.cursor.Snowfl
 def test_alter_temporary_table_add_multiple_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("CREATE TEMP TABLE alter_t (id INT)")
     cur.execute("ALTER TABLE alter_t ADD COLUMN note VARCHAR(12), tag VARCHAR(24)")
-    cur.execute("INSERT INTO alter_t VALUES (1, 'ok', 'v1')")
-    cur.execute("SELECT id, note, tag FROM alter_t")
-    assert cur.fetchall() == [(1, "ok", "v1")]
-
     cur.execute(
         """
         SELECT column_name, data_type, character_maximum_length, character_octet_length

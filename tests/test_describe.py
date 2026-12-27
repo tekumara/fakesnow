@@ -291,6 +291,10 @@ def test_describe_temporary_table_alter_add_multiple_columns_temporal(
         ("C", "TIME(3)"),
     ]
 
+
+def test_cursor_type_after_temporary_table_add_multiple_columns(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create temporary table example_t (id int)")
+    dcur.execute("alter table example_t add column a int, b timestamp_tz")
     dcur.execute("select b from example_t")
     assert dcur.description is not None
     assert dcur.description[0].type_code == 7
