@@ -264,6 +264,82 @@ def test_describe_temporary_table_temporal_precision(dcur: snowflake.connector.c
     ]
 
 
+@pytest.mark.parametrize("kind", ["", "TEMP"], ids=["permanent", "temporary"])
+def test_describe_table_alter_add_multiple_columns(dcur: snowflake.connector.cursor.DictCursor, kind: str) -> None:
+    dcur.execute(f"create {kind} table example (x varchar(10))")
+    dcur.execute("alter table example add column y varchar(20), z varchar(30)")
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("X", "VARCHAR(10)"),
+        ("Y", "VARCHAR(20)"),
+        ("Z", "VARCHAR(30)"),
+    ]
+
+
+def test_describe_temporary_table_alter_add_multiple_columns_temporal(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute("create temporary table example_t (id int)")
+    dcur.execute("alter table example_t add column a int, b timestamp_tz, c time(3)")
+    dcur.execute("describe table example_t")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("ID", "NUMBER(38,0)"),
+        ("A", "NUMBER(38,0)"),
+        ("B", "TIMESTAMP_TZ(9)"),
+        ("C", "TIME(3)"),
+    ]
+
+    dcur.execute("select b from example_t")
+    assert dcur.description is not None
+    assert dcur.description[0].type_code == 7
+
+
+@pytest.mark.parametrize("kind", ["", "TEMP"], ids=["permanent", "temporary"])
+def test_describe_table_alter_rename_column_preserves_varchar_length(
+    dcur: snowflake.connector.cursor.DictCursor, kind: str
+) -> None:
+    dcur.execute(f"create {kind} table example (x varchar(10))")
+    dcur.execute("alter table example rename column x to z")
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [("Z", "VARCHAR(10)")]
+
+
+@pytest.mark.parametrize("kind", ["", "TEMP"], ids=["permanent", "temporary"])
+def test_describe_table_alter_add_column_if_not_exists_preserves_varchar_length(
+    dcur: snowflake.connector.cursor.DictCursor, kind: str
+) -> None:
+    dcur.execute(f"create {kind} table example (x varchar(10))")
+    dcur.execute("alter table example add column if not exists x varchar(20)")
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [("X", "VARCHAR(10)")]
+
+
+@pytest.mark.parametrize("kind", ["", "TEMP"], ids=["permanent", "temporary"])
+def test_describe_table_alter_drop_and_rename_clears_previous_varchar_length(
+    dcur: snowflake.connector.cursor.DictCursor, kind: str
+) -> None:
+    dcur.execute(f"create {kind} table example (x varchar(10), y varchar)")
+    dcur.execute("alter table example drop column x")
+    dcur.execute("alter table example rename column y to x")
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [("X", "VARCHAR(16777216)")]
+
+
+def test_describe_table_alter_if_exists_missing_rename_preserves_varchar_length(
+    dcur: snowflake.connector.cursor.DictCursor,
+) -> None:
+    dcur.execute("create table example (x varchar(10))")
+    dcur.execute("alter table if exists missing rename to example")
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [("X", "VARCHAR(10)")]
+
+
 def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """
