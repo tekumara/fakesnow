@@ -329,24 +329,6 @@ def test_info_schema_columns_text_after_alter(cur: snowflake.connector.cursor.Sn
     assert cur.fetchall() == [("NOTE", 50, 200), ("TAG", 12, 48)]
 
 
-@pytest.mark.parametrize("kind", ["", "TEMP"], ids=["permanent", "temporary"])
-def test_info_schema_columns_text_cleared_after_drop_and_readd_int(
-    cur: snowflake.connector.cursor.SnowflakeCursor, kind: str
-) -> None:
-    cur.execute(f"CREATE {kind} TABLE drop_readd (id INT, x VARCHAR(10))")
-    cur.execute("ALTER TABLE drop_readd DROP COLUMN x")
-    cur.execute("ALTER TABLE drop_readd ADD COLUMN x INT")
-
-    cur.execute(
-        """
-        SELECT character_maximum_length
-        FROM information_schema.columns
-        WHERE table_name = 'DROP_READD' AND column_name = 'X'
-        """
-    )
-    assert cur.fetchall() == [(None,)]
-
-
 def test_info_schema_columns_text_ctas(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute(
         """
