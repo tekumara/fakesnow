@@ -14,6 +14,7 @@ from typing import Protocol
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 import pytz
 import requests
@@ -1100,6 +1101,13 @@ def test_server_types(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
             2,
         )
     ]
+
+
+def test_server_sum_arrow_int64(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    scur.execute("SELECT SUM(x) FROM (SELECT 1 as x)")
+    table = scur.fetch_arrow_all()
+    assert table is not None
+    assert table.schema.field(0).type == pa.int64()
 
 
 @pytest.mark.parametrize("type_", ["timestamp_ntz", "timestamp_ltz", "timestamp_tz"])

@@ -1086,6 +1086,19 @@ def test_numeric_aggs_distinct(dcur: snowflake.connector.cursor.DictCursor):
     assert dcur.fetchone() == {"S_DISTINCT": 3}
 
 
+def test_sum_returns_int(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT SUM(x) FROM (SELECT 1 as x)")
+    row = cur.fetchone()
+    assert row == (1,)
+    assert isinstance(row[0], int)
+
+
+def test_sum_fetch_pandas_int64(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT SUM(x) FROM (SELECT 1 as x)")
+    df = cur.fetch_pandas_all()
+    assert df.iloc[:, 0].dtype == "int64"
+
+
 def test_numeric_aggs_decimal_precision(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("CREATE TABLE t_dec_agg (d DECIMAL(20, 10))")
     dcur.execute("INSERT INTO t_dec_agg VALUES (100000000.0000000001), (123456789.9876543209), (0.0000000000)")
