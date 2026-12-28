@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from decimal import Decimal
 
@@ -503,7 +504,11 @@ def test_get_query_status_after_execute_async(conn: snowflake.connector.Snowflak
         sfqid = cur.sfqid
         assert sfqid
 
+    deadline = time.monotonic() + 10
     status = conn.get_query_status(sfqid)
+    while conn.is_still_running(status) and time.monotonic() < deadline:
+        time.sleep(0.1)
+        status = conn.get_query_status(sfqid)
     assert status == QueryStatus.SUCCESS
     assert not conn.is_still_running(status)
 
