@@ -112,7 +112,9 @@ def test_array_agg_within_group(dcur: snowflake.connector.cursor.DictCursor):
     ]
     dcur.executemany("INSERT INTO TABLE1 VALUES (%s, %s)", values)
 
-    dcur.execute("SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount DESC) amounts FROM table1 GROUP BY id")
+    dcur.execute(
+        "SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount DESC) amounts FROM table1 GROUP BY id ORDER BY id"
+    )
     rows = dcur.fetchall()
 
     assert dindent(rows) == [
@@ -120,7 +122,9 @@ def test_array_agg_within_group(dcur: snowflake.connector.cursor.DictCursor):
         {"ID": 2, "AMOUNTS": "[\n  50,\n  40\n]"},
     ]
 
-    dcur.execute("SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount ASC) amounts FROM table1 GROUP BY id")
+    dcur.execute(
+        "SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount ASC) amounts FROM table1 GROUP BY id ORDER BY id"
+    )
     rows = dcur.fetchall()
 
     assert dindent(rows) == [

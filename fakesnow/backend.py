@@ -212,6 +212,16 @@ def materialize_relation(relation: DuckDBPyRelation) -> tuple[pa.Table, tuple[Co
     table = relation.to_arrow_table()
     if decoded_names != table.column_names:
         table = table.rename_columns(decoded_names)
+    for i, type_ in enumerate(relation.types):
+        # Preserve integer results for Snowflake's default fixed-point type.
+        if str(type_) == "DECIMAL(38,0)":
+            column = table.column(i)
+            field = table.schema.field(i)
+            try:
+                column = column.cast(pa.int64())
+            except pa.ArrowInvalid:
+                field = field.with_metadata({b"fakesnow_integer": b"true"})
+            table = table.set_column(i, field.with_type(column.type), column)
     return table, columns
 
 

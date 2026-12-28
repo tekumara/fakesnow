@@ -423,7 +423,7 @@ class FakesnowDuckDB(DuckDB):
                 kind == exp.DataType.Type.DECIMAL
                 and (not expression.expressions or expression.expressions == _NUMBER_38_0)
             ):
-                return "BIGINT"
+                return "DECIMAL(38, 0)"
             return super().datatype_sql(expression)
 
         def split_sql(self, expression: exp.Split) -> str:
