@@ -176,8 +176,7 @@ class FakeSnowflakeCursor:
         return self
 
     def __next__(self) -> dict | tuple:
-        if self._result is None:
-            self._open_result(for_iteration=True)
+        self._open_result(for_iteration=True)
         row = self.fetchone()
         if row is None:
             raise StopIteration
@@ -324,7 +323,7 @@ class FakeSnowflakeCursor:
         size = size or self.arraysize
         tslice = self._open_result().table.slice(offset=self._fetch_index, length=size)
         self._fetch_index += size
-        return list(_iter_arrow_dicts(tslice)) if self._use_dict_result else list(_iter_arrow_tuples(tslice))
+        return _arrow_dicts(tslice) if self._use_dict_result else list(_iter_arrow_tuples(tslice))
 
     def get_result_batches(self) -> list[ResultBatch] | None:
         if self._result is None:
@@ -376,7 +375,7 @@ class FakeResultBatch(ResultBatch):
         self, *args: Any, **kwargs: Any
     ) -> Iterator[dict | Exception] | Iterator[tuple | Exception] | Iterator[pa.Table] | Iterator[pd.DataFrame]:
         if self._use_dict_result:
-            return _iter_arrow_dicts(self._batch)
+            return iter(_arrow_dicts(self._batch))
         return _iter_arrow_tuples(self._batch)
 
     @property
@@ -404,9 +403,14 @@ def _iter_arrow_tuples(table: pa.Table | pa.RecordBatch) -> Iterator[tuple]:
     return zip(*(_column_values(column) for column in table.columns), strict=True)
 
 
-def _iter_arrow_dicts(table: pa.Table | pa.RecordBatch) -> Iterator[dict]:
-    names = table.schema.names
-    return (dict(zip(names, row, strict=True)) for row in _iter_arrow_tuples(table))
+def _arrow_dicts(table: pa.Table | pa.RecordBatch) -> list[dict]:
+    rows = table.to_pylist()
+    for name, typ in {f.name: f.type for f in table.schema}.items():
+        if pa.types.is_binary(typ):
+            for row in rows:
+                if (value := row[name]) is not None:
+                    row[name] = bytearray(value)
+    return rows
 
 
 def connect_dbapi(

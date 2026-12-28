@@ -460,6 +460,22 @@ def test_fetch_binary_dict(dcur: snowflake.connector.cursor.DictCursor) -> None:
     assert isinstance(row["B"], bytearray)
 
 
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("select to_binary('ab', 'hex') as a, 1 as a", {"A": 1}),
+        ("select 1 as a, to_binary('ab', 'hex') as a", {"A": bytearray(b"\xab")}),
+    ],
+)
+def test_fetch_binary_dict_duplicate_column_names(
+    dcur: snowflake.connector.cursor.DictCursor, sql: str, expected: dict
+) -> None:
+    dcur.execute(sql)
+    row = dcur.fetchone()
+    assert row == expected
+    assert type(row["A"]) is type(expected["A"])
+
+
 def test_get_result_batches_binary(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("select to_binary('ab', 'hex')")
     batches = cur.get_result_batches()
