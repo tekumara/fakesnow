@@ -264,6 +264,18 @@ def test_describe_temporary_table_temporal_precision(dcur: snowflake.connector.c
     ]
 
 
+def test_describe_temporary_table_alter_add_multiple_columns(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create temp table example (x varchar(10))")
+    dcur.execute("alter table example add column y varchar(20), z varchar(30)")
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("X", "VARCHAR(10)"),
+        ("Y", "VARCHAR(20)"),
+        ("Z", "VARCHAR(30)"),
+    ]
+
+
 def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """
