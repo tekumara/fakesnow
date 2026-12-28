@@ -392,38 +392,32 @@ class FakeResultBatch(ResultBatch):
         raise NotImplementedError()
 
 
-def _is_large_integer(field: pa.Field) -> bool:
-    return bool(field.metadata and field.metadata.get(b"fakesnow_integer") == b"true")
+def _column_converter(data_type: pa.DataType) -> Callable[[Any], Any] | None:
+    if pa.types.is_binary(data_type):
+        return bytearray
+    if pa.types.is_decimal(data_type) and data_type.scale == 0:
+        return int
+    return None
 
 
-def _column_values(column: pa.ChunkedArray | pa.Array, field: pa.Field) -> Iterable[Any]:
+def _column_values(column: pa.ChunkedArray | pa.Array) -> Iterable[Any]:
     values = column.to_pylist()
-    if pa.types.is_binary(column.type):
-        return (bytearray(value) if value is not None else None for value in values)
-    if _is_large_integer(field):
-        return (int(value) if value is not None else None for value in values)
+    if convert := _column_converter(column.type):
+        return (convert(value) if value is not None else None for value in values)
     return values
 
 
 def _iter_arrow_tuples(table: pa.Table | pa.RecordBatch) -> Iterator[tuple]:
-    return zip(
-        *(_column_values(column, field) for column, field in zip(table.columns, table.schema, strict=True)),
-        strict=True,
-    )
+    return zip(*(_column_values(column) for column in table.columns), strict=True)
 
 
 def _arrow_dicts(table: pa.Table | pa.RecordBatch) -> list[dict]:
     rows = table.to_pylist()
-    for field in {f.name: f for f in table.schema}.values():
-        name = field.name
-        if pa.types.is_binary(field.type):
+    for name, field_type in {f.name: f.type for f in table.schema}.items():
+        if convert := _column_converter(field_type):
             for row in rows:
                 if (value := row[name]) is not None:
-                    row[name] = bytearray(value)
-        elif _is_large_integer(field):
-            for row in rows:
-                if (value := row[name]) is not None:
-                    row[name] = int(value)
+                    row[name] = convert(value)
     return rows
 
 

@@ -111,12 +111,10 @@ SNOWFLAKE_RESERVED_NAMES = frozenset(
 )
 
 
-_NUMBER_38_0 = [
-    exp.DataTypeParam(this=exp.Literal(this="38", is_string=False)),
-    exp.DataTypeParam(this=exp.Literal(this="0", is_string=False)),
-]
 _SEMI_STRUCTURED_TYPES = frozenset({exp.DataType.Type.ARRAY, exp.DataType.Type.OBJECT, exp.DataType.Type.VARIANT})
-_INTEGER_TYPES = frozenset({exp.DataType.Type.INT, exp.DataType.Type.SMALLINT, exp.DataType.Type.TINYINT})
+_INTEGER_TYPES = frozenset(
+    {exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.SMALLINT, exp.DataType.Type.TINYINT}
+)
 _TIMESTAMP_WITH_OFFSET_TYPES = (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ)
 _DATEADD_DATE_UNITS = frozenset({"DAY", "WEEK", "MONTH", "YEAR"})
 _STAR_FILTERS = ("ilike", "except_", "replace", "rename")
@@ -419,10 +417,7 @@ class FakesnowDuckDB(DuckDB):
                     return "TIME_NS"
             if kind == exp.DataType.Type.FLOAT:
                 return "DOUBLE"
-            if kind in _INTEGER_TYPES or (
-                kind == exp.DataType.Type.DECIMAL
-                and (not expression.expressions or expression.expressions == _NUMBER_38_0)
-            ):
+            if kind in _INTEGER_TYPES or (kind == exp.DataType.Type.DECIMAL and not expression.expressions):
                 return "DECIMAL(38, 0)"
             return super().datatype_sql(expression)
 

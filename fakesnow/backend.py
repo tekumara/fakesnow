@@ -7,7 +7,7 @@ import re
 import sys
 import threading
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, cast
 
@@ -212,16 +212,12 @@ def materialize_relation(relation: DuckDBPyRelation) -> tuple[pa.Table, tuple[Co
     table = relation.to_arrow_table()
     if decoded_names != table.column_names:
         table = table.rename_columns(decoded_names)
-    for i, type_ in enumerate(relation.types):
-        # Preserve integer results for Snowflake's default fixed-point type.
-        if str(type_) == "DECIMAL(38,0)":
-            column = table.column(i)
-            field = table.schema.field(i)
-            try:
-                column = column.cast(pa.int64())
-            except pa.ArrowInvalid:
-                field = field.with_metadata({b"fakesnow_integer": b"true"})
-            table = table.set_column(i, field.with_type(column.type), column)
+    for i, field in enumerate(table.schema):
+        # Preserve int64 physical representation for scale-0 fixed-point columns that fit.
+        if pa.types.is_decimal(field.type) and field.type.scale == 0:
+            with suppress(pa.ArrowInvalid):
+                column = table.column(i).cast(pa.int64())
+                table = table.set_column(i, field.with_type(column.type), column)
     return table, columns
 
 
