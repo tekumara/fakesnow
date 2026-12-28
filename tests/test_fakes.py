@@ -1099,6 +1099,20 @@ def test_sum_fetch_pandas_int64(cur: snowflake.connector.cursor.SnowflakeCursor)
     assert df.iloc[:, 0].dtype == "int64"
 
 
+def test_median_even_int_rows(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("CREATE TABLE t_median_int (i INT)")
+    cur.execute("INSERT INTO t_median_int VALUES (1), (2)")
+    cur.execute("SELECT MEDIAN(i) FROM t_median_int")
+    assert cur.fetchone() == (1.5,)
+
+
+def test_percentile_cont_int_column(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("CREATE TABLE t_pcont_int (i INT)")
+    cur.execute("INSERT INTO t_pcont_int VALUES (1), (2)")
+    cur.execute("SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY i) FROM t_pcont_int")
+    assert cur.fetchone() == (1.25,)
+
+
 def test_numeric_aggs_decimal_precision(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("CREATE TABLE t_dec_agg (d DECIMAL(20, 10))")
     dcur.execute("INSERT INTO t_dec_agg VALUES (100000000.0000000001), (123456789.9876543209), (0.0000000000)")

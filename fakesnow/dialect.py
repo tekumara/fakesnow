@@ -302,10 +302,13 @@ def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str
     return sql
 
 
-def _wrap_to_numeric(arg: Expr) -> Expr:
-    if isinstance(arg, (exp.Cast, exp.TryCast, exp.ToNumber)):
-        return arg
-    return exp.Anonymous(this="_fs_global.main._fs_to_numeric", expressions=[arg])
+def _wrap_to_numeric(arg: Expr, *, as_double: bool = False) -> Expr:
+    wrapped = (
+        arg
+        if isinstance(arg, (exp.Cast, exp.TryCast, exp.ToNumber))
+        else exp.Anonymous(this="_fs_global.main._fs_to_numeric", expressions=[arg])
+    )
+    return exp.cast(wrapped, exp.DataType.Type.DOUBLE) if as_double else wrapped
 
 
 def _numeric_agg_sql(gen: DuckDB.Generator, expression: Expr) -> str:
@@ -322,10 +325,12 @@ def _numeric_agg_sql(gen: DuckDB.Generator, expression: Expr) -> str:
     )
     copied = expression.copy()
     copied_arg = copied.this
+    # DuckDB MEDIAN truncates DECIMAL(p, 0) midpoints to integers; cast to DOUBLE.
+    as_double = isinstance(expression, exp.Median)
     if isinstance(copied_arg, exp.Distinct):
-        copied_arg.set("expressions", [_wrap_to_numeric(expr) for expr in copied_arg.expressions])
+        copied_arg.set("expressions", [_wrap_to_numeric(expr, as_double=as_double) for expr in copied_arg.expressions])
     else:
-        copied.set("this", _wrap_to_numeric(copied_arg))
+        copied.set("this", _wrap_to_numeric(copied_arg, as_double=as_double))
     sql = _DUCKDB_NUMERIC_AGGS[type(expression)](gen, copied)
     if col_name:
         return f"{sql} AS {gen.sql(exp.Identifier(this=col_name, quoted=True))}"
@@ -446,6 +451,14 @@ class FakesnowDuckDB(DuckDB):
                 # DuckDB.Generator.withingroup_sql mutates expression.this in place, so copy first.
                 sql = super().withingroup_sql(expression.copy())
                 return sql if isinstance(expression.parent, exp.Window) else f"TO_JSON({sql})"
+            if isinstance(expression.this, exp.PercentileCont):
+                # DuckDB QUANTILE_CONT truncates DECIMAL(p, 0) midpoints to integers; cast to DOUBLE.
+                copied = expression.copy()
+                if isinstance(order := copied.expression, exp.Order):
+                    for ordered in order.expressions:
+                        if isinstance(ordered, exp.Ordered):
+                            ordered.set("this", exp.cast(ordered.this, exp.DataType.Type.DOUBLE))
+                return super().withingroup_sql(copied)
             return super().withingroup_sql(expression)
 
         def window_sql(self, expression: exp.Window) -> str:
