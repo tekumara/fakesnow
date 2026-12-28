@@ -392,10 +392,18 @@ class FakeResultBatch(ResultBatch):
         raise NotImplementedError()
 
 
+def _column_converter(data_type: pa.DataType) -> Callable[[Any], Any] | None:
+    if pa.types.is_binary(data_type):
+        return bytearray
+    if pa.types.is_decimal(data_type) and data_type.scale == 0:
+        return int
+    return None
+
+
 def _column_values(column: pa.ChunkedArray | pa.Array) -> Iterable[Any]:
     values = column.to_pylist()
-    if pa.types.is_binary(column.type):
-        return (bytearray(value) if value is not None else None for value in values)
+    if convert := _column_converter(column.type):
+        return (convert(value) if value is not None else None for value in values)
     return values
 
 
@@ -406,10 +414,10 @@ def _iter_arrow_tuples(table: pa.Table | pa.RecordBatch) -> Iterator[tuple]:
 def _arrow_dicts(table: pa.Table | pa.RecordBatch) -> list[dict]:
     rows = table.to_pylist()
     for name, field_type in {f.name: f.type for f in table.schema}.items():
-        if pa.types.is_binary(field_type):
+        if convert := _column_converter(field_type):
             for row in rows:
                 if (value := row[name]) is not None:
-                    row[name] = bytearray(value)
+                    row[name] = convert(value)
     return rows
 
 

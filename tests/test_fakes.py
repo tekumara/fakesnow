@@ -112,7 +112,9 @@ def test_array_agg_within_group(dcur: snowflake.connector.cursor.DictCursor):
     ]
     dcur.executemany("INSERT INTO TABLE1 VALUES (%s, %s)", values)
 
-    dcur.execute("SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount DESC) amounts FROM table1 GROUP BY id")
+    dcur.execute(
+        "SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount DESC) amounts FROM table1 GROUP BY id ORDER BY id"
+    )
     rows = dcur.fetchall()
 
     assert dindent(rows) == [
@@ -120,7 +122,9 @@ def test_array_agg_within_group(dcur: snowflake.connector.cursor.DictCursor):
         {"ID": 2, "AMOUNTS": "[\n  50,\n  40\n]"},
     ]
 
-    dcur.execute("SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount ASC) amounts FROM table1 GROUP BY id")
+    dcur.execute(
+        "SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount ASC) amounts FROM table1 GROUP BY id ORDER BY id"
+    )
     rows = dcur.fetchall()
 
     assert dindent(rows) == [
@@ -1080,6 +1084,29 @@ def test_numeric_aggs_distinct(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("INSERT INTO t_distinct_agg VALUES (1), (1), (2)")
     dcur.execute("SELECT SUM(DISTINCT n) AS s_distinct FROM t_distinct_agg")
     assert dcur.fetchone() == {"S_DISTINCT": 3}
+
+
+def test_sum_returns_int(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT SUM(x) FROM (SELECT 1 as x)")
+    row = cur.fetchone()
+    assert row == (1,)
+    assert isinstance(row[0], int)
+
+
+def test_sum_fetch_pandas_int64(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT SUM(x) FROM (SELECT 1 as x)")
+    df = cur.fetch_pandas_all()
+    assert df.iloc[:, 0].dtype == "int64"
+
+
+def test_median_even_int_rows(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT MEDIAN(column1::INT) FROM VALUES (1), (2)")
+    assert cur.fetchone() == (1.5,)
+
+
+def test_percentile_cont_int(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY column1::INT) FROM VALUES (1), (2)")
+    assert cur.fetchone() == (1.25,)
 
 
 def test_numeric_aggs_decimal_precision(dcur: snowflake.connector.cursor.DictCursor):
