@@ -1100,16 +1100,12 @@ def test_sum_fetch_pandas_int64(cur: snowflake.connector.cursor.SnowflakeCursor)
 
 
 def test_median_even_int_rows(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("CREATE TABLE t_median_int (i INT)")
-    cur.execute("INSERT INTO t_median_int VALUES (1), (2)")
-    cur.execute("SELECT MEDIAN(i) FROM t_median_int")
+    cur.execute("SELECT MEDIAN(column1::INT) FROM VALUES (1), (2)")
     assert cur.fetchone() == (1.5,)
 
 
-def test_percentile_cont_int_column(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("CREATE TABLE t_pcont_int (i INT)")
-    cur.execute("INSERT INTO t_pcont_int VALUES (1), (2)")
-    cur.execute("SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY i) FROM t_pcont_int")
+def test_percentile_cont_int(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY column1::INT) FROM VALUES (1), (2)")
     assert cur.fetchone() == (1.25,)
 
 

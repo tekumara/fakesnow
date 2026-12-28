@@ -4,22 +4,22 @@ import snowflake.connector
 Cursor = snowflake.connector.cursor.SnowflakeCursor
 
 
-@pytest.mark.parametrize("value", [10**38 - 1, -(10**38 - 1)])
-def test_cast_large_number(cur: Cursor, value: int):
-    cur.execute(f"select ({value})::number(38,0)")
+@pytest.mark.parametrize(
+    ("value", "type_sql"),
+    [
+        (10**38 - 1, "number(38,0)"),
+        (-(10**38 - 1), "number(38,0)"),
+        (99999999999999999999, "bigint"),
+        (99999999999999999999, "number(25,0)"),
+    ],
+)
+def test_cast_large_number(cur: Cursor, value: int, type_sql: str):
+    cur.execute(f"select ({value})::{type_sql}")
     result = cur.fetchall()
     assert result == [(value,)]
     assert isinstance(result[0][0], int)
     assert cur.description is not None
     assert cur.description[0].type_code == 0
-
-
-@pytest.mark.parametrize("type_sql", ["bigint", "number(25,0)"])
-def test_cast_large_number_other_integer_types(cur: Cursor, type_sql: str):
-    cur.execute(f"select 99999999999999999999::{type_sql}")
-    result = cur.fetchall()
-    assert result == [(99999999999999999999,)]
-    assert isinstance(result[0][0], int)
 
 
 def test_insert_large_number(cur: Cursor):
