@@ -405,8 +405,8 @@ def _iter_arrow_tuples(table: pa.Table | pa.RecordBatch) -> Iterator[tuple]:
 
 def _arrow_dicts(table: pa.Table | pa.RecordBatch) -> list[dict]:
     rows = table.to_pylist()
-    for name, typ in {f.name: f.type for f in table.schema}.items():
-        if pa.types.is_binary(typ):
+    for name, field_type in {f.name: f.type for f in table.schema}.items():
+        if pa.types.is_binary(field_type):
             for row in rows:
                 if (value := row[name]) is not None:
                     row[name] = bytearray(value)
