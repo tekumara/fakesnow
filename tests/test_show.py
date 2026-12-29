@@ -1020,10 +1020,10 @@ def test_show_indexes_in_hybrid_table_qualified_lowercase(dcur: snowflake.connec
 
 
 def test_show_indexes_temp_table_shadows_hybrid_table(dcur: snowflake.connector.cursor.DictCursor) -> None:
-    dcur.execute("create hybrid table shadow (id int primary key)")
-    dcur.execute("create temporary table shadow (id int)")
+    dcur.execute("create hybrid table shadow_t (id int primary key)")
+    dcur.execute("create temporary table shadow_t (id int)")
 
-    dcur.execute("show indexes in table shadow")
+    dcur.execute("show indexes in table shadow_t")
 
     assert dcur.fetchall() == []
     assert dcur.description == _SHOW_INDEXES_IN_TABLE_METADATA
