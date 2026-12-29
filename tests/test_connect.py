@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime
+import pathlib
 import tempfile
 
 import pytest
@@ -331,6 +332,17 @@ def test_create_schema_makes_it_current(dcur: snowflake.connector.cursor.DictCur
     dcur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()")
 
     assert dcur.fetchall() == [{"current_database()": "DB1", "current_schema()": "SCHEMA2"}]
+
+
+def test_database_and_schema_names_containing_a_single_quote(tmp_path: pathlib.Path) -> None:
+    with fakesnow.patch(db_path=tmp_path), snowflake.connector.connect() as conn, conn.cursor() as cur:
+        cur.execute("""create database "it's" """)
+        cur.execute("""use database "it's" """)
+        cur.execute("""create schema "o'k" """)
+        cur.execute("""use schema "it's"."o'k" """)
+
+        cur.execute("select current_database(), current_schema()")
+        assert cur.fetchall() == [("it's", "o'k")]
 
 
 def test_use_qualified_schema_updates_current_database(dcur: snowflake.connector.cursor.DictCursor):
