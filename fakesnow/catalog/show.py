@@ -510,7 +510,7 @@ SELECT
          WHEN data_type = 'TEXT' THEN 'VARCHAR(' || coalesce(character_maximum_length,16777216)  || ')'
          WHEN data_type IN ('TIMESTAMP_NTZ', 'TIMESTAMP_LTZ', 'TIMESTAMP_TZ', 'TIME') THEN
              data_type || '(' || coalesce(e.datetime_precision, 9) || ')'
-         WHEN data_type = 'BINARY' THEN 'BINARY(' || coalesce(e.binary_length, 8388608) || ')'
+         WHEN data_type = 'BINARY' THEN 'BINARY(' || coalesce(e.length, 8388608) || ')'
         ELSE data_type END AS "type",
     'COLUMN' AS "kind",
     CASE WHEN is_nullable = 'YES' THEN 'Y' ELSE 'N' END AS "null?",
@@ -535,8 +535,8 @@ LEFT JOIN (
 LEFT JOIN (
     SELECT
         {sql_decode(f"{ext_prefix}column_name")} AS col,
-        {ext_prefix}datetime_precision AS datetime_precision,
-        {ext_prefix}binary_length AS binary_length
+        {ext_prefix}length AS length,
+        {ext_prefix}datetime_precision AS datetime_precision
     FROM {ext_source}
     WHERE {ext_where}
 ) e ON e.col = column_name

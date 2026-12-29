@@ -10,8 +10,7 @@ def columns_projection_sql(
     table_catalog: str,
     table_schema: str,
     table_name: str,
-    char_max_length: str,
-    char_octet_length: str,
+    ext_length: str,
     ext_data_type: str,
 ) -> str:
     """Shared Snowflake INFORMATION_SCHEMA.COLUMNS SELECT projection for permanent and temp views."""
@@ -36,8 +35,13 @@ def columns_projection_sql(
             ELSE columns.data_type
         END
     ) AS DATA_TYPE,
-    {char_max_length} AS CHARACTER_MAXIMUM_LENGTH,
-    {char_octet_length} AS CHARACTER_OCTET_LENGTH,
+    CASE
+        WHEN columns.data_type = 'VARCHAR' THEN COALESCE({ext_length}, 16777216)
+    END AS CHARACTER_MAXIMUM_LENGTH,
+    CASE
+        WHEN columns.data_type = 'VARCHAR'
+        THEN LEAST(COALESCE({ext_length}, 16777216)::BIGINT * 4, 134217728)::INTEGER
+    END AS CHARACTER_OCTET_LENGTH,
     CASE
         WHEN columns.data_type = 'BIGINT' THEN 38
         WHEN columns.data_type = 'DOUBLE' THEN NULL
@@ -219,8 +223,7 @@ def global_init_sql() -> str:
         table_catalog="columns.table_catalog",
         table_schema="columns.table_schema",
         table_name="columns.table_name",
-        char_max_length="ext.ext_character_maximum_length",
-        char_octet_length="ext.ext_character_octet_length",
+        ext_length="ext.ext_length",
         ext_data_type="ext.ext_data_type",
     )
     return f"""
@@ -232,11 +235,9 @@ create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
     ext_table_schema varchar,
     ext_table_name varchar,
     ext_column_name varchar,
-    ext_character_maximum_length integer,
-    ext_character_octet_length integer,
+    ext_length integer,
     ext_datetime_precision integer,
-    ext_binary_length integer,
-    ext_binary_fixed boolean,
+    ext_is_fixed boolean,
     ext_data_type varchar,
     PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
 );
@@ -422,9 +423,9 @@ SELECT
             coalesce(datetime_precision, 9) || ',"nullable":' || nullable || '}}'
         WHEN data_type = 'FLOAT' THEN '{{"type":"REAL","nullable":' || nullable || '}}'
         WHEN data_type = 'BINARY' THEN
-            '{{"type":"BINARY","length":' || coalesce(binary_length, 8388608) || ',"byteLength":' ||
-            coalesce(binary_length, 8388608) || ',"nullable":' || nullable || ',"fixed":' ||
-            coalesce(binary_fixed, true) || '}}'
+            '{{"type":"BINARY","length":' || coalesce(length, 8388608) || ',"byteLength":' ||
+            coalesce(length, 8388608) || ',"nullable":' || nullable || ',"fixed":' ||
+            coalesce(is_fixed, true) || '}}'
         ELSE '{{"type":"' || data_type || '","nullable":' || nullable || '}}'
     END as "data_type",
     CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'NOT_NULL' END as "null?",
@@ -439,9 +440,9 @@ FROM (
     SELECT
         cols.*,
         CASE WHEN cols.is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable,
+        ext.ext_length AS length,
         ext.ext_datetime_precision AS datetime_precision,
-        ext.ext_binary_length AS binary_length,
-        ext.ext_binary_fixed AS binary_fixed
+        ext.ext_is_fixed AS is_fixed
     FROM _fs_global._fs_information_schema._fs_columns cols
     LEFT JOIN _fs_global._fs_information_schema._fs_columns_ext ext
       ON {sql_decode("ext.ext_table_catalog")} = cols.table_catalog

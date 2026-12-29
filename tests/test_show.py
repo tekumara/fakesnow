@@ -150,13 +150,17 @@ def test_show_columns_binary_length(dcur: snowflake.connector.cursor.DictCursor)
 
 def test_show_columns_binary_length_ctas(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
-        "create table t_bin_ctas as select cast(X'6865' as binary(18)) as cb, cast(X'6865' as varbinary(16)) as cvb"
+        "create table t_bin_ctas as "
+        "select cast(X'6865' as binary(18)) as cb, "
+        "cast(X'6865' as varbinary(16)) as cvb, "
+        "cast(to_binary(cast('6865' as varchar(10))) as binary(18)) as nested"
     )
     dcur.execute("show columns in table t_bin_ctas")
     rows = {row["column_name"]: row for row in dcur.fetchall()}
 
     assert rows["CB"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'
     assert rows["CVB"]["data_type"] == '{"type":"BINARY","length":16,"byteLength":16,"nullable":true,"fixed":false}'
+    assert rows["NESTED"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'
 
 
 def test_show_columns_binary_length_like(dcur: snowflake.connector.cursor.DictCursor):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -323,8 +323,9 @@ class Catalog(TableMetadataStore):
         described = self.table_columns(target)
         if len(described) != len(inferred):
             return
+        existing = {m.column: m for m in self.read_column_meta(target)}
         metas = [
-            ColumnMeta(col_name, data_type=kind)
+            replace(existing.get(col_name, ColumnMeta(col_name)), data_type=kind)
             for (col_name, duck_type), kind in zip(described, inferred, strict=True)
             if kind is not None and SnowflakeType.from_duckdb(duck_type).kind == TypeKind.TIMESTAMP_LTZ
         ]
@@ -903,12 +904,12 @@ def _param_int_from_dtype(dtype: exp.DataType, default: int) -> int:
 
 def _column_meta_from_dtype(col_name: str, dtype: exp.DataType) -> ColumnMeta | None:
     if dtype.this in _TEXT_DATA_TYPES:
-        return ColumnMeta(col_name, char_max_length=_param_int_from_dtype(dtype, DEFAULT_VARCHAR_LENGTH))
+        return ColumnMeta(col_name, length=_param_int_from_dtype(dtype, DEFAULT_VARCHAR_LENGTH))
     if dtype.this in _BINARY_DATA_TYPES:
         return ColumnMeta(
             col_name,
-            binary_length=_param_int_from_dtype(dtype, DEFAULT_BINARY_LENGTH),
-            binary_fixed=dtype.this != exp.DataType.Type.VARBINARY,
+            length=_param_int_from_dtype(dtype, DEFAULT_BINARY_LENGTH),
+            is_fixed=dtype.this != exp.DataType.Type.VARBINARY,
         )
     if dtype.this in _DATETIME_DATA_TYPES:
         precision = _param_int_from_dtype(dtype, DEFAULT_TIME_SCALE)
@@ -950,25 +951,13 @@ def _extract_column_meta(
             and (col_name := _column_name(e.this))
         ):
             metas.append(_column_meta_from_dtype(col_name, dtype) or ColumnMeta(col_name))
-        elif not isinstance(e, (exp.ColumnDef, exp.AlterColumn)) and (
-            col_name := e.alias if isinstance(e, exp.Alias) else e.name
+        elif (
+            isinstance(expr := e.unalias(), exp.Cast)
+            and isinstance(expr.to, exp.DataType)
+            and (col_name := e.alias)
+            and (meta := _column_meta_from_dtype(col_name, expr.to))
         ):
-            if text_dts := [dt for dt in e.find_all(exp.DataType) if dt.this in _TEXT_DATA_TYPES]:
-                size = (
-                    _param_int_from_dtype(text_dts[0], DEFAULT_VARCHAR_LENGTH)
-                    if len(text_dts) == 1
-                    else DEFAULT_VARCHAR_LENGTH
-                )
-                metas.append(ColumnMeta(col_name, char_max_length=size))
-            elif bin_dts := [dt for dt in e.find_all(exp.DataType) if dt.this in _BINARY_DATA_TYPES]:
-                dt = bin_dts[0] if len(bin_dts) == 1 else None
-                metas.append(
-                    ColumnMeta(
-                        col_name,
-                        binary_length=_param_int_from_dtype(dt, DEFAULT_BINARY_LENGTH) if dt else DEFAULT_BINARY_LENGTH,
-                        binary_fixed=dt.this != exp.DataType.Type.VARBINARY if dt else True,
-                    )
-                )
+            metas.append(meta)
 
     return metas
 
