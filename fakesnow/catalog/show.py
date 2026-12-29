@@ -399,14 +399,14 @@ def _show_indexes(
 
     table = table_expr if scope_kind == "TABLE" else None
     if table is not None and not expression.args.get("terse"):
-        # hybrid tables can't be temporary, so the table is permanent
-        hybrid = PermanentTable(
-            database=ident_logical(table.args.get("catalog")) or current_database or "",
-            schema=ident_logical(table.args.get("db")) or current_schema or "",
-            table=ident_logical(table.this) or "",
-        )
-        if store.has_enforced_constraints(hybrid):
-            params = (encode_ident(hybrid.database), encode_ident(hybrid.schema), encode_ident(hybrid.table))
+        db = ident_logical(table.args.get("catalog")) or current_database or ""
+        schema = ident_logical(table.args.get("db")) or current_schema or ""
+        tbl = ident_logical(table.this) or ""
+        # a temp table shadows a same-named permanent hybrid table (and hybrid tables can't be temporary)
+        if store.resolve_qualified_temp(db, schema, tbl) is None and store.has_enforced_constraints(
+            PermanentTable(db, schema, tbl)
+        ):
+            params = (encode_ident(db), encode_ident(schema), encode_ident(tbl))
             return ShowQuery(sql=_SHOW_HYBRID_INDEXES_SQL, params=params)
     sql = (
         _SHOW_INDEXES_TERSE_SQL
