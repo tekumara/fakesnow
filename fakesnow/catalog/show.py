@@ -489,8 +489,7 @@ def describe_table_sql(
     constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
     constraint_where: str | None = None,
     ext_source: str = "_fs_global._fs_information_schema._fs_columns_ext",
-    ext_col: str = "ext_column_name",
-    ext_datetime_col: str = "ext_datetime_precision",
+    ext_prefix: str = "ext_",
     ext_where: str | None = None,
 ) -> str:
     """Build Snowflake-compatible DESCRIBE TABLE/VIEW SQL."""
@@ -511,7 +510,7 @@ SELECT
          WHEN data_type = 'TEXT' THEN 'VARCHAR(' || coalesce(character_maximum_length,16777216)  || ')'
          WHEN data_type IN ('TIMESTAMP_NTZ', 'TIMESTAMP_LTZ', 'TIMESTAMP_TZ', 'TIME') THEN
              data_type || '(' || coalesce(e.datetime_precision, 9) || ')'
-         WHEN data_type = 'BINARY' THEN 'BINARY(8388608)'
+         WHEN data_type = 'BINARY' THEN 'BINARY(' || coalesce(e.binary_length, 8388608) || ')'
         ELSE data_type END AS "type",
     'COLUMN' AS "kind",
     CASE WHEN is_nullable = 'YES' THEN 'Y' ELSE 'N' END AS "null?",
@@ -535,8 +534,9 @@ LEFT JOIN (
 ) c ON c.col = column_name
 LEFT JOIN (
     SELECT
-        {sql_decode(ext_col)} AS col,
-        {ext_datetime_col} AS datetime_precision
+        {sql_decode(f"{ext_prefix}column_name")} AS col,
+        {ext_prefix}datetime_precision AS datetime_precision,
+        {ext_prefix}binary_length AS binary_length
     FROM {ext_source}
     WHERE {ext_where}
 ) e ON e.col = column_name

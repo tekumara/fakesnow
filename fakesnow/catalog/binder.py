@@ -39,7 +39,7 @@ from fakesnow.catalog.views import per_db_init_sql
 from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical
 from fakesnow.plan_types import infer_column_types
 from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.types import DEFAULT_TIME_SCALE, DEFAULT_VARCHAR_LENGTH, SnowflakeType, TypeKind
+from fakesnow.types import DEFAULT_BINARY_LENGTH, DEFAULT_TIME_SCALE, DEFAULT_VARCHAR_LENGTH, SnowflakeType, TypeKind
 
 if TYPE_CHECKING:
     from fakesnow.backend import DuckDBSession
@@ -152,8 +152,7 @@ class Catalog(TableMetadataStore):
                 constraint_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}",
                 constraint_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
                 ext_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}",
-                ext_col="column_name",
-                ext_datetime_col="datetime_precision",
+                ext_prefix="",
                 ext_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
             )
 
@@ -882,6 +881,7 @@ def _pop_create_comment(expression: exp.Create) -> str | None:
 
 
 _TEXT_DATA_TYPES = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT)
+_BINARY_DATA_TYPES = (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY)
 _DATETIME_DATA_TYPES = (
     exp.DataType.Type.TIME,
     exp.DataType.Type.TIMESTAMP,
@@ -904,6 +904,12 @@ def _param_int_from_dtype(dtype: exp.DataType, default: int) -> int:
 def _column_meta_from_dtype(col_name: str, dtype: exp.DataType) -> ColumnMeta | None:
     if dtype.this in _TEXT_DATA_TYPES:
         return ColumnMeta(col_name, char_max_length=_param_int_from_dtype(dtype, DEFAULT_VARCHAR_LENGTH))
+    if dtype.this in _BINARY_DATA_TYPES:
+        return ColumnMeta(
+            col_name,
+            binary_length=_param_int_from_dtype(dtype, DEFAULT_BINARY_LENGTH),
+            binary_fixed=dtype.this != exp.DataType.Type.VARBINARY,
+        )
     if dtype.this in _DATETIME_DATA_TYPES:
         precision = _param_int_from_dtype(dtype, DEFAULT_TIME_SCALE)
         data_type = TypeKind.TIMESTAMP_TZ if dtype.this == exp.DataType.Type.TIMESTAMPTZ else None
@@ -915,7 +921,7 @@ def _extract_column_meta(
     expression: exp.Create | exp.Alter,
     existing_columns: set[str] | None = None,
 ) -> list[ColumnMeta]:
-    """Extract DuckDB-erased column metadata (VARCHAR lengths, temporal precisions, TIMESTAMP_TZ overrides).
+    """Extract DuckDB-erased column metadata (VARCHAR/BINARY lengths, temporal precisions, TIMESTAMP_TZ overrides).
 
     DuckDB TIMESTAMPTZ defaults to TIMESTAMP_LTZ, so only TIMESTAMP_TZ needs a data_type override.
     For ALTER COLUMN SET DATA TYPE, emitting ColumnMeta(col) with None fields clears prior overrides.
@@ -944,14 +950,25 @@ def _extract_column_meta(
             and (col_name := _column_name(e.this))
         ):
             metas.append(_column_meta_from_dtype(col_name, dtype) or ColumnMeta(col_name))
-        elif not isinstance(e, (exp.ColumnDef, exp.AlterColumn)):
-            dts = [dt for dt in e.find_all(exp.DataType) if dt.this in _TEXT_DATA_TYPES]
-            col_name = e.alias if isinstance(e, exp.Alias) else e.name
-            if dts and col_name:
+        elif not isinstance(e, (exp.ColumnDef, exp.AlterColumn)) and (
+            col_name := e.alias if isinstance(e, exp.Alias) else e.name
+        ):
+            if text_dts := [dt for dt in e.find_all(exp.DataType) if dt.this in _TEXT_DATA_TYPES]:
                 size = (
-                    _param_int_from_dtype(dts[0], DEFAULT_VARCHAR_LENGTH) if len(dts) == 1 else DEFAULT_VARCHAR_LENGTH
+                    _param_int_from_dtype(text_dts[0], DEFAULT_VARCHAR_LENGTH)
+                    if len(text_dts) == 1
+                    else DEFAULT_VARCHAR_LENGTH
                 )
                 metas.append(ColumnMeta(col_name, char_max_length=size))
+            elif bin_dts := [dt for dt in e.find_all(exp.DataType) if dt.this in _BINARY_DATA_TYPES]:
+                dt = bin_dts[0] if len(bin_dts) == 1 else None
+                metas.append(
+                    ColumnMeta(
+                        col_name,
+                        binary_length=_param_int_from_dtype(dt, DEFAULT_BINARY_LENGTH) if dt else DEFAULT_BINARY_LENGTH,
+                        binary_fixed=dt.this != exp.DataType.Type.VARBINARY if dt else True,
+                    )
+                )
 
     return metas
 
