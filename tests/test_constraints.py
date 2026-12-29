@@ -177,3 +177,88 @@ def test_dropping_a_column_from_composite_key_drops_the_entire_key(dcur: snowfla
 
     dcur.execute("describe table example")
     assert [(row["name"], row["unique key"]) for row in dcur.fetchall()] == [("B", "N")]
+
+
+def test_drop_unique_stops_enforcing_a_hybrid_unique_key(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create hybrid table example (id int primary key, code varchar unique)")
+
+    cur.execute("alter table example drop unique (code)")
+    assert cur.fetchall() == [("Statement executed successfully.",)]
+
+    cur.execute("insert into example values (1, 'a'), (2, 'a')")
+    assert cur.execute("select count(*) from example").fetchone() == (2,)
+
+
+def test_drop_unique_removes_a_named_key(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create hybrid table example (id int primary key, code varchar unique, b varchar)")
+    dcur.execute("alter table example add constraint example_unique_b unique (b)")
+
+    dcur.execute("alter table example drop unique (b)")
+
+    dcur.execute("show indexes in table example")
+    assert sorted(row["name"] for row in dcur.fetchall()) == [
+        "SYS_INDEX_EXAMPLE_PRIMARY",
+        "SYS_INDEX_EXAMPLE_UNIQUE_CODE",
+    ]
+
+
+def test_drop_unique_on_standard_table(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table example (id int, code varchar unique)")
+
+    dcur.execute("alter table example drop unique (code)")
+
+    dcur.execute("show unique keys in table example")
+    assert dcur.fetchall() == []
+
+
+def test_drop_unique_missing_key(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create hybrid table example (id int primary key, code varchar)")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("alter table example drop unique (code)")
+
+    assert excinfo.value.errno == 1450
+    assert excinfo.value.raw_msg == "SQL compilation error:\nconstraint 'UNIQUE KEYon' does not exist"
+
+
+def test_hybrid_unique_key_is_enforced_after_rename_column(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create hybrid table example (id int primary key, code varchar unique)")
+    cur.execute("insert into example values (1, 'a')")
+
+    cur.execute("alter table example rename column code to name")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("insert into example values (2, 'a')")
+    assert excinfo.value.errno == 200006
+
+
+def test_hybrid_unique_key_is_enforced_after_rename_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create hybrid table example_temp (id int primary key, code varchar unique)")
+    cur.execute("insert into example_temp values (1, 'a')")
+
+    cur.execute("alter table example_temp rename to example")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("insert into example values (2, 'a')")
+    assert excinfo.value.errno == 200006
+
+
+def test_hybrid_unique_key_is_dropped_with_its_column(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create hybrid table example (id int primary key, a varchar, b varchar, unique (a, b))")
+
+    dcur.execute("alter table example drop column a")
+
+    dcur.execute("show indexes in table example")
+    assert [row["name"] for row in dcur.fetchall()] == ["SYS_INDEX_EXAMPLE_PRIMARY"]
+
+
+def test_hybrid_failed_alter_keeps_unique_key(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create hybrid table example (id int primary key, code varchar unique, b varchar)")
+    cur.execute("insert into example values (1, 'a', 'x')")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError, match="already exists"):
+        cur.execute("alter table example rename column b to code")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("insert into example values (2, 'a', 'y')")
+    assert excinfo.value.errno == 200006
