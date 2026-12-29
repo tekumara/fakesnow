@@ -88,7 +88,8 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE} (
     temp_id VARCHAR NOT NULL,
     constraint_type VARCHAR NOT NULL,
-    constraint_column_names VARCHAR[] NOT NULL
+    constraint_column_names VARCHAR[] NOT NULL,
+    constraint_name VARCHAR
 );
 
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} (
@@ -196,6 +197,7 @@ class DeclaredConstraint(NamedTuple):
 
     constraint_type: Literal["PRIMARY KEY", "UNIQUE"]
     columns: tuple[str, ...]
+    name: str | None = None
 
 
 class LoadHistoryRecord(NamedTuple):
@@ -541,10 +543,11 @@ class TableMetadataStore:
         """Record constraints declared on a table, which Snowflake records but does not enforce."""
         table_sql, _, key_params = self._constraint_target(target)
         cols = "temp_id" if isinstance(target, TempTable) else "database_name, schema_name, table_name"
-        placeholders = ", ".join(["?"] * (len(key_params) + 2))
+        placeholders = ", ".join(["?"] * (len(key_params) + 3))
         self._duck_conn.executemany(
-            f"INSERT INTO {table_sql} ({cols}, constraint_type, constraint_column_names) VALUES ({placeholders})",
-            [(*key_params, c.constraint_type, [encode_ident(col) for col in c.columns]) for c in constraints],
+            f"INSERT INTO {table_sql} ({cols}, constraint_type, constraint_column_names, constraint_name) "
+            f"VALUES ({placeholders})",
+            [(*key_params, c.constraint_type, [encode_ident(col) for col in c.columns], c.name) for c in constraints],
         )
 
     def has_enforced_constraints(self, target: ResolvedTable) -> bool:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -11,7 +11,7 @@ import sqlglot
 from sqlglot import Expr, TokenType, exp
 
 from fakesnow.backend import encode_ident, sql_decode
-from fakesnow.catalog.store import TableMetadataStore
+from fakesnow.catalog.store import PermanentTable, ResolvedTable, TableMetadataStore
 from fakesnow.dialect import ident_logical
 
 
@@ -196,6 +196,25 @@ _SHOW_INDEXES_IN_TABLE_SQL = """
     WHERE FALSE
 """
 
+# a hybrid table lists the indexes for its primary and unique keys, with different columns to a standard table
+_SHOW_HYBRID_INDEXES_SQL = f"""
+    SELECT
+        to_timestamp(0)::timestamptz AS created_on,
+        constraint_name AS name,
+        'Y' AS is_unique,
+        {sql_decode("table_name")} AS "table",
+        '[' || {sql_decode("array_to_string(constraint_column_names, ', ')")} || ']' AS columns,
+        '[]' AS included_columns,
+        {sql_decode("database_name")} AS database_name,
+        {sql_decode("schema_name")} AS schema_name,
+        'SYSADMIN' AS owner,
+        'ACTIVE' AS status,
+        '' AS status_info,
+        'ROLE' AS owner_role_type
+    FROM _fs_global._fs_information_schema._fs_constraints
+    WHERE database_name = ? AND schema_name = ? AND table_name = ?
+"""
+
 
 def _take_show_param(
     client_params: Sequence[Any] | dict[Any, Any] | None,
@@ -347,6 +366,7 @@ def _show_indexes(
     expression: exp.Show,
     current_database: str | None,
     store: TableMetadataStore,
+    resolve_table: Callable[[exp.Table], ResolvedTable | None],
 ) -> ShowQuery:
     scope_kind = expression.args.get("scope_kind")
     table_expr = expression.find(exp.Table)
@@ -378,6 +398,12 @@ def _show_indexes(
             )
 
     table = table_expr if scope_kind == "TABLE" else None
+    if table is not None and not expression.args.get("terse"):
+        resolved = resolve_table(table)
+        # hybrid tables can't be temporary, so temp shadowing skips the hybrid query
+        if isinstance(resolved, PermanentTable) and store.has_enforced_constraints(resolved):
+            params = (encode_ident(resolved.database), encode_ident(resolved.schema), encode_ident(resolved.table))
+            return ShowQuery(sql=_SHOW_HYBRID_INDEXES_SQL, params=params)
     sql = (
         _SHOW_INDEXES_TERSE_SQL
         if expression.args.get("terse")
@@ -423,6 +449,7 @@ def build_show_query(
     current_database: str | None,
     current_schema: str | None,
     store: TableMetadataStore,
+    resolve_table: Callable[[exp.Table], ResolvedTable | None],
     client_params: Sequence[Any] | dict[Any, Any] | None = None,
 ) -> ShowQuery:
     """Compile any Snowflake SHOW statement into a DuckDB ShowQuery."""
@@ -441,7 +468,7 @@ def build_show_query(
             return ShowQuery(sql=f"{sql}{where_sql}{limit_sql}", params=(*params, *limit_params))
         return ShowQuery(sql=sql)
     if show == "INDEXES":
-        return _show_indexes(expression, current_database, store)
+        return _show_indexes(expression, current_database, store, resolve_table)
     if key_kind := _KEY_SHOW_KINDS.get(show):
         return _show_keys(expression, current_database, current_schema, kind=key_kind)
 
