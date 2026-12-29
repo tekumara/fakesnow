@@ -236,6 +236,7 @@ create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
     ext_character_octet_length integer,
     ext_datetime_precision integer,
     ext_binary_length integer,
+    ext_binary_fixed boolean,
     ext_data_type varchar,
     PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
 );
@@ -422,7 +423,8 @@ SELECT
         WHEN data_type = 'FLOAT' THEN '{{"type":"REAL","nullable":' || nullable || '}}'
         WHEN data_type = 'BINARY' THEN
             '{{"type":"BINARY","length":' || coalesce(binary_length, 8388608) || ',"byteLength":' ||
-            coalesce(binary_length, 8388608) || ',"nullable":' || nullable || ',"fixed":true}}'
+            coalesce(binary_length, 8388608) || ',"nullable":' || nullable || ',"fixed":' ||
+            coalesce(binary_fixed, true) || '}}'
         ELSE '{{"type":"' || data_type || '","nullable":' || nullable || '}}'
     END as "data_type",
     CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'NOT_NULL' END as "null?",
@@ -438,7 +440,8 @@ FROM (
         cols.*,
         CASE WHEN cols.is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable,
         ext.ext_datetime_precision AS datetime_precision,
-        ext.ext_binary_length AS binary_length
+        ext.ext_binary_length AS binary_length,
+        ext.ext_binary_fixed AS binary_fixed
     FROM _fs_global._fs_information_schema._fs_columns cols
     LEFT JOIN _fs_global._fs_information_schema._fs_columns_ext ext
       ON {sql_decode("ext.ext_table_catalog")} = cols.table_catalog

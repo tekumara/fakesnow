@@ -1172,5 +1172,5 @@ def test_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor
 
 
 def test_cast_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor):
-    cur.execute("SELECT CAST(X'68656C6C6F' AS BINARY(18))")
-    assert cur.fetchall() == [(b"hello",)]
+    cur.execute("SELECT CAST(X'68656C6C6F' AS BINARY(18)), CAST(X'00010203' AS VARBINARY(16))")
+    assert cur.fetchall() == [(b"hello", b"\x00\x01\x02\x03")]

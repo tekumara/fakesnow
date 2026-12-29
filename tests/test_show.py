@@ -133,15 +133,40 @@ def test_show_columns_temporal_scale(dcur: snowflake.connector.cursor.DictCursor
 
 
 def test_show_columns_binary_length(dcur: snowflake.connector.cursor.DictCursor):
-    dcur.execute("create table t_bin (b18 binary(18), vb16 varbinary(16), b binary)")
+    dcur.execute("create table t_bin (b18 binary(18), vb16 varbinary(16), b binary, vb varbinary)")
     dcur.execute("show columns in table t_bin")
     rows = {row["column_name"]: row for row in dcur.fetchall()}
 
     assert rows["B18"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'
-    assert rows["VB16"]["data_type"] == '{"type":"BINARY","length":16,"byteLength":16,"nullable":true,"fixed":true}'
+    assert rows["VB16"]["data_type"] == '{"type":"BINARY","length":16,"byteLength":16,"nullable":true,"fixed":false}'
     assert (
         rows["B"]["data_type"] == '{"type":"BINARY","length":8388608,"byteLength":8388608,"nullable":true,"fixed":true}'
     )
+    assert (
+        rows["VB"]["data_type"]
+        == '{"type":"BINARY","length":8388608,"byteLength":8388608,"nullable":true,"fixed":false}'
+    )
+
+
+def test_show_columns_binary_length_ctas(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute(
+        "create table t_bin_ctas as select cast(X'6865' as binary(18)) as cb, cast(X'6865' as varbinary(16)) as cvb"
+    )
+    dcur.execute("show columns in table t_bin_ctas")
+    rows = {row["column_name"]: row for row in dcur.fetchall()}
+
+    assert rows["CB"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'
+    assert rows["CVB"]["data_type"] == '{"type":"BINARY","length":16,"byteLength":16,"nullable":true,"fixed":false}'
+
+
+def test_show_columns_binary_length_like(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table t_bin_src (b18 binary(18), vb16 varbinary(16))")
+    dcur.execute("create table t_bin_dst like t_bin_src")
+    dcur.execute("show columns in table t_bin_dst")
+    rows = {row["column_name"]: row for row in dcur.fetchall()}
+
+    assert rows["B18"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'
+    assert rows["VB16"]["data_type"] == '{"type":"BINARY","length":16,"byteLength":16,"nullable":true,"fixed":false}'
 
 
 def test_show_tables_comment(dcur: snowflake.connector.cursor.DictCursor):

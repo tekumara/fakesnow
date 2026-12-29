@@ -489,9 +489,7 @@ def describe_table_sql(
     constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
     constraint_where: str | None = None,
     ext_source: str = "_fs_global._fs_information_schema._fs_columns_ext",
-    ext_col: str = "ext_column_name",
-    ext_datetime_col: str = "ext_datetime_precision",
-    ext_binary_col: str = "ext_binary_length",
+    ext_prefix: str = "ext_",
     ext_where: str | None = None,
 ) -> str:
     """Build Snowflake-compatible DESCRIBE TABLE/VIEW SQL."""
@@ -536,9 +534,9 @@ LEFT JOIN (
 ) c ON c.col = column_name
 LEFT JOIN (
     SELECT
-        {sql_decode(ext_col)} AS col,
-        {ext_datetime_col} AS datetime_precision,
-        {ext_binary_col} AS binary_length
+        {sql_decode(f"{ext_prefix}column_name")} AS col,
+        {ext_prefix}datetime_precision AS datetime_precision,
+        {ext_prefix}binary_length AS binary_length
     FROM {ext_source}
     WHERE {ext_where}
 ) e ON e.col = column_name

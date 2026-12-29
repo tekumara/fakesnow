@@ -84,6 +84,7 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
     character_octet_length INTEGER,
     datetime_precision INTEGER,
     binary_length INTEGER,
+    binary_fixed BOOLEAN,
     data_type VARCHAR,
     PRIMARY KEY (temp_id, column_name)
 );
@@ -192,6 +193,7 @@ class ColumnMeta:
     char_max_length: int | None = None
     datetime_precision: int | None = None
     binary_length: int | None = None
+    binary_fixed: bool | None = None
     data_type: TypeKind | None = None
 
 
@@ -621,39 +623,26 @@ class TableMetadataStore:
         """Upsert erased Snowflake column metadata, deleting rows whose attributes all clear to None."""
         if not metas:
             return
-        to_delete = [
-            m.column
-            for m in metas
-            if m.char_max_length is None
-            and m.datetime_precision is None
-            and m.binary_length is None
-            and m.data_type is None
-        ]
+        to_delete = [m.column for m in metas if m == ColumnMeta(m.column)]
         if to_delete:
             self.delete_column_meta(target, to_delete)
-        to_upsert = [
-            m
-            for m in metas
-            if m.char_max_length is not None
-            or m.datetime_precision is not None
-            or m.binary_length is not None
-            or m.data_type is not None
-        ]
+        to_upsert = [m for m in metas if m != ColumnMeta(m.column)]
         if not to_upsert:
             return
         if isinstance(target, TempTable):
             self.ensure_initialized()
         table_sql, key_cols, _, key_params, p = self._column_ext_target(target)
-        placeholders = ", ".join(["?"] * (len(key_params) + 6))
+        placeholders = ", ".join(["?"] * (len(key_params) + 7))
         self._duck_conn.executemany(
             f"INSERT INTO {table_sql} ({key_cols}, {p}column_name, {p}character_maximum_length, "
-            f"{p}character_octet_length, {p}datetime_precision, {p}binary_length, {p}data_type) "
+            f"{p}character_octet_length, {p}datetime_precision, {p}binary_length, {p}binary_fixed, {p}data_type) "
             f"VALUES ({placeholders}) "
             f"ON CONFLICT ({key_cols}, {p}column_name) DO UPDATE SET "
             f"{p}character_maximum_length = excluded.{p}character_maximum_length, "
             f"{p}character_octet_length = excluded.{p}character_octet_length, "
             f"{p}datetime_precision = excluded.{p}datetime_precision, "
             f"{p}binary_length = excluded.{p}binary_length, "
+            f"{p}binary_fixed = excluded.{p}binary_fixed, "
             f"{p}data_type = excluded.{p}data_type",
             [
                 (
@@ -663,6 +652,7 @@ class TableMetadataStore:
                     min(m.char_max_length * 4, MAX_VARCHAR_OCTET_LENGTH) if m.char_max_length is not None else None,
                     m.datetime_precision,
                     m.binary_length,
+                    m.binary_fixed,
                     m.data_type.value.upper() if m.data_type is not None else None,
                 )
                 for m in to_upsert
@@ -676,7 +666,7 @@ class TableMetadataStore:
         table_sql, _, where_sql, key_params, p = self._column_ext_target(src)
         rows = self._duck_conn.execute(
             f"SELECT {p}column_name, {p}character_maximum_length, {p}datetime_precision, {p}binary_length, "
-            f"{p}data_type FROM {table_sql} WHERE {where_sql}",
+            f"{p}binary_fixed, {p}data_type FROM {table_sql} WHERE {where_sql}",
             key_params,
         ).fetchall()
         return [
@@ -685,9 +675,10 @@ class TableMetadataStore:
                 char_max_length=int(length) if length is not None else None,
                 datetime_precision=int(prec) if prec is not None else None,
                 binary_length=int(bin_len) if bin_len is not None else None,
+                binary_fixed=bool(bin_fixed) if bin_fixed is not None else None,
                 data_type=TypeKind(str(dt).lower()) if dt is not None else None,
             )
-            for col, length, prec, bin_len, dt in rows
+            for col, length, prec, bin_len, bin_fixed, dt in rows
         ]
 
     def relation_type_overrides(self, duck_catalog: str, duck_schema: str, duck_table: str) -> dict[str, TypeKind]:

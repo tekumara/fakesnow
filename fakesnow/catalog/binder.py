@@ -152,9 +152,7 @@ class Catalog(TableMetadataStore):
                 constraint_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}",
                 constraint_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
                 ext_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}",
-                ext_col="column_name",
-                ext_datetime_col="datetime_precision",
-                ext_binary_col="binary_length",
+                ext_prefix="",
                 ext_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
             )
 
@@ -907,7 +905,11 @@ def _column_meta_from_dtype(col_name: str, dtype: exp.DataType) -> ColumnMeta | 
     if dtype.this in _TEXT_DATA_TYPES:
         return ColumnMeta(col_name, char_max_length=_param_int_from_dtype(dtype, DEFAULT_VARCHAR_LENGTH))
     if dtype.this in _BINARY_DATA_TYPES:
-        return ColumnMeta(col_name, binary_length=_param_int_from_dtype(dtype, DEFAULT_BINARY_LENGTH))
+        return ColumnMeta(
+            col_name,
+            binary_length=_param_int_from_dtype(dtype, DEFAULT_BINARY_LENGTH),
+            binary_fixed=dtype.this != exp.DataType.Type.VARBINARY,
+        )
     if dtype.this in _DATETIME_DATA_TYPES:
         precision = _param_int_from_dtype(dtype, DEFAULT_TIME_SCALE)
         data_type = TypeKind.TIMESTAMP_TZ if dtype.this == exp.DataType.Type.TIMESTAMPTZ else None
@@ -948,27 +950,25 @@ def _extract_column_meta(
             and (col_name := _column_name(e.this))
         ):
             metas.append(_column_meta_from_dtype(col_name, dtype) or ColumnMeta(col_name))
-        elif not isinstance(e, (exp.ColumnDef, exp.AlterColumn)):
-            col_name = e.alias if isinstance(e, exp.Alias) else e.name
-            if not col_name:
-                continue
-            text_dts = [dt for dt in e.find_all(exp.DataType) if dt.this in _TEXT_DATA_TYPES]
-            if text_dts:
+        elif not isinstance(e, (exp.ColumnDef, exp.AlterColumn)) and (
+            col_name := e.alias if isinstance(e, exp.Alias) else e.name
+        ):
+            if text_dts := [dt for dt in e.find_all(exp.DataType) if dt.this in _TEXT_DATA_TYPES]:
                 size = (
                     _param_int_from_dtype(text_dts[0], DEFAULT_VARCHAR_LENGTH)
                     if len(text_dts) == 1
                     else DEFAULT_VARCHAR_LENGTH
                 )
                 metas.append(ColumnMeta(col_name, char_max_length=size))
-                continue
-            bin_dts = [dt for dt in e.find_all(exp.DataType) if dt.this in _BINARY_DATA_TYPES]
-            if bin_dts:
-                size = (
-                    _param_int_from_dtype(bin_dts[0], DEFAULT_BINARY_LENGTH)
-                    if len(bin_dts) == 1
-                    else DEFAULT_BINARY_LENGTH
+            elif bin_dts := [dt for dt in e.find_all(exp.DataType) if dt.this in _BINARY_DATA_TYPES]:
+                dt = bin_dts[0] if len(bin_dts) == 1 else None
+                metas.append(
+                    ColumnMeta(
+                        col_name,
+                        binary_length=_param_int_from_dtype(dt, DEFAULT_BINARY_LENGTH) if dt else DEFAULT_BINARY_LENGTH,
+                        binary_fixed=dt.this != exp.DataType.Type.VARBINARY if dt else True,
+                    )
                 )
-                metas.append(ColumnMeta(col_name, binary_length=size))
 
     return metas
 

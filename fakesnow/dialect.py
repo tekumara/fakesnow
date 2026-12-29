@@ -400,7 +400,7 @@ class FakesnowDuckDB(DuckDB):
             kind = expression.this
             if kind in _SEMI_STRUCTURED_TYPES:
                 return "JSON"
-            if kind in (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY) and expression.expressions:
+            if kind in (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY):
                 # DuckDB's BLOB type does not accept a length parameter.
                 return "BLOB"
             if kind == exp.DataType.Type.TIMESTAMPNTZ:
