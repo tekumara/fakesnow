@@ -941,12 +941,13 @@ def test_show_indexes_in_hybrid_table(dcur: snowflake.connector.cursor.DictCurso
 
 
 def test_show_indexes_in_hybrid_table_named_unique_on_alter(dcur: snowflake.connector.cursor.DictCursor) -> None:
-    dcur.execute("create hybrid table example (id int primary key, b varchar)")
+    dcur.execute("create hybrid table example (id int primary key, code varchar unique, b varchar)")
     dcur.execute("alter table example add constraint example_unique_b unique (b)")
 
     assert _hybrid_indexes(dcur) == [
         ("EXAMPLE_UNIQUE_B", "Y", "EXAMPLE", "[B]", "[]"),
         ("SYS_INDEX_EXAMPLE_PRIMARY", "Y", "EXAMPLE", "[ID]", "[]"),
+        ("SYS_INDEX_EXAMPLE_UNIQUE_CODE", "Y", "EXAMPLE", "[CODE]", "[]"),
     ]
 
 
