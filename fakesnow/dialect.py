@@ -111,12 +111,10 @@ SNOWFLAKE_RESERVED_NAMES = frozenset(
 )
 
 
-_NUMBER_38_0 = [
-    exp.DataTypeParam(this=exp.Literal(this="38", is_string=False)),
-    exp.DataTypeParam(this=exp.Literal(this="0", is_string=False)),
-]
 _SEMI_STRUCTURED_TYPES = frozenset({exp.DataType.Type.ARRAY, exp.DataType.Type.OBJECT, exp.DataType.Type.VARIANT})
-_INTEGER_TYPES = frozenset({exp.DataType.Type.INT, exp.DataType.Type.SMALLINT, exp.DataType.Type.TINYINT})
+_INTEGER_TYPES = frozenset(
+    {exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.SMALLINT, exp.DataType.Type.TINYINT}
+)
 _TIMESTAMP_WITH_OFFSET_TYPES = (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ)
 _DATEADD_DATE_UNITS = frozenset({"DAY", "WEEK", "MONTH", "YEAR"})
 _STAR_FILTERS = ("ilike", "except_", "replace", "rename")
@@ -327,7 +325,11 @@ def _numeric_agg_sql(gen: DuckDB.Generator, expression: Expr) -> str:
     if isinstance(copied_arg, exp.Distinct):
         copied_arg.set("expressions", [_wrap_to_numeric(expr) for expr in copied_arg.expressions])
     else:
-        copied.set("this", _wrap_to_numeric(copied_arg))
+        wrapped = _wrap_to_numeric(copied_arg)
+        # DuckDB MEDIAN truncates DECIMAL(p, 0) midpoints to integers; cast to DOUBLE.
+        if isinstance(expression, exp.Median):
+            wrapped = exp.cast(wrapped, exp.DataType.Type.DOUBLE)
+        copied.set("this", wrapped)
     sql = _DUCKDB_NUMERIC_AGGS[type(expression)](gen, copied)
     if col_name:
         return f"{sql} AS {gen.sql(exp.Identifier(this=col_name, quoted=True))}"
@@ -398,6 +400,9 @@ class FakesnowDuckDB(DuckDB):
             kind = expression.this
             if kind in _SEMI_STRUCTURED_TYPES:
                 return "JSON"
+            if kind in (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY):
+                # DuckDB's BLOB type does not accept a length parameter.
+                return "BLOB"
             if kind == exp.DataType.Type.TIMESTAMPNTZ:
                 params = expression.expressions
                 if (
@@ -419,11 +424,8 @@ class FakesnowDuckDB(DuckDB):
                     return "TIME_NS"
             if kind == exp.DataType.Type.FLOAT:
                 return "DOUBLE"
-            if kind in _INTEGER_TYPES or (
-                kind == exp.DataType.Type.DECIMAL
-                and (not expression.expressions or expression.expressions == _NUMBER_38_0)
-            ):
-                return "BIGINT"
+            if kind in _INTEGER_TYPES or (kind == exp.DataType.Type.DECIMAL and not expression.expressions):
+                return "DECIMAL(38, 0)"
             return super().datatype_sql(expression)
 
         def split_sql(self, expression: exp.Split) -> str:
@@ -451,6 +453,13 @@ class FakesnowDuckDB(DuckDB):
                 # DuckDB.Generator.withingroup_sql mutates expression.this in place, so copy first.
                 sql = super().withingroup_sql(expression.copy())
                 return sql if isinstance(expression.parent, exp.Window) else f"TO_JSON({sql})"
+            if isinstance(expression.this, exp.PercentileCont):
+                # DuckDB QUANTILE_CONT truncates DECIMAL(p, 0) midpoints to integers; cast to DOUBLE.
+                copied = expression.copy()
+                if isinstance(order := copied.expression, exp.Order):
+                    for ordered in order.expressions:
+                        ordered.set("this", exp.cast(ordered.this, exp.DataType.Type.DOUBLE))
+                return super().withingroup_sql(copied)
             return super().withingroup_sql(expression)
 
         def window_sql(self, expression: exp.Window) -> str:

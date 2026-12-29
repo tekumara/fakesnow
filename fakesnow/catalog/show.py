@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -11,7 +11,7 @@ import sqlglot
 from sqlglot import Expr, TokenType, exp
 
 from fakesnow.backend import encode_ident, sql_decode
-from fakesnow.catalog.store import TableMetadataStore
+from fakesnow.catalog.store import PermanentTable, ResolvedTable, TableMetadataStore
 from fakesnow.dialect import ident_logical
 
 
@@ -196,6 +196,25 @@ _SHOW_INDEXES_IN_TABLE_SQL = """
     WHERE FALSE
 """
 
+# a hybrid table lists the indexes for its primary and unique keys, with different columns to a standard table
+_SHOW_HYBRID_INDEXES_SQL = f"""
+    SELECT
+        to_timestamp(0)::timestamptz AS created_on,
+        constraint_name AS name,
+        'Y' AS is_unique,
+        {sql_decode("table_name")} AS "table",
+        '[' || {sql_decode("array_to_string(constraint_column_names, ', ')")} || ']' AS columns,
+        '[]' AS included_columns,
+        {sql_decode("database_name")} AS database_name,
+        {sql_decode("schema_name")} AS schema_name,
+        'SYSADMIN' AS owner,
+        'ACTIVE' AS status,
+        '' AS status_info,
+        'ROLE' AS owner_role_type
+    FROM _fs_global._fs_information_schema._fs_constraints
+    WHERE database_name = ? AND schema_name = ? AND table_name = ?
+"""
+
 
 def _take_show_param(
     client_params: Sequence[Any] | dict[Any, Any] | None,
@@ -347,6 +366,7 @@ def _show_indexes(
     expression: exp.Show,
     current_database: str | None,
     store: TableMetadataStore,
+    resolve_table: Callable[[exp.Table], ResolvedTable | None],
 ) -> ShowQuery:
     scope_kind = expression.args.get("scope_kind")
     table_expr = expression.find(exp.Table)
@@ -378,6 +398,12 @@ def _show_indexes(
             )
 
     table = table_expr if scope_kind == "TABLE" else None
+    if table is not None and not expression.args.get("terse"):
+        resolved = resolve_table(table)
+        # hybrid tables can't be temporary, so temp shadowing skips the hybrid query
+        if isinstance(resolved, PermanentTable) and store.has_enforced_constraints(resolved):
+            params = (encode_ident(resolved.database), encode_ident(resolved.schema), encode_ident(resolved.table))
+            return ShowQuery(sql=_SHOW_HYBRID_INDEXES_SQL, params=params)
     sql = (
         _SHOW_INDEXES_TERSE_SQL
         if expression.args.get("terse")
@@ -423,6 +449,7 @@ def build_show_query(
     current_database: str | None,
     current_schema: str | None,
     store: TableMetadataStore,
+    resolve_table: Callable[[exp.Table], ResolvedTable | None],
     client_params: Sequence[Any] | dict[Any, Any] | None = None,
 ) -> ShowQuery:
     """Compile any Snowflake SHOW statement into a DuckDB ShowQuery."""
@@ -441,7 +468,7 @@ def build_show_query(
             return ShowQuery(sql=f"{sql}{where_sql}{limit_sql}", params=(*params, *limit_params))
         return ShowQuery(sql=sql)
     if show == "INDEXES":
-        return _show_indexes(expression, current_database, store)
+        return _show_indexes(expression, current_database, store, resolve_table)
     if key_kind := _KEY_SHOW_KINDS.get(show):
         return _show_keys(expression, current_database, current_schema, kind=key_kind)
 
@@ -489,8 +516,7 @@ def describe_table_sql(
     constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
     constraint_where: str | None = None,
     ext_source: str = "_fs_global._fs_information_schema._fs_columns_ext",
-    ext_col: str = "ext_column_name",
-    ext_datetime_col: str = "ext_datetime_precision",
+    ext_prefix: str = "ext_",
     ext_where: str | None = None,
 ) -> str:
     """Build Snowflake-compatible DESCRIBE TABLE/VIEW SQL."""
@@ -511,7 +537,7 @@ SELECT
          WHEN data_type = 'TEXT' THEN 'VARCHAR(' || coalesce(character_maximum_length,16777216)  || ')'
          WHEN data_type IN ('TIMESTAMP_NTZ', 'TIMESTAMP_LTZ', 'TIMESTAMP_TZ', 'TIME') THEN
              data_type || '(' || coalesce(e.datetime_precision, 9) || ')'
-         WHEN data_type = 'BINARY' THEN 'BINARY(8388608)'
+         WHEN data_type = 'BINARY' THEN 'BINARY(' || coalesce(e.length, 8388608) || ')'
         ELSE data_type END AS "type",
     'COLUMN' AS "kind",
     CASE WHEN is_nullable = 'YES' THEN 'Y' ELSE 'N' END AS "null?",
@@ -535,8 +561,9 @@ LEFT JOIN (
 ) c ON c.col = column_name
 LEFT JOIN (
     SELECT
-        {sql_decode(ext_col)} AS col,
-        {ext_datetime_col} AS datetime_precision
+        {sql_decode(f"{ext_prefix}column_name")} AS col,
+        {ext_prefix}length AS length,
+        {ext_prefix}datetime_precision AS datetime_precision
     FROM {ext_source}
     WHERE {ext_where}
 ) e ON e.col = column_name

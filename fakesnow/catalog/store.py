@@ -29,8 +29,6 @@ TEMP_LOAD_HISTORY_TABLE = "_fs_temp_load_history"
 TEMP_INFO_TABLES_VIEW = "_fs_temp_info_tables"
 TEMP_INFO_COLUMNS_VIEW = "_fs_temp_info_columns"
 TEMP_INFO_LOAD_HISTORY_VIEW = "_fs_temp_info_load_history"
-# Snowflake's maximum VARCHAR byte size is 128 MiB; UTF-8 characters use up to 4 bytes.
-MAX_VARCHAR_OCTET_LENGTH = 134217728
 
 # Defaults for the CSV format options handle_csv (fakesnow/copy_into.py) understands.
 CSV_DEFAULT_OPTIONS: dict[str, Any] = {
@@ -80,9 +78,9 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} (
     temp_id VARCHAR NOT NULL,
     column_name VARCHAR NOT NULL,
-    character_maximum_length INTEGER,
-    character_octet_length INTEGER,
+    length INTEGER,
     datetime_precision INTEGER,
+    is_fixed BOOLEAN,
     data_type VARCHAR,
     PRIMARY KEY (temp_id, column_name)
 );
@@ -90,7 +88,8 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE} (
     temp_id VARCHAR NOT NULL,
     constraint_type VARCHAR NOT NULL,
-    constraint_column_names VARCHAR[] NOT NULL
+    constraint_column_names VARCHAR[] NOT NULL,
+    constraint_name VARCHAR
 );
 
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_LOAD_HISTORY_TABLE} (
@@ -136,8 +135,7 @@ SELECT
         table_catalog="r.database_name",
         table_schema="r.schema_name",
         table_name="r.table_name",
-        char_max_length="ext.character_maximum_length",
-        char_octet_length="ext.character_octet_length",
+        ext_length="ext.length",
         ext_data_type="ext.data_type",
     )
 }
@@ -188,8 +186,9 @@ class ColumnMeta:
     """DuckDB-erased Snowflake column metadata stored in _fs_columns_ext / _fs_temp_columns_ext."""
 
     column: str
-    char_max_length: int | None = None
+    length: int | None = None
     datetime_precision: int | None = None
+    is_fixed: bool | None = None
     data_type: TypeKind | None = None
 
 
@@ -198,6 +197,7 @@ class DeclaredConstraint(NamedTuple):
 
     constraint_type: Literal["PRIMARY KEY", "UNIQUE"]
     columns: tuple[str, ...]
+    name: str | None = None
 
 
 class LoadHistoryRecord(NamedTuple):
@@ -543,10 +543,11 @@ class TableMetadataStore:
         """Record constraints declared on a table, which Snowflake records but does not enforce."""
         table_sql, _, key_params = self._constraint_target(target)
         cols = "temp_id" if isinstance(target, TempTable) else "database_name, schema_name, table_name"
-        placeholders = ", ".join(["?"] * (len(key_params) + 2))
+        placeholders = ", ".join(["?"] * (len(key_params) + 3))
         self._duck_conn.executemany(
-            f"INSERT INTO {table_sql} ({cols}, constraint_type, constraint_column_names) VALUES ({placeholders})",
-            [(*key_params, c.constraint_type, [encode_ident(col) for col in c.columns]) for c in constraints],
+            f"INSERT INTO {table_sql} ({cols}, constraint_type, constraint_column_names, constraint_name) "
+            f"VALUES ({placeholders})",
+            [(*key_params, c.constraint_type, [encode_ident(col) for col in c.columns], c.name) for c in constraints],
         )
 
     def has_enforced_constraints(self, target: ResolvedTable) -> bool:
@@ -619,18 +620,10 @@ class TableMetadataStore:
         """Upsert erased Snowflake column metadata, deleting rows whose attributes all clear to None."""
         if not metas:
             return
-        to_delete = [
-            m.column
-            for m in metas
-            if m.char_max_length is None and m.datetime_precision is None and m.data_type is None
-        ]
+        to_delete = [m.column for m in metas if m == ColumnMeta(m.column)]
         if to_delete:
             self.delete_column_meta(target, to_delete)
-        to_upsert = [
-            m
-            for m in metas
-            if m.char_max_length is not None or m.datetime_precision is not None or m.data_type is not None
-        ]
+        to_upsert = [m for m in metas if m != ColumnMeta(m.column)]
         if not to_upsert:
             return
         if isinstance(target, TempTable):
@@ -638,20 +631,20 @@ class TableMetadataStore:
         table_sql, key_cols, _, key_params, p = self._column_ext_target(target)
         placeholders = ", ".join(["?"] * (len(key_params) + 5))
         self._duck_conn.executemany(
-            f"INSERT INTO {table_sql} ({key_cols}, {p}column_name, {p}character_maximum_length, "
-            f"{p}character_octet_length, {p}datetime_precision, {p}data_type) VALUES ({placeholders}) "
+            f"INSERT INTO {table_sql} ({key_cols}, {p}column_name, {p}length, {p}datetime_precision, "
+            f"{p}is_fixed, {p}data_type) VALUES ({placeholders}) "
             f"ON CONFLICT ({key_cols}, {p}column_name) DO UPDATE SET "
-            f"{p}character_maximum_length = excluded.{p}character_maximum_length, "
-            f"{p}character_octet_length = excluded.{p}character_octet_length, "
+            f"{p}length = excluded.{p}length, "
             f"{p}datetime_precision = excluded.{p}datetime_precision, "
+            f"{p}is_fixed = excluded.{p}is_fixed, "
             f"{p}data_type = excluded.{p}data_type",
             [
                 (
                     *key_params,
                     encode_ident(m.column),
-                    m.char_max_length,
-                    min(m.char_max_length * 4, MAX_VARCHAR_OCTET_LENGTH) if m.char_max_length is not None else None,
+                    m.length,
                     m.datetime_precision,
+                    m.is_fixed,
                     m.data_type.value.upper() if m.data_type is not None else None,
                 )
                 for m in to_upsert
@@ -664,18 +657,19 @@ class TableMetadataStore:
             return []
         table_sql, _, where_sql, key_params, p = self._column_ext_target(src)
         rows = self._duck_conn.execute(
-            f"SELECT {p}column_name, {p}character_maximum_length, {p}datetime_precision, {p}data_type "
+            f"SELECT {p}column_name, {p}length, {p}datetime_precision, {p}is_fixed, {p}data_type "
             f"FROM {table_sql} WHERE {where_sql}",
             key_params,
         ).fetchall()
         return [
             ColumnMeta(
                 column=decode_ident(str(col)),
-                char_max_length=int(length) if length is not None else None,
+                length=int(length) if length is not None else None,
                 datetime_precision=int(prec) if prec is not None else None,
+                is_fixed=bool(fixed) if fixed is not None else None,
                 data_type=TypeKind(str(dt).lower()) if dt is not None else None,
             )
-            for col, length, prec, dt in rows
+            for col, length, prec, fixed, dt in rows
         ]
 
     def relation_type_overrides(self, duck_catalog: str, duck_schema: str, duck_table: str) -> dict[str, TypeKind]:

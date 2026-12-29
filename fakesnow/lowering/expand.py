@@ -27,10 +27,10 @@ def alter_table_add_multiple_columns(expression: Expr) -> list[Expr]:
 
     return [
         exp.Alter(
-            this=expression.this,
+            this=expression.this.copy() if expression.this else None,
             kind=expression.args.get("kind"),
             exists=expression.args.get("exists"),
-            actions=[action],
+            actions=[action.copy()],
         )
         for action in actions
     ]

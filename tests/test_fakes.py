@@ -112,7 +112,9 @@ def test_array_agg_within_group(dcur: snowflake.connector.cursor.DictCursor):
     ]
     dcur.executemany("INSERT INTO TABLE1 VALUES (%s, %s)", values)
 
-    dcur.execute("SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount DESC) amounts FROM table1 GROUP BY id")
+    dcur.execute(
+        "SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount DESC) amounts FROM table1 GROUP BY id ORDER BY id"
+    )
     rows = dcur.fetchall()
 
     assert dindent(rows) == [
@@ -120,7 +122,9 @@ def test_array_agg_within_group(dcur: snowflake.connector.cursor.DictCursor):
         {"ID": 2, "AMOUNTS": "[\n  50,\n  40\n]"},
     ]
 
-    dcur.execute("SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount ASC) amounts FROM table1 GROUP BY id")
+    dcur.execute(
+        "SELECT id, ARRAY_AGG(amount) WITHIN GROUP (ORDER BY amount ASC) amounts FROM table1 GROUP BY id ORDER BY id"
+    )
     rows = dcur.fetchall()
 
     assert dindent(rows) == [
@@ -492,8 +496,7 @@ def test_haversine(cur: snowflake.connector.cursor.SnowflakeCursor):
 
 def test_hex_decode_binary(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("SELECT HEX_DECODE_BINARY('EDF1439075A83A447FB8B630DDC9C8DE')")
-    # NB: Snowflake returns bytesarray instead of bytes
-    assert cur.fetchall() == [(b"\xed\xf1C\x90u\xa8:D\x7f\xb8\xb60\xdd\xc9\xc8\xde",)]
+    assert cur.fetchall() == [(bytearray(b"\xed\xf1C\x90u\xa8:D\x7f\xb8\xb60\xdd\xc9\xc8\xde"),)]
 
 
 def test_hex_string(cur: snowflake.connector.cursor.SnowflakeCursor):
@@ -1083,6 +1086,29 @@ def test_numeric_aggs_distinct(dcur: snowflake.connector.cursor.DictCursor):
     assert dcur.fetchone() == {"S_DISTINCT": 3}
 
 
+def test_sum_returns_int(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT SUM(x) FROM (SELECT 1 as x)")
+    row = cur.fetchone()
+    assert row == (1,)
+    assert isinstance(row[0], int)
+
+
+def test_sum_fetch_pandas_int64(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT SUM(x) FROM (SELECT 1 as x)")
+    df = cur.fetch_pandas_all()
+    assert df.iloc[:, 0].dtype == "int64"
+
+
+def test_median_even_int_rows(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT MEDIAN(column1::INT) FROM VALUES (1), (2)")
+    assert cur.fetchone() == (1.5,)
+
+
+def test_percentile_cont_int(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY column1::INT) FROM VALUES (1), (2)")
+    assert cur.fetchone() == (1.25,)
+
+
 def test_numeric_aggs_decimal_precision(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("CREATE TABLE t_dec_agg (d DECIMAL(20, 10))")
     dcur.execute("INSERT INTO t_dec_agg VALUES (100000000.0000000001), (123456789.9876543209), (0.0000000000)")
@@ -1136,3 +1162,15 @@ def test_identifier_fully_qualified_without_active_db(_fakesnow: None) -> None:
     with snowflake.connector.connect() as conn, conn.cursor() as cur:
         cur.execute("SELECT id FROM IDENTIFIER('db1.schema1.t1')")
         assert cur.fetchall() == [(42,)]
+
+
+def test_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("CREATE TABLE t_bin (a BINARY(18), b VARBINARY(16))")
+    cur.execute("INSERT INTO t_bin VALUES (X'68656C6C6F', X'00010203')")
+    cur.execute("SELECT a, b FROM t_bin")
+    assert cur.fetchall() == [(b"hello", b"\x00\x01\x02\x03")]
+
+
+def test_cast_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("SELECT CAST(X'68656C6C6F' AS BINARY(18)), CAST(X'00010203' AS VARBINARY(16))")
+    assert cur.fetchall() == [(b"hello", b"\x00\x01\x02\x03")]

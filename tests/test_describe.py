@@ -264,6 +264,53 @@ def test_describe_temporary_table_temporal_precision(dcur: snowflake.connector.c
     ]
 
 
+def test_describe_table_temporal_precision_ctas(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute(
+        "create table t_temporal_ctas as "
+        "select cast('01:02:03' as time(0)) as t0, "
+        "cast('2024-01-02 03:04:05+00:00' as timestamp_tz(6)) as tz6"
+    )
+    dcur.execute("describe table t_temporal_ctas")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("T0", "TIME(0)"),
+        ("TZ6", "TIMESTAMP_TZ(6)"),
+    ]
+
+
+def test_describe_temporary_table_alter_add_multiple_columns(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create temp table example (x varchar(10))")
+    dcur.execute("alter table example add column y varchar(20), z varchar(30)")
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("X", "VARCHAR(10)"),
+        ("Y", "VARCHAR(20)"),
+        ("Z", "VARCHAR(30)"),
+    ]
+
+
+def test_describe_table_binary_length(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table t_bin (b18 binary(18), vb16 varbinary(16), b binary)")
+    dcur.execute("describe table t_bin")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("B18", "BINARY(18)"),
+        ("VB16", "BINARY(16)"),
+        ("B", "BINARY(8388608)"),
+    ]
+
+
+def test_describe_temporary_table_binary_length(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create temporary table t_bin_tmp (b18 binary(18), b binary)")
+    dcur.execute("describe table t_bin_tmp")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("B18", "BINARY(18)"),
+        ("B", "BINARY(8388608)"),
+    ]
+
+
 def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """

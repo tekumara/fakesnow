@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -39,7 +39,7 @@ from fakesnow.catalog.views import per_db_init_sql
 from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical
 from fakesnow.plan_types import infer_column_types
 from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.types import DEFAULT_TIME_SCALE, DEFAULT_VARCHAR_LENGTH, SnowflakeType, TypeKind
+from fakesnow.types import DEFAULT_BINARY_LENGTH, DEFAULT_TIME_SCALE, DEFAULT_VARCHAR_LENGTH, SnowflakeType, TypeKind
 
 if TYPE_CHECKING:
     from fakesnow.backend import DuckDBSession
@@ -134,7 +134,14 @@ class Catalog(TableMetadataStore):
         current_schema: str | None,
         params: Sequence[object] | dict[object, object] | None = None,
     ) -> ShowQuery:
-        return build_show_query(expression, current_database, current_schema, self, params)
+        return build_show_query(
+            expression,
+            current_database,
+            current_schema,
+            self,
+            lambda table: self._resolve_table(table, current_database, current_schema, self.live_temp_tables()),
+            params,
+        )
 
     def describe_sql(
         self,
@@ -153,8 +160,7 @@ class Catalog(TableMetadataStore):
                 constraint_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}",
                 constraint_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
                 ext_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}",
-                ext_col="column_name",
-                ext_datetime_col="datetime_precision",
+                ext_prefix="",
                 ext_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
             )
 
@@ -339,8 +345,9 @@ class Catalog(TableMetadataStore):
         described = self.table_columns(target)
         if len(described) != len(inferred):
             return
+        existing = {m.column: m for m in self.read_column_meta(target)}
         metas = [
-            ColumnMeta(col_name, data_type=kind)
+            replace(existing.get(col_name, ColumnMeta(col_name)), data_type=kind)
             for (col_name, duck_type), kind in zip(described, inferred, strict=True)
             if kind is not None and SnowflakeType.from_duckdb(duck_type).kind == TypeKind.TIMESTAMP_LTZ
         ]
@@ -378,6 +385,8 @@ class Catalog(TableMetadataStore):
         schema = ident_logical(target.args.get("db")) or current_schema
         if not (db and schema and table_name):
             return None, None, False
+        if expression.find(exp.HybridProperty):
+            constraints = _name_hybrid_indexes(constraints, table_name)
 
         if_not_exists = bool(expression.args.get("exists"))
         replaced_temp: TempTable | None = None
@@ -678,6 +687,8 @@ class Catalog(TableMetadataStore):
                     kept.append(action)
                     continue
                 if constraints:
+                    if enforce:
+                        constraints = _name_hybrid_indexes(constraints, target.table)
                     effects.append(partial(self.write_constraints, target, constraints))
                 if not enforce:
                     continue
@@ -902,6 +913,7 @@ def _pop_create_comment(expression: exp.Create) -> str | None:
 
 
 _TEXT_DATA_TYPES = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT)
+_BINARY_DATA_TYPES = (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY)
 _DATETIME_DATA_TYPES = (
     exp.DataType.Type.TIME,
     exp.DataType.Type.TIMESTAMP,
@@ -923,7 +935,13 @@ def _param_int_from_dtype(dtype: exp.DataType, default: int) -> int:
 
 def _column_meta_from_dtype(col_name: str, dtype: exp.DataType) -> ColumnMeta | None:
     if dtype.this in _TEXT_DATA_TYPES:
-        return ColumnMeta(col_name, char_max_length=_param_int_from_dtype(dtype, DEFAULT_VARCHAR_LENGTH))
+        return ColumnMeta(col_name, length=_param_int_from_dtype(dtype, DEFAULT_VARCHAR_LENGTH))
+    if dtype.this in _BINARY_DATA_TYPES:
+        return ColumnMeta(
+            col_name,
+            length=_param_int_from_dtype(dtype, DEFAULT_BINARY_LENGTH),
+            is_fixed=dtype.this != exp.DataType.Type.VARBINARY,
+        )
     if dtype.this in _DATETIME_DATA_TYPES:
         precision = _param_int_from_dtype(dtype, DEFAULT_TIME_SCALE)
         data_type = TypeKind.TIMESTAMP_TZ if dtype.this == exp.DataType.Type.TIMESTAMPTZ else None
@@ -935,7 +953,7 @@ def _extract_column_meta(
     expression: exp.Create | exp.Alter,
     existing_columns: set[str] | None = None,
 ) -> list[ColumnMeta]:
-    """Extract DuckDB-erased column metadata (VARCHAR lengths, temporal precisions, TIMESTAMP_TZ overrides).
+    """Extract DuckDB-erased column metadata (VARCHAR/BINARY lengths, temporal precisions, TIMESTAMP_TZ overrides).
 
     DuckDB TIMESTAMPTZ defaults to TIMESTAMP_LTZ, so only TIMESTAMP_TZ needs a data_type override.
     For ALTER COLUMN SET DATA TYPE, emitting ColumnMeta(col) with None fields clears prior overrides.
@@ -964,14 +982,13 @@ def _extract_column_meta(
             and (col_name := _column_name(e.this))
         ):
             metas.append(_column_meta_from_dtype(col_name, dtype) or ColumnMeta(col_name))
-        elif not isinstance(e, (exp.ColumnDef, exp.AlterColumn)):
-            dts = [dt for dt in e.find_all(exp.DataType) if dt.this in _TEXT_DATA_TYPES]
-            col_name = e.alias if isinstance(e, exp.Alias) else e.name
-            if dts and col_name:
-                size = (
-                    _param_int_from_dtype(dts[0], DEFAULT_VARCHAR_LENGTH) if len(dts) == 1 else DEFAULT_VARCHAR_LENGTH
-                )
-                metas.append(ColumnMeta(col_name, char_max_length=size))
+        elif (
+            isinstance(expr := e.unalias(), exp.Cast)
+            and isinstance(expr.to, exp.DataType)
+            and (col_name := e.alias)
+            and (meta := _column_meta_from_dtype(col_name, expr.to))
+        ):
+            metas.append(meta)
 
     return metas
 
@@ -1064,17 +1081,34 @@ def _table_constraints(nodes: Sequence[Expr]) -> tuple[list[DeclaredConstraint],
     constraints: list[DeclaredConstraint] = []
     foreign_key = False
     for node in nodes:
+        name = ident_logical(node.this) if isinstance(node, exp.Constraint) else None
         for constraint in node.expressions if isinstance(node, exp.Constraint) else [node]:
             if isinstance(constraint, exp.PrimaryKey):
                 cols = tuple(c.name if isinstance(c, exp.Identifier) else c.sql() for c in constraint.expressions)
-                constraints.append(DeclaredConstraint("PRIMARY KEY", cols))
+                constraints.append(DeclaredConstraint("PRIMARY KEY", cols, name))
             elif isinstance(constraint, exp.UniqueColumnConstraint):
                 raw = constraint.this.expressions if isinstance(constraint.this, exp.Schema) else [constraint.this]
                 cols = tuple(c.name if isinstance(c, exp.Identifier) else c.sql() for c in raw)
-                constraints.append(DeclaredConstraint("UNIQUE", cols))
+                constraints.append(DeclaredConstraint("UNIQUE", cols, name))
             elif isinstance(constraint, exp.ForeignKey):
                 foreign_key = True
     return constraints, foreign_key
+
+
+def _name_hybrid_indexes(constraints: Sequence[DeclaredConstraint], table: str) -> list[DeclaredConstraint]:
+    """Name a hybrid table's keys after the indexes Snowflake creates for them.
+
+    A unique key keeps a name given with CONSTRAINT, but the primary key's index ignores it. Names are fixed at
+    creation, so they keep the old table name after ALTER TABLE ... RENAME TO, as in Snowflake.
+    """
+    return [
+        c._replace(name=f"SYS_INDEX_{table}_PRIMARY")
+        if c.constraint_type == "PRIMARY KEY"
+        else c
+        if c.name
+        else c._replace(name=f"SYS_INDEX_{table}_UNIQUE_{'_'.join(c.columns)}")
+        for c in constraints
+    ]
 
 
 def _make_column_not_null(column: exp.ColumnDef) -> None:
