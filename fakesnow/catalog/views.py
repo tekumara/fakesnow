@@ -249,7 +249,8 @@ create table if not exists _fs_global._fs_information_schema._fs_constraints (
     schema_name varchar,
     table_name varchar,
     constraint_type varchar,
-    constraint_column_names varchar[]
+    constraint_column_names varchar[],
+    constraint_name varchar
 );
 
 -- Snowflake integers are 38 digits, base 10. See https://docs.snowflake.com/en/sql-reference/data-types-numeric
@@ -346,7 +347,7 @@ select
     'SYSADMIN' as owner,
     1 as retention_time,
     'ROLE' as owner_role_type,
-    'N' as is_hybrid,
+    case when ddb_tables.has_primary_key then 'Y' else 'N' end as is_hybrid,
     'N' as is_dynamic,
     'N' as is_iceberg
 from information_schema.tables tables
@@ -380,7 +381,8 @@ select
     'ROLE' as owner_role_type,
     'N' as is_event,
     null as budget,
-    'N' as is_hybrid,
+    -- only hybrid tables keep a duckdb primary key, and Snowflake requires one on every hybrid table
+    case when has_primary_key then 'Y' else 'N' end as is_hybrid,
     'N' as is_iceberg,
     'N' as is_dynamic,
     'N' as is_immutable

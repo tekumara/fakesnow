@@ -11,7 +11,7 @@ import sqlglot
 from sqlglot import Expr, TokenType, exp
 
 from fakesnow.backend import encode_ident, sql_decode
-from fakesnow.catalog.store import TableMetadataStore
+from fakesnow.catalog.store import PermanentTable, TableMetadataStore
 from fakesnow.dialect import ident_logical
 
 
@@ -196,6 +196,25 @@ _SHOW_INDEXES_IN_TABLE_SQL = """
     WHERE FALSE
 """
 
+# a hybrid table lists the indexes for its primary and unique keys, with different columns to a standard table
+_SHOW_HYBRID_INDEXES_SQL = f"""
+    SELECT
+        to_timestamp(0)::timestamptz AS created_on,
+        constraint_name AS name,
+        'Y' AS is_unique,
+        {sql_decode("table_name")} AS "table",
+        '[' || {sql_decode("array_to_string(constraint_column_names, ', ')")} || ']' AS columns,
+        '[]' AS included_columns,
+        {sql_decode("database_name")} AS database_name,
+        {sql_decode("schema_name")} AS schema_name,
+        'SYSADMIN' AS owner,
+        'ACTIVE' AS status,
+        '' AS status_info,
+        'ROLE' AS owner_role_type
+    FROM _fs_global._fs_information_schema._fs_constraints
+    WHERE database_name = ? AND schema_name = ? AND table_name = ?
+"""
+
 
 def _take_show_param(
     client_params: Sequence[Any] | dict[Any, Any] | None,
@@ -346,6 +365,7 @@ def _show_keys(
 def _show_indexes(
     expression: exp.Show,
     current_database: str | None,
+    current_schema: str | None,
     store: TableMetadataStore,
 ) -> ShowQuery:
     scope_kind = expression.args.get("scope_kind")
@@ -378,6 +398,16 @@ def _show_indexes(
             )
 
     table = table_expr if scope_kind == "TABLE" else None
+    if table is not None and not expression.args.get("terse"):
+        # hybrid tables can't be temporary, so the table is permanent
+        hybrid = PermanentTable(
+            database=ident_logical(table.args.get("catalog")) or current_database or "",
+            schema=ident_logical(table.args.get("db")) or current_schema or "",
+            table=ident_logical(table.this) or "",
+        )
+        if store.has_enforced_constraints(hybrid):
+            params = (encode_ident(hybrid.database), encode_ident(hybrid.schema), encode_ident(hybrid.table))
+            return ShowQuery(sql=_SHOW_HYBRID_INDEXES_SQL, params=params)
     sql = (
         _SHOW_INDEXES_TERSE_SQL
         if expression.args.get("terse")
@@ -441,7 +471,7 @@ def build_show_query(
             return ShowQuery(sql=f"{sql}{where_sql}{limit_sql}", params=(*params, *limit_params))
         return ShowQuery(sql=sql)
     if show == "INDEXES":
-        return _show_indexes(expression, current_database, store)
+        return _show_indexes(expression, current_database, current_schema, store)
     if key_kind := _KEY_SHOW_KINDS.get(show):
         return _show_keys(expression, current_database, current_schema, kind=key_kind)
 

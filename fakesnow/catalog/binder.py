@@ -363,6 +363,8 @@ class Catalog(TableMetadataStore):
         schema = ident_logical(target.args.get("db")) or current_schema
         if not (db and schema and table_name):
             return None, None
+        if expression.find(exp.HybridProperty):
+            constraints = _name_hybrid_indexes(constraints, table_name)
 
         if_not_exists = bool(expression.args.get("exists"))
         replaced_temp: TempTable | None = None
@@ -658,6 +660,8 @@ class Catalog(TableMetadataStore):
                     kept.append(action)
                     continue
                 if constraints:
+                    if enforce:
+                        constraints = _name_hybrid_indexes(constraints, target.table)
                     effects.append(partial(self.write_constraints, target, constraints))
                 if not enforce:
                     continue
@@ -1050,17 +1054,34 @@ def _table_constraints(nodes: Sequence[Expr]) -> tuple[list[DeclaredConstraint],
     constraints: list[DeclaredConstraint] = []
     foreign_key = False
     for node in nodes:
+        name = ident_logical(node.this) if isinstance(node, exp.Constraint) else None
         for constraint in node.expressions if isinstance(node, exp.Constraint) else [node]:
             if isinstance(constraint, exp.PrimaryKey):
                 cols = tuple(c.name if isinstance(c, exp.Identifier) else c.sql() for c in constraint.expressions)
-                constraints.append(DeclaredConstraint("PRIMARY KEY", cols))
+                constraints.append(DeclaredConstraint("PRIMARY KEY", cols, name))
             elif isinstance(constraint, exp.UniqueColumnConstraint):
                 raw = constraint.this.expressions if isinstance(constraint.this, exp.Schema) else [constraint.this]
                 cols = tuple(c.name if isinstance(c, exp.Identifier) else c.sql() for c in raw)
-                constraints.append(DeclaredConstraint("UNIQUE", cols))
+                constraints.append(DeclaredConstraint("UNIQUE", cols, name))
             elif isinstance(constraint, exp.ForeignKey):
                 foreign_key = True
     return constraints, foreign_key
+
+
+def _name_hybrid_indexes(constraints: Sequence[DeclaredConstraint], table: str) -> list[DeclaredConstraint]:
+    """Name a hybrid table's keys after the indexes Snowflake creates for them.
+
+    A unique key keeps a name given with CONSTRAINT, but the primary key's index ignores it. Names are fixed at
+    creation, so they keep the old table name after ALTER TABLE ... RENAME TO, as in Snowflake.
+    """
+    return [
+        c._replace(name=f"SYS_INDEX_{table}_PRIMARY")
+        if c.constraint_type == "PRIMARY KEY"
+        else c
+        if c.name
+        else c._replace(name=f"SYS_INDEX_{table}_UNIQUE_{'_'.join(c.columns)}")
+        for c in constraints
+    ]
 
 
 def _make_column_not_null(column: exp.ColumnDef) -> None:

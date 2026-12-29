@@ -891,6 +891,23 @@ _SHOW_INDEXES_IN_TABLE_METADATA = [
 ]
 
 
+# SHOW INDEXES outside a table, and in a hybrid table, have these columns
+_SHOW_INDEXES_METADATA = [
+    IsResultMetadata(name="created_on"),
+    IsResultMetadata(name="name", type_code=2),
+    IsResultMetadata(name="is_unique", type_code=2),
+    IsResultMetadata(name="table", type_code=2),
+    IsResultMetadata(name="columns", type_code=2),
+    IsResultMetadata(name="included_columns", type_code=2),
+    IsResultMetadata(name="database_name", type_code=2),
+    IsResultMetadata(name="schema_name", type_code=2),
+    IsResultMetadata(name="owner", type_code=2),
+    IsResultMetadata(name="status", type_code=2),
+    IsResultMetadata(name="status_info", type_code=2),
+    IsResultMetadata(name="owner_role_type", type_code=2),
+]
+
+
 @pytest.mark.parametrize("target", ["example", 'db1."other".t2', '"std_lower"', "tmp_tbl", "v_tbl"])
 def test_show_indexes_in_table(dcur: snowflake.connector.cursor.DictCursor, target: str) -> None:
     dcur.execute("create table example (id int primary key, code varchar unique, name varchar)")
@@ -905,6 +922,79 @@ def test_show_indexes_in_table(dcur: snowflake.connector.cursor.DictCursor, targ
 
     assert dcur.fetchall() == []
     assert dcur.description == _SHOW_INDEXES_IN_TABLE_METADATA
+
+
+def _hybrid_indexes(dcur: snowflake.connector.cursor.DictCursor, table: str = "example") -> list[tuple]:
+    # Snowflake doesn't order the rows, and an index just added may still be building, so skip status
+    dcur.execute(f"show indexes in table {table}")
+    return sorted((r["name"], r["is_unique"], r["table"], r["columns"], r["included_columns"]) for r in dcur.fetchall())
+
+
+def test_show_indexes_in_hybrid_table(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int primary key, code varchar unique, b varchar)")
+    dcur.execute("alter table example add constraint example_unique_b unique (b)")
+
+    assert _hybrid_indexes(dcur) == [
+        ("EXAMPLE_UNIQUE_B", "Y", "EXAMPLE", "[B]", "[]"),
+        ("SYS_INDEX_EXAMPLE_PRIMARY", "Y", "EXAMPLE", "[ID]", "[]"),
+        ("SYS_INDEX_EXAMPLE_UNIQUE_CODE", "Y", "EXAMPLE", "[CODE]", "[]"),
+    ]
+    assert dcur.description == _SHOW_INDEXES_METADATA
+
+
+def test_show_indexes_in_hybrid_table_table_level_keys(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int, a varchar, b varchar, primary key (id), unique (a, b))")
+
+    assert _hybrid_indexes(dcur) == [
+        ("SYS_INDEX_EXAMPLE_PRIMARY", "Y", "EXAMPLE", "[ID]", "[]"),
+        ("SYS_INDEX_EXAMPLE_UNIQUE_A_B", "Y", "EXAMPLE", "[A, B]", "[]"),
+    ]
+
+
+def test_show_indexes_in_hybrid_table_named_unique_on_create(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int primary key, b varchar, constraint example_unique_b unique (b))")
+
+    assert _hybrid_indexes(dcur) == [
+        ("EXAMPLE_UNIQUE_B", "Y", "EXAMPLE", "[B]", "[]"),
+        ("SYS_INDEX_EXAMPLE_PRIMARY", "Y", "EXAMPLE", "[ID]", "[]"),
+    ]
+
+
+def test_show_indexes_in_hybrid_table_ignores_primary_key_name(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int, constraint example_pk primary key (id))")
+
+    assert _hybrid_indexes(dcur) == [("SYS_INDEX_EXAMPLE_PRIMARY", "Y", "EXAMPLE", "[ID]", "[]")]
+
+
+def test_show_indexes_in_hybrid_table_after_rename_column(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example (id int primary key, code varchar unique)")
+
+    dcur.execute("alter table example rename column code to name")
+
+    assert _hybrid_indexes(dcur)[1] == ("SYS_INDEX_EXAMPLE_UNIQUE_CODE", "Y", "EXAMPLE", "[NAME]", "[]")
+
+
+def test_show_indexes_in_hybrid_table_after_rename_table(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table example_temp (id int primary key, code varchar unique)")
+
+    dcur.execute("alter table example_temp rename to example")
+
+    assert [r[0] for r in _hybrid_indexes(dcur)] == [
+        "SYS_INDEX_EXAMPLE_TEMP_PRIMARY",
+        "SYS_INDEX_EXAMPLE_TEMP_UNIQUE_CODE",
+    ]
+
+
+def test_show_tables_is_hybrid(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table hybrid_example (id int primary key)")
+    dcur.execute("create table standard_example (id int primary key)")
+
+    dcur.execute("show tables")
+
+    assert sorted((r["name"], r["is_hybrid"]) for r in dcur.fetchall()) == [
+        ("HYBRID_EXAMPLE", "Y"),
+        ("STANDARD_EXAMPLE", "N"),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -931,20 +1021,7 @@ def test_show_indexes_non_table_scopes(dcur: snowflake.connector.cursor.DictCurs
     dcur.execute(f"show indexes {scope}")
 
     assert dcur.fetchall() == []
-    assert dcur.description == [
-        IsResultMetadata(name="created_on"),
-        IsResultMetadata(name="name", type_code=2),
-        IsResultMetadata(name="is_unique", type_code=2),
-        IsResultMetadata(name="table", type_code=2),
-        IsResultMetadata(name="columns", type_code=2),
-        IsResultMetadata(name="included_columns", type_code=2),
-        IsResultMetadata(name="database_name", type_code=2),
-        IsResultMetadata(name="schema_name", type_code=2),
-        IsResultMetadata(name="owner", type_code=2),
-        IsResultMetadata(name="status", type_code=2),
-        IsResultMetadata(name="status_info", type_code=2),
-        IsResultMetadata(name="owner_role_type", type_code=2),
-    ]
+    assert dcur.description == _SHOW_INDEXES_METADATA
 
 
 @pytest.mark.parametrize(
