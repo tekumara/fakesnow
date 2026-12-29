@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -15,7 +16,7 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
-from fakesnow.backend import ident_logical
+from fakesnow.backend import ident_logical, translate_errors
 from fakesnow.catalog.show import ShowQuery, build_show_query, describe_info_schema_sql, describe_table_sql
 from fakesnow.catalog.store import (
     TEMP_CATALOG,
@@ -393,16 +394,15 @@ class Catalog(TableMetadataStore):
             wrap_scaled_defaults(expression.this.expressions)
         # Snowflake enforces constraints on hybrid tables but only records them on standard tables, so
         # both kinds are recorded and only the standard ones are taken away from duckdb.
-        constraints = (
-            _extract_constraints(expression, strip=not expression.find(exp.HybridProperty)) if kind == "TABLE" else []
-        )
+        hybrid = bool(expression.find(exp.HybridProperty))
+        constraints = _extract_constraints(expression, hybrid=hybrid) if kind == "TABLE" else []
 
         table_name = ident_logical(target.this)
         db = ident_logical(target.args.get("catalog")) or current_database
         schema = ident_logical(target.args.get("db")) or current_schema
         if not (db and schema and table_name):
             return None, None
-        if expression.find(exp.HybridProperty):
+        if hybrid:
             constraints = _name_hybrid_indexes(constraints, table_name)
 
         if_not_exists = bool(expression.args.get("exists"))
@@ -487,6 +487,10 @@ class Catalog(TableMetadataStore):
             effects.append(partial(self.write_column_meta, resolved, column_meta))
         if constraints:
             effects.append(partial(self.write_constraints, resolved, constraints))
+        if hybrid and isinstance(resolved, PermanentTable):
+            effects.extend(
+                partial(self.create_unique_index, resolved, c) for c in constraints if c.constraint_type == "UNIQUE"
+            )
         has_col_defs = isinstance(expression.this, exp.Schema) and any(
             isinstance(e, exp.ColumnDef) and e.kind is not None for e in expression.this.expressions
         )
@@ -634,8 +638,9 @@ class Catalog(TableMetadataStore):
         self._prepare_alter_actions(expression, resolved, effects)
         actions = expression.args.get("actions") or []
         if not actions:
-            # every action only declared a constraint, which Snowflake records without enforcing
+            # every action only declared or dropped a constraint, which needs no DuckDB ALTER
             return True, resolved
+        reindex = self._reindex_hybrid_alter(expression, resolved, rename_target, effects)
 
         if rename_target and (new_name := ident_logical(rename_target.this)):
             if isinstance(resolved, PermanentTable):
@@ -646,7 +651,7 @@ class Catalog(TableMetadataStore):
                     resolved.database, resolved.schema, resolved.table
                 ):
                     effects.append(partial(self.rename_permanent_table_meta, resolved, new_target))
-                return False, new_target
+                return reindex, new_target
 
             new_db = ident_logical(rename_target.args.get("catalog")) or resolved.database
             new_schema = ident_logical(rename_target.args.get("db")) or resolved.schema
@@ -688,7 +693,56 @@ class Catalog(TableMetadataStore):
         if column_meta:
             effects.append(partial(self.write_column_meta, resolved, column_meta))
         reject_alter_non_literal_defaults(actions)
-        return False, resolved
+        return reindex, resolved
+
+    def _reindex_hybrid_alter(
+        self,
+        expression: exp.Alter,
+        target: ResolvedTable,
+        rename_target: exp.Table | None,
+        effects: list[Callable[[], None]],
+    ) -> bool:
+        """Run an ALTER on a hybrid table with unique keys as a catalog effect, returning whether it does.
+
+        DuckDB won't alter most of a table while it has indexes, so the effect drops the unique keys' indexes,
+        runs the ALTER and recreates them for the renamed table and columns. Not in one transaction: within one,
+        DuckDB still counts a dropped index against DROP COLUMN. If the ALTER fails, the indexes are restored.
+        """
+        if not (
+            isinstance(target, PermanentTable)
+            and (uniques := self.unique_constraints(target))
+            and self.has_enforced_constraints(target)
+        ):
+            return False
+        hybrid = target
+        renames: dict[str, str] = {}
+        dropped: set[str] = set()
+        for action in expression.args.get("actions") or []:
+            if isinstance(action, exp.RenameColumn) and (old := _column_name(action.this)):
+                renames[old] = _column_name(action.args.get("to")) or old
+            elif isinstance(action, exp.Drop) and str(action.args.get("kind") or "").upper() == "COLUMN":
+                dropped.update(name for t in action.args.get("tables") or [] if (name := _column_name(t)))
+        new_name = ident_logical(rename_target.this) if rename_target else None
+        new_target = replace(hybrid, table=new_name) if new_name else hybrid
+
+        def _alter() -> None:
+            for c in uniques:
+                self.drop_unique_index(hybrid, c)
+            try:
+                with translate_errors(transformed=expression):
+                    self._duck_conn.execute(expression.sql(dialect=FakesnowDuckDB))
+            except BaseException:
+                for c in uniques:
+                    self.create_unique_index(hybrid, c)
+                raise
+            for c in uniques:
+                # Snowflake drops a unique key along with any of its columns
+                if not dropped & set(c.columns):
+                    columns = tuple(renames.get(n, n) for n in c.columns)
+                    self.create_unique_index(new_target, c._replace(columns=columns))
+
+        effects.insert(0, _alter)
+        return True
 
     def _prepare_alter_actions(
         self, expression: exp.Alter, target: ResolvedTable, effects: list[Callable[[], None]]
@@ -698,7 +752,7 @@ class Catalog(TableMetadataStore):
         Snowflake enforces constraints on hybrid tables and only records them on standard tables, so
         duckdb holding constraints for the table is what tells the two apart.
         """
-        enforce = self.has_enforced_constraints(target)
+        hybrid = target if isinstance(target, PermanentTable) and self.has_enforced_constraints(target) else None
         actions = expression.args.get("actions") or []
         kept: list[Expr] = []
 
@@ -708,12 +762,34 @@ class Catalog(TableMetadataStore):
                 if not constraints and not foreign_key:
                     kept.append(action)
                     continue
+                uniques: list[DeclaredConstraint] = []
                 if constraints:
-                    if enforce:
-                        constraints = _name_hybrid_indexes(constraints, target.table)
+                    if hybrid:
+                        constraints = _name_hybrid_indexes(constraints, hybrid.table)
+                        uniques = [c for c in constraints if c.constraint_type == "UNIQUE"]
+                        # index before recording, so a failure records nothing
+                        effects.extend(partial(self.create_unique_index, hybrid, c) for c in uniques)
                     effects.append(partial(self.write_constraints, target, constraints))
-                if not enforce:
+                if not hybrid or (len(uniques) == len(constraints) and not foreign_key):
                     continue
+            elif (
+                isinstance(action, exp.Command)
+                and str(action.this).upper() == "DROP"
+                and (m := re.fullmatch(r"\s*UNIQUE\s*\((.+)\)\s*", str(action.expression), re.IGNORECASE))
+            ):
+                columns = tuple(_column_name(exp.parse_identifier(c.strip(), "snowflake")) for c in m[1].split(","))
+                constraint = next((c for c in self.unique_constraints(target) if c.columns == columns), None)
+                if constraint is None:
+                    # Snowflake's message, verbatim
+                    raise snowflake.connector.errors.ProgrammingError(
+                        msg="SQL compilation error:\nconstraint 'UNIQUE KEYon' does not exist",
+                        errno=1450,
+                        sqlstate="42601",
+                    )
+                if hybrid:
+                    effects.append(partial(self.drop_unique_index, hybrid, constraint))
+                effects.append(partial(self.delete_constraint, target, constraint))
+                continue
             elif isinstance(action, exp.RenameColumn):
                 old = _column_name(action.args.get("this"))
                 new = _column_name(action.args.get("to"))
@@ -1035,13 +1111,15 @@ def _rewrite_table_ref(
         table.set("this", exp.Identifier(this=resolved.table, quoted=True))
 
 
-def _extract_constraints(expression: exp.Create, *, strip: bool) -> list[DeclaredConstraint]:
-    """Read PRIMARY KEY and UNIQUE constraints declared on a CREATE TABLE, optionally stripping them.
+def _extract_constraints(expression: exp.Create, *, hybrid: bool) -> list[DeclaredConstraint]:
+    """Read PRIMARY KEY and UNIQUE constraints declared on a CREATE TABLE, stripping those DuckDB shouldn't hold.
 
     Snowflake records PRIMARY KEY, UNIQUE and FOREIGN KEY constraints on standard tables but only
-    enforces NOT NULL (which a CREATE TABLE primary key implies), while hybrid tables enforce them
-    in DuckDB as well as recording them.
+    enforces NOT NULL (which a CREATE TABLE primary key implies), so they are all stripped. Hybrid tables
+    enforce them as well as recording them: the primary key stays a DuckDB constraint, while unique keys
+    are stripped to become DuckDB indexes, which unlike constraints can be dropped.
     """
+    strip = not hybrid
     schema = expression.this
     if not isinstance(schema, exp.Schema):
         return []
@@ -1059,6 +1137,8 @@ def _extract_constraints(expression: exp.Create, *, strip: bool) -> list[Declare
                 if c.constraint_type == "PRIMARY KEY":
                     pk_cols.update(c.columns)
             node.pop()
+        elif not foreign_key and all(c.constraint_type == "UNIQUE" for c in table_constraints):
+            node.pop()
 
     for column in schema.find_all(exp.ColumnDef):
         needs_not_null = strip and column.this.name in pk_cols
@@ -1071,8 +1151,7 @@ def _extract_constraints(expression: exp.Create, *, strip: bool) -> list[Declare
                     constraint.pop()
             elif isinstance(kind, exp.UniqueColumnConstraint):
                 constraints.append(DeclaredConstraint("UNIQUE", (column.this.name,)))
-                if strip:
-                    constraint.pop()
+                constraint.pop()
             elif strip and isinstance(kind, exp.Reference):
                 constraint.pop()
         if needs_not_null:
