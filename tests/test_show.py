@@ -974,6 +974,13 @@ def test_show_indexes_in_hybrid_table_ignores_primary_key_name(dcur: snowflake.c
     assert _hybrid_indexes(dcur) == [("SYS_INDEX_EXAMPLE_PRIMARY", "Y", "EXAMPLE", "[ID]", "[]")]
 
 
+def test_show_indexes_in_hybrid_table_public_fallback(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create hybrid table db1.public.example (id int primary key)")
+    dcur.execute("use schema db1.schema1")
+
+    assert _hybrid_indexes(dcur) == [("SYS_INDEX_EXAMPLE_PRIMARY", "Y", "EXAMPLE", "[ID]", "[]")]
+
+
 def test_show_indexes_in_hybrid_table_after_rename_column(dcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur.execute("create hybrid table example (id int primary key, code varchar unique)")
 

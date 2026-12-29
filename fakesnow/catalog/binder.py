@@ -133,7 +133,14 @@ class Catalog(TableMetadataStore):
         current_schema: str | None,
         params: Sequence[object] | dict[object, object] | None = None,
     ) -> ShowQuery:
-        return build_show_query(expression, current_database, current_schema, self, params)
+        return build_show_query(
+            expression,
+            current_database,
+            current_schema,
+            self,
+            lambda table: self._resolve_table(table, current_database, current_schema, self.live_temp_tables()),
+            params,
+        )
 
     def describe_sql(
         self,
