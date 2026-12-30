@@ -1406,6 +1406,29 @@ def test_load_history_is_per_table(dcur: snowflake.connector.cursor.DictCursor, 
     assert dcur.fetchall()[0]["status"] == "LOADED"
 
 
+def test_copy_into_skipped_scaled_parquet_does_not_read_file(
+    dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path
+) -> None:
+    path = tmp_path / "scaled.parquet"
+    pd.DataFrame({"ts": [datetime(2024, 1, 1, 0, 0, 1, 999999)]}).to_parquet(path)
+    dcur.execute("CREATE TABLE schema1.scaled_skip (ts TIMESTAMP_NTZ(3))")
+    sql = (
+        f"COPY INTO schema1.scaled_skip FROM 'file://{tmp_path}/' "
+        "FILES=('scaled.parquet') FILE_FORMAT=(TYPE=PARQUET) MATCH_BY_COLUMN_NAME=CASE_INSENSITIVE"
+    )
+
+    dcur.execute(sql)
+    assert dcur.fetchall()[0]["status"] == "LOADED"
+    assert dcur.execute("SELECT ts FROM schema1.scaled_skip").fetchall() == [
+        {"TS": datetime(2024, 1, 1, 0, 0, 1, 999000)}
+    ]
+
+    path.unlink()
+    dcur.execute(sql)
+    assert dcur.fetchall()[0]["status"] == "LOAD_SKIPPED"
+    assert dcur.execute("SELECT COUNT(*) AS n FROM schema1.scaled_skip").fetchall() == [{"N": 1}]
+
+
 def test_copy_temp_table_load_history_is_session_isolated(_fakesnow: None, tmp_path: Path) -> None:
     path = tmp_path / "shared.csv"
     path.write_text("1,2\n")
@@ -1654,6 +1677,58 @@ def test_copy_into_skips_loaded_internal_file_after_db_path_reopen(tmp_path: Pat
         assert cur.fetchall() == [("Copy executed with 0 files processed.",)]
         cur.execute("SELECT COUNT(*) FROM target")
         assert cur.fetchone() == (1,)
+
+
+def test_copy_into_force_false_skips_reloading(
+    dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client
+) -> None:
+    create_table(dcur)
+    bucket = upload_file(s3_client, "1,2\n3,4\n", key="force.csv")
+
+    dcur.execute(f"COPY INTO table1 FROM 's3://{bucket}/' FILES=('force.csv') FORCE = FALSE")
+    assert dcur.fetchall()[0]["status"] == "LOADED"
+
+    dcur.execute(f"COPY INTO table1 FROM 's3://{bucket}/' FILES=('force.csv') FORCE = FALSE")
+    assert dcur.fetchall()[0]["status"] == "LOAD_SKIPPED"
+    assert dcur.execute("SELECT COUNT(*) AS n FROM table1").fetchall() == [{"N": 2}]
+
+    dcur.execute(f"COPY INTO table1 FROM 's3://{bucket}/' FILES=('force.csv') FORCE = TRUE")
+    assert dcur.fetchall()[0]["status"] == "LOADED"
+    assert dcur.execute("SELECT COUNT(*) AS n FROM table1").fetchall() == [{"N": 4}]
+
+
+def test_copy_into_bool_options_parsing() -> None:
+    assert parse("COPY INTO t FROM @s FORCE = FALSE PURGE = FALSE")[1] == CopyParams(force=False, purge=False)
+    assert parse("COPY INTO t FROM @s FORCE = 'FALSE' PURGE = 'TRUE'")[1] == CopyParams(force=False, purge=True)
+    for bad_sql in [
+        "COPY INTO t FROM @s PURGE = NULL",
+        "COPY INTO t FROM @s FORCE = NULL",
+        "COPY INTO t FROM @s PURGE = 'INVALID'",
+        "COPY INTO t FROM @s FORCE = 0",
+    ]:
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_info:
+            parse(bad_sql)
+        assert exc_info.value.errno == 1008
+
+
+def test_copy_into_numbered_bool_option_binds(tmp_path: Path) -> None:
+    csv_file = tmp_path / "data.csv"
+    csv_file.write_text("1,2\n")
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="numeric") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("CREATE TABLE t_num (a INT, b INT)")
+        cur.execute(f"PUT 'file://{csv_file}' @%t_num AUTO_COMPRESS=FALSE")
+        cur.execute("COPY INTO t_num FROM @%t_num FORCE = :2 PURGE = :1", [False, True])
+        cur.execute("COPY INTO t_num FROM @%t_num FORCE = :2 PURGE = :1", [False, True])
+        assert cur.execute("SELECT COUNT(*) FROM t_num").fetchone() == (2,)
+        assert cur.execute("LIST @%t_num").fetchall() != []
+        for bad in (None, 0, "INVALID"):
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_info:
+                cur.execute("COPY INTO t_num FROM @%t_num FORCE = :1", [bad])
+            assert exc_info.value.errno == 1008
 
 
 def captured_inserts(mock_log_sql: MagicMock) -> list[str]:

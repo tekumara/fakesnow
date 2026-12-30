@@ -1159,27 +1159,34 @@ def test_server_temporal_scale(server: dict, result_format: str) -> None:
         conn.cursor() as cur,
     ):
         cur.execute(
-            "create or replace table t_srv_scale (t0 time(0), t3 time(3), ts3 timestamp_ntz(3), tz6 timestamp_tz(6))"
+            "create or replace table t_srv_scale "
+            "(t0 time(0), t3 time(3), ts0 timestamp_ntz(0), ts3 timestamp_ntz(3), "
+            "ltz3 timestamp_ltz(3), tz3 timestamp_tz(3))"
         )
         cur.execute(
             "insert into t_srv_scale values ("
-            "time '01:02:03', time '01:02:03.456', "
-            "timestamp '2026-10-26 01:02:03.456', timestamp '2026-10-26 01:02:03.456789')"
+            "time '01:02:03.789', time '01:02:03.456789', "
+            "timestamp '2026-10-26 01:02:03.678901', timestamp '2026-10-26 01:02:03.456789', "
+            "timestamp '2026-10-26 01:02:03.456789', timestamp '2026-10-26 01:02:03.456789')"
         )
-        cur.execute("select t0, t3, ts3, tz6 from t_srv_scale")
+        cur.execute("select t0, t3, ts0, ts3, ltz3, tz3 from t_srv_scale")
         assert cur.description is not None
         assert [(d.name, d.type_code, d.scale) for d in cur.description] == [
             ("T0", 12, 0),
             ("T3", 12, 3),
+            ("TS0", 8, 0),
             ("TS3", 8, 3),
-            ("TZ6", 7, 6),
+            ("LTZ3", 6, 3),
+            ("TZ3", 7, 3),
         ]
         assert cur.fetchall() == [
             (
                 datetime.time(1, 2, 3),
                 datetime.time(1, 2, 3, 456000),
+                datetime.datetime(2026, 10, 26, 1, 2, 3),
                 datetime.datetime(2026, 10, 26, 1, 2, 3, 456000),
-                datetime.datetime(2026, 10, 26, 1, 2, 3, 456789, tzinfo=pytz.utc),
+                datetime.datetime(2026, 10, 26, 1, 2, 3, 456000, tzinfo=pytz.utc),
+                datetime.datetime(2026, 10, 26, 1, 2, 3, 456000, tzinfo=pytz.utc),
             )
         ]
 

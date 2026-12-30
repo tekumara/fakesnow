@@ -6,8 +6,9 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import duckdb
 import snowflake.connector.errors
 import sqlglot
 from duckdb import DuckDBPyConnection
@@ -36,10 +37,11 @@ from fakesnow.catalog.store import (
     stage_not_found_error,
 )
 from fakesnow.catalog.views import per_db_init_sql
-from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, FakesnowDuckDB
 from fakesnow.lateral_temporal import dispatch_temporal_calls
 from fakesnow.plan_types import column_meta_from_dtype, infer_column_types
 from fakesnow.storage import StageStorage, is_table_stage
+from fakesnow.temporal import enforce_dml_scale, wrap_scaled_defaults
 from fakesnow.types import ColumnMeta
 
 if TYPE_CHECKING:
@@ -312,16 +314,22 @@ class Catalog(TableMetadataStore):
                 expression, current_database, current_schema, live, skip_ids, allow_alias=False
             )
         elif isinstance(expression, (exp.Update, exp.Delete, exp.Merge)):
-            self._prepare_dml_target(expression, current_database, current_schema, live, skip_ids, allow_alias=True)
+            resolved_target = self._prepare_dml_target(
+                expression, current_database, current_schema, live, skip_ids, allow_alias=True
+            )
 
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
         if self.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
             self._rewrite_references(expression, current_database, current_schema, live, skip_ids)
 
-        # Dispatch lateral-alias temporal calls before infer_column_types / CTAS.
+        # Dispatch lateral-alias temporal calls before DESCRIBE / enforce_dml_scale / infer_column_types / CTAS.
         expression = dispatch_temporal_calls(self._duck_conn, expression, params)
         if infer_source is not None and isinstance(expression, exp.Create):
             infer_source = expression.expression
+
+        # Enforce scaled temporal casts after source binding so DESCRIBE sees rewritten temp/public tables.
+        if isinstance(expression, (exp.Insert, exp.Update, exp.Merge)) and resolved_target is not None:
+            self.enforce_dml_scale(expression, resolved_target, params=params)
 
         # 3. Pre-execution type inference for CTAS/CREATE VIEW so self-referential CREATE OR REPLACE
         #    still sees the prior relation's schema and metadata before DuckDB replaces it.
@@ -371,6 +379,8 @@ class Catalog(TableMetadataStore):
         # Always strip Snowflake's COMMENT = ... property before DuckDB sees the statement.
         comment = _pop_create_comment(expression)
         column_meta = _extract_column_meta(expression) if kind == "TABLE" else {}
+        if kind == "TABLE" and isinstance(expression.this, exp.Schema):
+            wrap_scaled_defaults(expression.this.expressions)
         # Snowflake enforces constraints on hybrid tables but only records them on standard tables, so
         # both kinds are recorded and only the standard ones are taken away from duckdb.
         constraints = (
@@ -656,8 +666,10 @@ class Catalog(TableMetadataStore):
             if any(isinstance(a, exp.ColumnDef) and a.args.get("exists") for a in actions)
             else None
         )
-        if column_meta := _extract_column_meta(expression, existing_cols):
+        column_meta = _extract_column_meta(expression, existing_cols)
+        if column_meta:
             effects.append(partial(self.write_column_meta, resolved, column_meta))
+        wrap_scaled_defaults(actions)
         return False, resolved
 
     def _prepare_alter_actions(
@@ -758,6 +770,59 @@ class Catalog(TableMetadataStore):
         if resolved is not None:
             _rewrite_table_ref(target, resolved, expression, allow_alias=allow_alias)
         return resolved
+
+    def _describe_query_columns(
+        self,
+        query: Expr,
+        with_: Expr | None,
+        params: Sequence[Any] | dict[Any, Any] | None = None,
+    ) -> list[str] | None:
+        desc_query = query.copy()
+        if with_ is not None:
+            if desc_query.args.get("with_") is not None:
+                desc_query = exp.select(exp.Star()).from_(
+                    exp.Subquery(
+                        this=desc_query,
+                        alias=exp.TableAlias(this=exp.Identifier(this="_fs_desc", quoted=False)),
+                    )
+                )
+            desc_query.set("with_", with_.copy())
+        if params is not None and desc_query.find(exp.Placeholder) is not None:
+            sql = desc_query.sql(dialect=FakesnowDuckDB)
+            if sql:
+                try:
+                    rows = self._duck_conn.execute(f"DESCRIBE {sql}", params).fetchall()
+                    return [str(r[0]) for r in rows]
+                except duckdb.Error:
+                    pass
+        for ph in list(desc_query.find_all(exp.Placeholder)):
+            ph.replace(exp.Null())
+        sql = desc_query.sql(dialect=FakesnowDuckDB)
+        if not sql:
+            return None
+        try:
+            rows = self._duck_conn.execute(f"DESCRIBE {sql}").fetchall()
+        except duckdb.Error:
+            return None
+        return [str(r[0]) for r in rows]
+
+    def enforce_dml_scale(
+        self,
+        statements: exp.Insert | exp.Update | exp.Merge | Sequence[exp.Insert],
+        target: ResolvedTable,
+        *,
+        params: Sequence[Any] | dict[Any, Any] | None = None,
+    ) -> None:
+        """Cast values written into scaled temporal columns so SQL sees Snowflake-floored precision."""
+        metas = self.read_column_meta(target)
+        if not any(m.scale is not None for m in metas.values()):
+            return
+        enforce_dml_scale(
+            statements,
+            self.table_columns(target),
+            metas,
+            lambda query, with_: self._describe_query_columns(query, with_, params=params),
+        )
 
     def _rewrite_references(
         self,
@@ -924,7 +989,8 @@ def _extract_column_meta(
         if isinstance(e, exp.ColumnDef) and isinstance(e.kind, exp.DataType) and (col_name := ident_logical(e.this)):
             if e.args.get("exists") and existing_columns and col_name in existing_columns:
                 continue
-            if meta := column_meta_from_dtype(e.kind):
+            meta = column_meta_from_dtype(e.kind)
+            if meta:
                 metas[col_name] = meta
         elif (
             isinstance(e, exp.AlterColumn)

@@ -34,7 +34,8 @@ from fakesnow.temporal import (
     dateadd_sql,
     datediff_sql,
     datetrunc_sql,
-    dtype_param_int,
+    floor_spec_for_dtype,
+    floor_sql,
     interval_add_sub_sql,
     timefromparts_sql,
 )
@@ -382,11 +383,6 @@ class FakesnowDuckDB(DuckDB):
                 # DuckDB's BLOB type does not accept a length parameter.
                 return "BLOB"
             if kind in TS_FLOOR_TYPES:
-                scale = dtype_param_int(expression)
-                if scale == 0:
-                    return "TIMESTAMP_S"
-                if scale == 3:
-                    return "TIMESTAMP_MS"
                 return "TIMESTAMP"
             if kind == exp.DataType.Type.TIME:
                 return "TIME_NS"
@@ -499,7 +495,10 @@ class FakesnowDuckDB(DuckDB):
             ):
                 expression = expression.copy()
                 expression.set("this", exp.Literal.string(collapsed))
-            return super().cast_sql(expression, safe_prefix=safe_prefix)
+            # Compute floor spec before super().cast_sql(), which mutates TIMESTAMPTZ(scale) in place.
+            spec = floor_spec_for_dtype(expression.to)
+            sql = super().cast_sql(expression, safe_prefix=safe_prefix)
+            return floor_sql(sql, spec)
 
         def values_sql(self, expression: exp.Values, values_as_table: bool = True) -> str:
             if not expression.alias and expression.find_ancestor(exp.Select) and (row := expression.find(exp.Tuple)):

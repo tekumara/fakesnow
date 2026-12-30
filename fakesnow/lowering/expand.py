@@ -147,38 +147,40 @@ def expand_create_table_as(expression: Expr, describe_columns: Callable[[Expr], 
     if not (
         isinstance(expression, exp.Create)
         and expression.kind == "TABLE"
-        and isinstance(expression.expression, (exp.Select, exp.Subquery))
+        and isinstance(expression.expression, (exp.Query, exp.Subquery))
         and isinstance(expression.this, exp.Schema)
         and len(expression.this.expressions) > 0
     ):
         return expression
 
     schema = expression.this
-    create_col_defs: list[exp.ColumnDef] = schema.expressions
-    select_query = (
-        expression.expression.unnest() if isinstance(expression.expression, exp.Subquery) else expression.expression
+    create_col_defs = schema.expressions
+    source_query = expression.expression
+    inner = source_query.unnest() if isinstance(source_query, exp.Subquery) else source_query
+    selects = inner.selects
+    needs_describe = (
+        not selects or any(e.is_star for e in selects) or any(u.args.get("by_name") for u in inner.find_all(exp.Union))
     )
-
-    if any(isinstance(expr, exp.Star) for expr in select_query.expressions):
-        col_names = describe_columns(select_query)
-        select_query.set(
-            "expressions",
-            [exp.Column(this=exp.Identifier(this=col, quoted=True)) for col in col_names],
-        )
-
-    if len(select_query.expressions) != len(create_col_defs):
+    count = len(describe_columns(source_query)) if needs_describe else len(selects)
+    if count != len(create_col_defs):
         raise snowflake.connector.errors.ProgrammingError(
             msg="SQL compilation error:\nInvalid column definition list", errno=2026, sqlstate="42601"
         )
 
-    new_expressions = []
-    for i, col_def in enumerate(create_col_defs):
-        create_col_id = col_def.this
-        assert isinstance(create_col_id, exp.Identifier), f"Expected Identifier, got {type(create_col_id)}"
-        select_col = select_query.expressions[i]
-        inner = select_col.this if isinstance(select_col, exp.Alias) else select_col
-        new_expressions.append(exp.Alias(this=exp.Cast(this=inner, to=col_def.kind), alias=create_col_id))
-
-    select_query.set("expressions", new_expressions)
+    aliases = [exp.Identifier(this=f"_fs_c{i}", quoted=True) for i in range(len(create_col_defs))]
+    sub = exp.Subquery(
+        this=source_query.copy(),
+        alias=exp.TableAlias(this=exp.Identifier(this="_fs_src", quoted=False), columns=aliases),
+    )
+    proj = [
+        exp.Alias(
+            this=exp.Cast(this=exp.Column(this=alias.copy()), to=col_spec.kind)
+            if isinstance(col_spec, exp.ColumnDef) and col_spec.kind is not None
+            else exp.Column(this=alias.copy()),
+            alias=col_spec.this if isinstance(col_spec, exp.ColumnDef) else col_spec,
+        )
+        for alias, col_spec in zip(aliases, create_col_defs, strict=True)
+    ]
+    expression.set("expression", exp.Select(expressions=proj).from_(sub))
     expression.set("this", schema.this)
     return expression

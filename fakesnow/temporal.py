@@ -1,18 +1,21 @@
-"""DuckDB temporal representation, arithmetic lowering, and macros.
+"""DuckDB temporal representation, arithmetic lowering, macros, and scale enforcement.
 
 Single owner for how Snowflake TIME(s) / TIMESTAMP_*(s) map onto DuckDB TIME_NS / TIMESTAMP /
-TIMESTAMPTZ and how DATEADD / DATEDIFF / DATE_TRUNC / TIME_FROM_PARTS lower to DuckDB SQL.
+TIMESTAMPTZ, how DATEADD / DATEDIFF / DATE_TRUNC / TIME_FROM_PARTS lower to DuckDB SQL, and
+how declared fractional-second scales (0..9) are floored on casts, defaults, and DML writes.
 """
 
 from __future__ import annotations
 
 import datetime
+from collections.abc import Callable, Sequence
 
 import snowflake.connector.errors
 from sqlglot import Expr, exp
 from sqlglot.dialects.duckdb import DuckDB
 
-from fakesnow.types import DEFAULT_TIME_SCALE
+from fakesnow.backend import encode_ident, ident_logical, raw_identifier
+from fakesnow.types import DEFAULT_TIME_SCALE, ColumnMeta, TypeKind, duckdb_type_kind
 
 DATEADD_DATE_UNITS = frozenset({"DAY", "WEEK", "MONTH", "QUARTER", "YEAR"})
 NANOSECOND_UNITS = frozenset({"NANOSECOND", "NANOSECONDS", "NS", "NSEC", "NSECS", "NSECOND", "NSECONDS"})
@@ -23,7 +26,15 @@ TIMESTAMP_WITH_OFFSET_TYPES = (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.
 DATETIME_DATA_TYPES = TS_FLOOR_TYPES | {exp.DataType.Type.TIME, *TIMESTAMP_WITH_OFFSET_TYPES}
 
 _DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
+_ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _DIRECT_META_KEY = "_fs_direct"
+
+_KIND_TO_AST_TYPE: dict[TypeKind, exp.DataType.Type] = {
+    TypeKind.TIME: exp.DataType.Type.TIME,
+    TypeKind.TIMESTAMP_NTZ: exp.DataType.Type.TIMESTAMP,
+    TypeKind.TIMESTAMP_LTZ: exp.DataType.Type.TIMESTAMPTZ,
+    TypeKind.TIMESTAMP_TZ: exp.DataType.Type.TIMESTAMPTZ,
+}
 
 # Temporal DuckDB SQL macros registered in _fs_global.main on instance startup.
 TEMPORAL_MACROS_SQL = """
@@ -65,6 +76,9 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_time_add_ns(input, n) AS
 
 CREATE OR REPLACE MACRO _fs_global.main._fs_time_diff_ns(a, b) AS
     epoch_ns(CAST(b AS TIME_NS)) - epoch_ns(CAST(a AS TIME_NS));
+
+CREATE OR REPLACE MACRO _fs_global.main._fs_floor_time(val, step) AS
+    CAST(make_timestamp_ns((epoch_ns(val) // step) * step) AS TIME_NS);
 
 CREATE OR REPLACE MACRO _fs_global.main._fs_round_inc(n VARCHAR) AS
     CAST(ROUND(CAST(n AS DECIMAL(38, 18))) AS BIGINT),
@@ -163,24 +177,6 @@ def dtype_param_int(dtype: exp.DataType) -> int | None:
     ):
         return int(param.this.this)
     return None
-
-
-def temporal_scale_param(dtype: exp.DataType) -> int | None:
-    """Return validated temporal precision (0..9) from a DataType node, raising errno 1815 if invalid."""
-    if not dtype.expressions:
-        return None
-    scale = dtype_param_int(dtype) if len(dtype.expressions) == 1 else None
-    if scale is None or scale > DEFAULT_TIME_SCALE:
-        raw = ", ".join(e.sql(dialect="snowflake") for e in dtype.expressions)
-        raise snowflake.connector.errors.ProgrammingError(
-            msg=(
-                f"SQL compilation error:\nInvalid precision [{raw}] for type {dtype.this.value}. "
-                f"Must be between 0 and {DEFAULT_TIME_SCALE}."
-            ),
-            errno=1815,
-            sqlstate="42601",
-        )
-    return scale
 
 
 def temporal_unit_name(expression: Expr) -> str:
@@ -418,3 +414,207 @@ def rewrite_known_temporal_call(
         return None
 
     return None
+
+
+# --- Fractional-second scale flooring (casts, column defaults, and DML writes) ---
+
+
+def _floor_spec(kind: TypeKind | None, scale: int | None) -> tuple[str, int] | None:
+    if kind is None or scale is None or scale < 0:
+        return None
+    if kind == TypeKind.TIME and scale < 9:
+        return "time", 10 ** (9 - scale)
+    if kind in (TypeKind.TIMESTAMP_NTZ, TypeKind.TIMESTAMP_LTZ, TypeKind.TIMESTAMP_TZ) and scale < 6:
+        return "ts", 10 ** (6 - scale)
+    return None
+
+
+def temporal_scale_param(dtype: exp.DataType) -> int | None:
+    """Return validated temporal precision (0..9) from a DataType node, raising errno 1815 if invalid."""
+    if not dtype.expressions:
+        return None
+    scale = dtype_param_int(dtype) if len(dtype.expressions) == 1 else None
+    if scale is None or scale > DEFAULT_TIME_SCALE:
+        raw = ", ".join(e.sql(dialect="snowflake") for e in dtype.expressions)
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=(
+                f"SQL compilation error:\nInvalid precision [{raw}] for type {dtype.this.value}. "
+                f"Must be between 0 and {DEFAULT_TIME_SCALE}."
+            ),
+            errno=1815,
+            sqlstate="42601",
+        )
+    return scale
+
+
+def floor_spec_for_dtype(dtype: exp.DataType) -> tuple[str, int] | None:
+    """Return ('time'|'ts', integer_step) for a scaled temporal DataType, or None when no flooring applies."""
+    kind = (
+        TypeKind.TIME
+        if dtype.this == exp.DataType.Type.TIME
+        else TypeKind.TIMESTAMP_NTZ
+        if dtype.this in TS_FLOOR_TYPES
+        else TypeKind.TIMESTAMP_LTZ
+        if dtype.this in TIMESTAMP_WITH_OFFSET_TYPES
+        else None
+    )
+    if kind is None:
+        return None
+    return _floor_spec(kind, temporal_scale_param(dtype))
+
+
+def floor_sql(sql: str, spec: tuple[str, int] | None) -> str:
+    """Wrap rendered DuckDB CAST SQL in temporal scale flooring when spec is present."""
+    if spec is None:
+        return sql
+    kind, step = spec
+    if kind == "time":
+        return f"_FS_GLOBAL.MAIN._FS_FLOOR_TIME({sql}, {step})"
+    return f"TIME_BUCKET(INTERVAL {step} MICROSECOND, {sql})"
+
+
+def scaled_cast_dtype(duck_type: str, scale: int | None) -> exp.DataType | None:
+    """Return a scaled SQLGlot DataType for casting a write into a DuckDB temporal column, or None."""
+    kind = duckdb_type_kind(duck_type)
+    if scale is None or _floor_spec(kind, scale) is None:
+        return None
+    assert kind is not None
+    return exp.DataType(this=_KIND_TO_AST_TYPE[kind], expressions=[exp.DataTypeParam(this=exp.Literal.number(scale))])
+
+
+def _is_default_expr(node: Expr) -> bool:
+    if isinstance(node, exp.Var) and node.name.upper() == "DEFAULT":
+        return True
+    return (
+        isinstance(node, exp.Column)
+        and not node.table
+        and isinstance(node.this, exp.Identifier)
+        and not node.this.quoted
+        and node.this.this.upper() == "DEFAULT"
+    )
+
+
+def wrap_scaled_defaults(nodes: Sequence[Expr]) -> None:
+    """Cast DEFAULT expressions on scaled temporal columns so omitted/DEFAULT writes floor identically."""
+    for node in nodes:
+        if not (isinstance(node, exp.ColumnDef) and isinstance(node.kind, exp.DataType)):
+            continue
+        if floor_spec_for_dtype(node.kind) is None:
+            continue
+        for constraint in node.args.get("constraints") or ():
+            kind = constraint.args.get("kind")
+            if isinstance(kind, exp.DefaultColumnConstraint) and isinstance(kind.this, Expr):
+                kind.set("this", exp.Cast(this=kind.this.copy(), to=node.kind.copy()))
+
+
+def enforce_dml_scale(
+    statements: exp.Insert | exp.Update | exp.Merge | Sequence[exp.Insert],
+    all_cols: Sequence[tuple[str, str]],
+    metas: dict[str, ColumnMeta],
+    describe_fn: Callable[[Expr, Expr | None], list[str] | None],
+) -> None:
+    """Cast values written into scaled temporal columns so SQL sees Snowflake-floored precision."""
+    col_dtypes = {
+        name: dtype
+        for name, duck_type in all_cols
+        if (meta := metas.get(name)) is not None and (dtype := scaled_cast_dtype(duck_type, meta.scale)) is not None
+    }
+    if not col_dtypes:
+        return
+    all_col_names = [name for name, _ in all_cols]
+    encoded_dtypes = {encode_ident(name): dtype for name, dtype in col_dtypes.items()}
+
+    def wrap(node: Expr, col_name: str | None) -> Expr:
+        dtype = col_dtypes.get(col_name) if col_name is not None else None
+        if dtype is None or _is_default_expr(node):
+            return node
+        return exp.Cast(this=node, to=dtype.copy())
+
+    def apply_insert(insert: exp.Insert) -> None:
+        src = insert.expression
+        target_cols = (
+            [ident_logical(c) for c in insert.this.expressions]
+            if isinstance(insert.this, exp.Schema)
+            else all_col_names
+        )
+        if isinstance(src, exp.Values):
+            if not any(c in col_dtypes for c in target_cols):
+                return
+            for row in src.expressions:
+                if isinstance(row, exp.Tuple) and len(row.expressions) == len(target_cols):
+                    row.set(
+                        "expressions",
+                        [wrap(val, col) for val, col in zip(row.expressions, target_cols, strict=True)],
+                    )
+            return
+        if not isinstance(src, exp.Query):
+            return
+        if not insert.args.get("by_name") and not any(c in col_dtypes for c in target_cols):
+            return
+        described = describe_fn(src, insert.args.get("with_"))
+        if described is None:
+            return
+        if insert.args.get("by_name"):
+            # Match raw DuckDB column names via DuckDB's ASCII case-insensitive binding;
+            # PUA-encoded Snowflake lowercase identifiers are non-ASCII and remain distinct.
+            norm_described = [raw.translate(_ASCII_UPPER) for raw in described]
+            if len(set(norm_described)) != len(norm_described):
+                return
+            replacements = [
+                exp.Alias(
+                    this=exp.Cast(
+                        this=exp.Column(this=raw_identifier(raw, quoted=True)),
+                        to=dtype.copy(),
+                    ),
+                    alias=raw_identifier(raw, quoted=True),
+                )
+                for raw, norm in zip(described, norm_described, strict=True)
+                if (dtype := encoded_dtypes.get(norm)) is not None
+            ]
+            if not replacements:
+                return
+            sub = exp.Subquery(
+                this=src.copy(),
+                alias=exp.TableAlias(this=exp.Identifier(this="_fs_src", quoted=False)),
+            )
+            insert.set("expression", exp.Select(expressions=[exp.Star(replace=replacements)]).from_(sub))
+            return
+        if len(described) != len(target_cols):
+            return
+        aliases = [exp.Identifier(this=f"_fs_c{i}", quoted=True) for i in range(len(target_cols))]
+        sub = exp.Subquery(
+            this=src.copy(),
+            alias=exp.TableAlias(this=exp.Identifier(this="_fs_src", quoted=False), columns=aliases),
+        )
+        proj = [wrap(exp.Column(this=alias.copy()), col) for alias, col in zip(aliases, target_cols, strict=True)]
+        insert.set("expression", exp.Select(expressions=proj).from_(sub))
+
+    def apply_update(update: exp.Update) -> None:
+        for eq in update.expressions:
+            if isinstance(eq, exp.EQ) and isinstance(eq.this, exp.Column):
+                if _is_default_expr(eq.expression):
+                    eq.set("expression", exp.Var(this="DEFAULT"))
+                else:
+                    eq.set("expression", wrap(eq.expression, ident_logical(eq.this.this)))
+
+    for expression in statements if isinstance(statements, Sequence) else (statements,):
+        if isinstance(expression, exp.Insert):
+            apply_insert(expression)
+        elif isinstance(expression, exp.Update):
+            apply_update(expression)
+        elif isinstance(expression, exp.Merge):
+            for when in expression.args.get("whens") or ():
+                then = when.args.get("then")
+                if isinstance(then, exp.Update):
+                    apply_update(then)
+                elif isinstance(then, exp.Insert) and isinstance(then.expression, exp.Tuple):
+                    cols = (
+                        [ident_logical(c.this if isinstance(c, exp.Column) else c) for c in then.this.expressions]
+                        if isinstance(then.this, exp.Tuple)
+                        else all_col_names
+                    )
+                    if len(cols) == len(then.expression.expressions):
+                        then.expression.set(
+                            "expressions",
+                            [wrap(val, col) for val, col in zip(then.expression.expressions, cols, strict=True)],
+                        )
