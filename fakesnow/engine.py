@@ -49,6 +49,7 @@ from fakesnow.planner import (
     plan_statement,
 )
 from fakesnow.storage import StageStorage
+from fakesnow.temporal import TEMPORAL_MACROS_SQL
 from fakesnow.types import (
     Column,
     DescribeResult,
@@ -107,7 +108,7 @@ class FakeSnow:
 
         self.results_cache: dict[str, QueryResult] = {}
         self.storage = StageStorage()
-        self._backend = DuckDBInstance(init_sql=(global_init_sql(),))
+        self._backend = DuckDBInstance(init_sql=(global_init_sql(), TEMPORAL_MACROS_SQL))
 
     def open_session(
         self,
@@ -273,7 +274,7 @@ class Session:
                 raise NotImplementedError(expression.sql(dialect="snowflake"))
 
             transformed = lower_ast(plan.steps[-1].expression, current_schema=self._schema)
-            bound = self.catalog.prepare(transformed, self._database, self._schema)
+            bound = self.catalog.prepare(transformed, self._database, self._schema, plan.params)
             sql = bound.expression.sql(dialect=FakesnowDuckDB)
             if not sql:
                 raise NotImplementedError(bound.expression.sql(dialect="snowflake"))
@@ -684,7 +685,7 @@ class Session:
             self._commit_if_active()
 
         transformed = lower_ast(step.expression, current_schema=self._schema)
-        bound = self.catalog.prepare(transformed, self._database, self._schema)
+        bound = self.catalog.prepare(transformed, self._database, self._schema, params)
 
         if bound.no_op:
             bound.commit(in_transaction=self._in_transaction)

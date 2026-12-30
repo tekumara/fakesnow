@@ -37,6 +37,7 @@ from fakesnow.catalog.store import (
 )
 from fakesnow.catalog.views import per_db_init_sql
 from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES
+from fakesnow.lateral_temporal import dispatch_temporal_calls
 from fakesnow.plan_types import column_meta_from_dtype, infer_column_types
 from fakesnow.storage import StageStorage, is_table_stage
 from fakesnow.types import ColumnMeta
@@ -218,6 +219,7 @@ class Catalog(TableMetadataStore):
         expression: Expr,
         current_database: str | None,
         current_schema: str | None,
+        params: Sequence[object] | dict[object, object] | None = None,
     ) -> BoundStatement:
         """Bind a normalized Snowflake AST and capture pending metadata effects."""
         effects: list[Callable[[], None]] = []
@@ -315,6 +317,11 @@ class Catalog(TableMetadataStore):
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
         if self.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
             self._rewrite_references(expression, current_database, current_schema, live, skip_ids)
+
+        # Dispatch lateral-alias temporal calls before infer_column_types / CTAS.
+        expression = dispatch_temporal_calls(self._duck_conn, expression, params)
+        if infer_source is not None and isinstance(expression, exp.Create):
+            infer_source = expression.expression
 
         # 3. Pre-execution type inference for CTAS/CREATE VIEW so self-referential CREATE OR REPLACE
         #    still sees the prior relation's schema and metadata before DuckDB replaces it.

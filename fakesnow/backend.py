@@ -69,9 +69,6 @@ def log_sql(sql: str, params: Sequence[Any] | dict[Any, Any] | None = None) -> N
 
 # Internal DuckDB SQL macros registered in _fs_global.main on instance startup.
 _MACROS_SQL = f"""
-CREATE OR REPLACE MACRO _fs_global.main._fs_date_trunc(part, input DATE) AS CAST(date_trunc(part, input) AS DATE),
-    (part, input) AS date_trunc(part, input);
-
 CREATE OR REPLACE MACRO _fs_global.main._fs_flatten(input, path := '', json_path := '$', is_outer := false) AS TABLE
     WITH src AS (
         SELECT j, j -> json_path AS t, json_type(j, json_path) AS jt
@@ -133,86 +130,6 @@ CREATE OR REPLACE MACRO _fs_global.main._fs_object_construct_star(row_value) AS 
 CREATE OR REPLACE MACRO _fs_global.main._fs_to_numeric(input VARCHAR) AS
     COALESCE(TRY_CAST(input AS DOUBLE), TRY_CAST(TRY_CAST(input AS JSON) AS DOUBLE)),
     (input) AS input;
-
-CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamp(val, scale) AS (
-    CASE
-        WHEN try_cast(val AS BIGINT) IS NOT NULL
-            THEN
-                CASE
-                    WHEN scale = 0 THEN cast(to_timestamp(val::BIGINT) as TIMESTAMP)
-                    WHEN scale = 3 THEN cast(to_timestamp(val::BIGINT / 1000) as TIMESTAMP)
-                    WHEN scale = 6 THEN cast(to_timestamp(val::BIGINT / 1000000) as TIMESTAMP)
-                    WHEN scale = 9 THEN cast(to_timestamp(val::BIGINT / 1000000000) as TIMESTAMP)
-                    ELSE NULL
-                END
-        ELSE CAST(val AS TIMESTAMP)
-    END
-);
-
-CREATE OR REPLACE MACRO _fs_global.main._fs_convert_timezone(zone, ts) AS (
-    CASE
-        WHEN timezone(zone, CAST(ts AS TIMESTAMPTZ)) IS NOT NULL
-            THEN CAST(ts AS TIMESTAMPTZ)
-    END
-);
-
-CREATE OR REPLACE MACRO _fs_global.main._fs_epoch_to_timestamptz(n) AS (
-    CASE
-        WHEN n > -31536000000 AND n < 31536000000 THEN to_timestamp(n)
-        WHEN n > -31536000000000 AND n < 31536000000000
-            THEN to_timestamp(n // 1000) + to_microseconds((n % 1000) * 1000)
-        WHEN n > -31536000000000000 AND n < 31536000000000000
-            THEN to_timestamp(n // 1000000) + to_microseconds(n % 1000000)
-        ELSE to_timestamp(n // 1000000000) + to_microseconds((n % 1000000000) // 1000)
-    END
-);
-
-CREATE OR REPLACE MACRO _fs_global.main._fs_str_to_timestamptz(val) AS (
-    CASE
-        WHEN regexp_matches(trim(val), '^[+-]?[0-9]+$')
-            THEN _fs_global.main._fs_epoch_to_timestamptz(CAST(trim(val) AS BIGINT))
-        ELSE CAST(val AS TIMESTAMPTZ)
-    END
-);
-
-CREATE OR REPLACE MACRO _fs_global.main._fs_to_timestamptz(val JSON, scale) AS (
-    CASE
-        WHEN json_type(val) = 'VARCHAR' THEN _fs_global.main._fs_str_to_timestamptz(val->>'$')
-        WHEN json_type(val) IN ('UBIGINT', 'BIGINT', 'DOUBLE')
-            THEN to_timestamp(CAST(val AS DOUBLE) / power(10, scale))
-        WHEN json_type(val) = 'NULL' THEN NULL::TIMESTAMPTZ
-        ELSE CAST(val::VARCHAR AS TIMESTAMPTZ)
-    END
-),
-(val VARCHAR, scale) AS (
-    _fs_global.main._fs_str_to_timestamptz(val)
-),
-(val, scale) AS (
-    CASE
-        WHEN try_cast(val AS DOUBLE) IS NOT NULL
-            THEN to_timestamp(val::DOUBLE / power(10, scale))
-        ELSE CAST(val AS TIMESTAMPTZ)
-    END
-);
-
-CREATE OR REPLACE MACRO _fs_global.main._fs_try_to_timestamptz(val) AS (
-    CASE
-        WHEN regexp_matches(trim(val::VARCHAR), '^[+-]?[0-9]+$')
-            THEN _fs_global.main._fs_epoch_to_timestamptz(try_cast(trim(val::VARCHAR) AS BIGINT))
-        ELSE COALESCE(
-            TRY_CAST(val AS TIMESTAMPTZ),
-            TRY_CAST(regexp_replace(val::VARCHAR, ' ([+-]\\d\\d:\\d\\d)$', '\\1') AS TIMESTAMPTZ)
-        )
-    END
-);
-
-CREATE OR REPLACE MACRO _fs_global.main._fs_tz_offset(ts, zone, sep) AS (
-    SELECT CASE
-        WHEN m = 0 THEN 'Z'
-        ELSE printf('%s%02d%s%02d', CASE WHEN m < 0 THEN '-' ELSE '+' END, abs(m) // 60, sep, abs(m) % 60)
-    END
-    FROM (SELECT date_diff('minute', timezone('UTC', ts), timezone(zone, ts)) AS m)
-);
 """
 
 

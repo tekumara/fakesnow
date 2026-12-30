@@ -12,6 +12,7 @@ from sqlglot import Expr, TokenType, exp
 
 from fakesnow.backend import encode_ident, ident_logical, sql_decode
 from fakesnow.catalog.store import PermanentTable, ResolvedTable, TableMetadataStore
+from fakesnow.params import ParamBinder
 from fakesnow.types import DEFAULT_BINARY_LENGTH
 
 
@@ -216,51 +217,25 @@ _SHOW_HYBRID_INDEXES_SQL = f"""
 """
 
 
-def _take_show_param(
-    client_params: Sequence[Any] | dict[Any, Any] | None,
-    pos_index: int,
-    name: str | None = None,
-) -> Any:  # noqa: ANN401
-    if isinstance(client_params, dict):
-        if name is not None and name in client_params:
-            return client_params[name]
-        missing: str | int = name if name is not None else pos_index + 1
-    elif isinstance(client_params, Sequence) and not isinstance(client_params, (str, bytes)):
-        is_numeric = name is not None and name.isascii() and name.isdigit()
-        index = int(name) - 1 if is_numeric else pos_index
-        if 0 <= index < len(client_params):
-            return client_params[index]
-        missing = name if is_numeric else pos_index + 1
-    else:
-        missing = pos_index + 1
-    raise snowflake.connector.errors.ProgrammingError(
-        msg=f"Invalid Input Error: Values were not provided for the following parameters: {missing}",
-        errno=2049,
-        sqlstate="42601",
-    )
-
-
 def _extract_like_and_limit(
     expression: exp.Show,
     client_params: Sequence[Any] | dict[Any, Any] | None,
 ) -> tuple[tuple[str, Any] | None, str, list[Any]]:
-    next_param = 0
+    binder = ParamBinder(expression, client_params)
     like_node = expression.args.get("like")
     like: tuple[str, Any] | None = None
     if isinstance(like_node, (exp.Literal, exp.RawString)):
         like = ("name", str(like_node.this))
     elif isinstance(like_node, exp.Placeholder):
-        like = ("name", _take_show_param(client_params, next_param, like_node.name or None))
-        next_param += 1
+        like = ("name", binder.consume(like_node))
 
     limit_node = expression.args.get("limit")
     limit_sql = ""
     limit_params: list[Any] = []
     if isinstance(limit_node, Expr):
-        limit_copy = limit_node.copy() if limit_node.find(exp.Placeholder) else limit_node
+        limit_params = [binder.consume(ph) for ph in limit_node.find_all(exp.Placeholder, bfs=False)]
+        limit_copy = limit_node.copy() if limit_params else limit_node
         for ph in limit_copy.find_all(exp.Placeholder, bfs=False):
-            limit_params.append(_take_show_param(client_params, next_param, ph.name or None))
-            next_param += 1
             ph.replace(exp.Placeholder())
         limit_sql = f" {limit_copy.sql(dialect='duckdb')}"
     return like, limit_sql, limit_params
@@ -277,9 +252,15 @@ def _show_parameters(
         if tokens[1].token_type in (TokenType.STRING, TokenType.RAW_STRING):
             like_params, tokens = (tokens[1].text,), tokens[2:]
         elif tokens[1].token_type == TokenType.PLACEHOLDER:
-            like_params, tokens = (_take_show_param(client_params, 0),), tokens[2:]
-        elif len(tokens) >= 3 and tokens[1].token_type == TokenType.COLON and tokens[2].token_type == TokenType.VAR:
-            like_params, tokens = (_take_show_param(client_params, 0, tokens[2].text),), tokens[3:]
+            ph = exp.Placeholder()
+            like_params, tokens = (ParamBinder(ph, client_params).consume(ph),), tokens[2:]
+        elif (
+            len(tokens) >= 3
+            and tokens[1].token_type == TokenType.COLON
+            and tokens[2].token_type in (TokenType.VAR, TokenType.NUMBER)
+        ):
+            ph = exp.Placeholder(this=tokens[2].text)
+            like_params, tokens = (ParamBinder(ph, client_params).consume(ph),), tokens[3:]
     if tokens and [t.token_type for t in tokens] not in (
         [TokenType.IN, TokenType.SESSION],
         [TokenType.FOR, TokenType.SESSION],

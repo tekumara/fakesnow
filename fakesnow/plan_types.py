@@ -21,7 +21,8 @@ from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import traverse_scope
 
 from fakesnow.backend import decode_ident, ident_logical
-from fakesnow.dialect import FakesnowDuckDB, dtype_param_int, temporal_scale_param
+from fakesnow.dialect import FakesnowDuckDB
+from fakesnow.temporal import DATETIME_DATA_TYPES, dtype_param_int, temporal_scale_param
 from fakesnow.types import (
     DEFAULT_BINARY_LENGTH,
     DEFAULT_TIME_SCALE,
@@ -37,16 +38,6 @@ if TYPE_CHECKING:
     from fakesnow.catalog import Catalog
 
 _TIMESTAMPTZ_DUCKDB = "TIMESTAMP WITH TIME ZONE"
-DATETIME_DATA_TYPES = frozenset(
-    {
-        exp.DataType.Type.TIME,
-        exp.DataType.Type.TIMESTAMP,
-        exp.DataType.Type.TIMESTAMPNTZ,
-        exp.DataType.Type.DATETIME,
-        exp.DataType.Type.TIMESTAMPTZ,
-        exp.DataType.Type.TIMESTAMPLTZ,
-    }
-)
 
 _LENGTH_DEFAULTS: dict[exp.DataType.Type, int] = {
     exp.DataType.Type.VARCHAR: DEFAULT_VARCHAR_LENGTH,

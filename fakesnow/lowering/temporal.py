@@ -32,21 +32,6 @@ def alias_date_trunc_projections(expression: Expr) -> Expr:
     return expression
 
 
-def date_trunc_date(expression: Expr) -> Expr:
-    """Lower DATE_TRUNC / TRUNC to _fs_date_trunc so DATE inputs return DATE."""
-    if not isinstance(expression, (exp.DateTrunc, exp.TimestampTrunc)):
-        return expression
-
-    input_ = expression.this
-    if isinstance(input_, exp.Null):
-        return input_
-
-    return exp.Anonymous(
-        this="_fs_global.main._fs_date_trunc",
-        expressions=[exp.Literal.string(expression.text("unit")), input_.transform(date_trunc_date, copy=False)],
-    )
-
-
 def to_date(expression: Expr) -> Expr:
     """Convert TO_DATE(...) to CAST(... AS DATE)."""
     if isinstance(expression, exp.Anonymous) and expression.name.upper() == "TO_DATE":

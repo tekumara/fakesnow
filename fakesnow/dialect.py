@@ -28,7 +28,17 @@ from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
 
 from fakesnow.backend import encode_ident, sql_decode
-from fakesnow.types import DEFAULT_TIME_SCALE, SERVER_VERSION, StatementType
+from fakesnow.temporal import (
+    TIMESTAMP_WITH_OFFSET_TYPES,
+    TS_FLOOR_TYPES,
+    dateadd_sql,
+    datediff_sql,
+    datetrunc_sql,
+    dtype_param_int,
+    interval_add_sub_sql,
+    timefromparts_sql,
+)
+from fakesnow.types import SERVER_VERSION, StatementType
 
 _STATEMENT_TYPES: dict[type[Expr], StatementType] = {
     exp.Select: StatementType.SELECT,
@@ -115,8 +125,6 @@ _SEMI_STRUCTURED_TYPES = frozenset({exp.DataType.Type.ARRAY, exp.DataType.Type.O
 _INTEGER_TYPES = frozenset(
     {exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.SMALLINT, exp.DataType.Type.TINYINT}
 )
-_TIMESTAMP_WITH_OFFSET_TYPES = (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ)
-_DATEADD_DATE_UNITS = frozenset({"DAY", "WEEK", "MONTH", "YEAR"})
 _STAR_FILTERS = ("ilike", "except_", "replace", "rename")
 
 # A UTC offset in a strftime format, as sqlglot maps Snowflake's TZH:TZM (%:z) and TZHTZM (%z).
@@ -124,8 +132,6 @@ _STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
 # A numeric UTC offset at the end of a timestamp literal, e.g. " +09:00", " -0700", " Z".
 _TIMESTAMP_OFFSET = re.compile(r"(\d)\s+([+-]\d{2}:?(?:\d{2})?|Z)$")
 
-_DUCKDB_DATEADD = DuckDB.Generator.TRANSFORMS[exp.DateAdd]
-_DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
 _DUCKDB_LATERAL = DuckDB.Generator.TRANSFORMS[exp.Lateral]
 _DUCKDB_JSON_EXTRACT = DuckDB.Generator.TRANSFORMS[exp.JSONExtract]
 
@@ -230,34 +236,6 @@ def _time_to_str_sql(gen: DuckDB.Generator, expression: exp.TimeToStr) -> str:
     return gen.func("STRFTIME", expression.this, gen.format_time(expression))
 
 
-def _dateadd_sql(gen: DuckDB.Generator, expression: exp.DateAdd) -> str:
-    if isinstance(expression.this, exp.Literal) and expression.this.is_string:
-        expression = expression.copy()
-        expression.set("this", exp.cast(expression.this, exp.DataType.Type.TIMESTAMP))
-        return _DUCKDB_DATEADD(gen, expression)
-    sql = _DUCKDB_DATEADD(gen, expression)
-    if (
-        expression.unit is not None
-        and isinstance(expression.unit.this, str)
-        and expression.unit.this.upper() in _DATEADD_DATE_UNITS
-        and isinstance(expression.this, exp.Cast)
-        and expression.this.to.this == exp.DataType.Type.DATE
-    ):
-        return f"CAST({sql} AS DATE)"
-    return sql
-
-
-def _datediff_sql(gen: DuckDB.Generator, expression: exp.DateDiff) -> str:
-    this, expr = expression.this, expression.expression
-    if (isinstance(this, exp.Literal) and this.is_string) or (isinstance(expr, exp.Literal) and expr.is_string):
-        expression = expression.copy()
-        if isinstance(this, exp.Literal) and this.is_string:
-            expression.set("this", exp.cast(this.copy(), exp.DataType.Type.TIMESTAMP))
-        if isinstance(expr, exp.Literal) and expr.is_string:
-            expression.set("expression", exp.cast(expr.copy(), exp.DataType.Type.TIMESTAMP))
-    return _DUCKDB_DATEDIFF(gen, expression)
-
-
 def _flatten_sql(gen: DuckDB.Generator, expression: exp.Lateral | exp.TableFromRows) -> str | None:
     if not isinstance(expression.this, exp.Explode):
         return None
@@ -343,13 +321,15 @@ class FakesnowDuckDB(DuckDB):
         TRANSFORMS: ClassVar[dict[type[Expr], Callable[..., str]]] = {
             **DuckDB.Generator.TRANSFORMS,
             exp.CurrentVersion: lambda self, _: self.sql(exp.Literal.string(SERVER_VERSION)),
+            exp.Localtime: lambda self, _: "CAST(LOCALTIME AS TIME_NS)",
             exp.ToVariant: lambda self, e: self.func("TO_JSON", e.this),
             exp.SHA2: _sha2_sql,
             exp.SHA2Digest: _sha2_sql,
             exp.ConvertTimezone: _convert_timezone_sql,
             exp.TimeToStr: _time_to_str_sql,
-            exp.DateAdd: _dateadd_sql,
-            exp.DateDiff: _datediff_sql,
+            exp.DateAdd: dateadd_sql,
+            exp.TimeAdd: dateadd_sql,
+            exp.DateDiff: datediff_sql,
             exp.Struct: _struct_sql,
             exp.JSONObject: _json_object_sql,
             exp.Lateral: lambda self, e: _flatten_sql(self, e) or _DUCKDB_LATERAL(self, e),
@@ -401,8 +381,15 @@ class FakesnowDuckDB(DuckDB):
             if kind in (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY):
                 # DuckDB's BLOB type does not accept a length parameter.
                 return "BLOB"
-            if kind in (exp.DataType.Type.TIMESTAMP, exp.DataType.Type.TIMESTAMPNTZ):
-                return {0: "TIMESTAMP_S", 3: "TIMESTAMP_MS"}.get(dtype_param_int(expression), "TIMESTAMP")
+            if kind in TS_FLOOR_TYPES:
+                scale = dtype_param_int(expression)
+                if scale == 0:
+                    return "TIMESTAMP_S"
+                if scale == 3:
+                    return "TIMESTAMP_MS"
+                return "TIMESTAMP"
+            if kind == exp.DataType.Type.TIME:
+                return "TIME_NS"
             if kind == exp.DataType.Type.FLOAT:
                 return "DOUBLE"
             if kind in _INTEGER_TYPES or (kind == exp.DataType.Type.DECIMAL and not expression.expressions):
@@ -493,9 +480,19 @@ class FakesnowDuckDB(DuckDB):
         def rand_sql(self, expression: exp.Rand) -> str:
             return "CAST(((RANDOM() - 0.5) * 9223372036854775807) AS BIGINT)"
 
+        timefromparts_sql = timefromparts_sql
+        datetrunc_sql = datetrunc_sql
+        timestamptrunc_sql = datetrunc_sql
+
+        def add_sql(self, expression: exp.Add) -> str:
+            return interval_add_sub_sql(self, expression) or super().add_sql(expression)
+
+        def sub_sql(self, expression: exp.Sub) -> str:
+            return interval_add_sub_sql(self, expression) or super().sub_sql(expression)
+
         def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
             if (
-                expression.to.this in _TIMESTAMP_WITH_OFFSET_TYPES
+                expression.to.this in TIMESTAMP_WITH_OFFSET_TYPES
                 and isinstance(expression.this, exp.Literal)
                 and expression.this.is_string
                 and (collapsed := _TIMESTAMP_OFFSET.sub(r"\1\2", expression.this.this)) != expression.this.this
@@ -531,37 +528,6 @@ class FakesnowDuckDB(DuckDB):
                     "REGEXP_REPLACE with additional parameters (eg: <position>, <occurrence>, <parameters>)"
                 )
             return super().regexpreplace_sql(expression)
-
-
-def dtype_param_int(dtype: exp.DataType) -> int | None:
-    """Return the integer length/scale parameter of a DataType node, or None if omitted."""
-    if (
-        (param := dtype.find(exp.DataTypeParam))
-        and isinstance(param.this, exp.Literal)
-        and param.this.is_int
-        and isinstance(param.this.this, str)
-        and param.this.this.isdigit()
-    ):
-        return int(param.this.this)
-    return None
-
-
-def temporal_scale_param(dtype: exp.DataType) -> int | None:
-    """Return validated temporal precision (0..9) from a DataType node, raising errno 1815 if invalid."""
-    if not dtype.expressions:
-        return None
-    scale = dtype_param_int(dtype) if len(dtype.expressions) == 1 else None
-    if scale is None or scale > DEFAULT_TIME_SCALE:
-        raw = ", ".join(e.sql(dialect="snowflake") for e in dtype.expressions)
-        raise snowflake.connector.errors.ProgrammingError(
-            msg=(
-                f"SQL compilation error:\nInvalid precision [{raw}] for type {dtype.this.value}. "
-                f"Must be between 0 and {DEFAULT_TIME_SCALE}."
-            ),
-            errno=1815,
-            sqlstate="42601",
-        )
-    return scale
 
 
 def parse_one(command: str) -> Expr:

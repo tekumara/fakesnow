@@ -8,7 +8,6 @@ from fakesnow.dialect import FakesnowDuckDB, parse_one
 from fakesnow.lowering import (
     alias_in_join,
     create_clone,
-    date_trunc_date,
     indices_to_json_extract,
     information_schema_fs,
     json_extract_cased_as_varchar,
@@ -72,6 +71,13 @@ def test_alias_in_join_copies_the_aliased_expression() -> None:
     expression = sqlglot.parse_one("SELECT SUBSTR(T.COL, 4) AS ALIAS FROM T JOIN J ON ALIAS = J.COL")
 
     assert_unique_nodes_with_correct_parents(expression.transform(alias_in_join, copy=False))
+
+
+def test_alias_in_join_parenthesizes_compound_expression() -> None:
+    expression = sqlglot.parse_one("SELECT L.ID + 1 AS K FROM L JOIN R ON K = R.VAL")
+    assert expression.transform(alias_in_join).sql() == "SELECT L.ID + 1 AS K FROM L JOIN R ON (L.ID + 1) = R.VAL"
+    conn = sqlglot.parse_one("SELECT L.A OR L.B AS F FROM L JOIN R ON F AND R.FLAG")
+    assert conn.transform(alias_in_join).sql() == "SELECT L.A OR L.B AS F FROM L JOIN R ON (L.A OR L.B) AND R.FLAG"
 
 
 def test_array_size() -> None:
@@ -146,16 +152,6 @@ def test_drop_schema_cascade() -> None:
     assert _gen("drop schema schema1") == "DROP SCHEMA schema1 CASCADE"
 
 
-def test_date_trunc_date_nested() -> None:
-    sql = "d"
-    for _ in range(8):
-        sql = f"DATE_TRUNC('month', {sql})"
-    expression = sqlglot.parse_one(sql, read="snowflake").transform(date_trunc_date, copy=False)
-    # Each input must occur only once, otherwise nested truncation grows the query exponentially.
-    assert expression.sql(dialect="duckdb").count("_FS_DATE_TRUNC") == 8
-    assert_unique_nodes_with_correct_parents(expression)
-
-
 @pytest.mark.parametrize("unit", ["DAY", "WEEK", "MONTH", "YEAR"])
 def test_dateadd_date_cast(unit: str) -> None:
     assert (
@@ -164,13 +160,16 @@ def test_dateadd_date_cast(unit: str) -> None:
     )
     assert (
         _gen(f"SELECT DATEADD({unit.lower()}, col-1, CAST('2023-04-02' AS DATE))")
-        == f"SELECT CAST(CAST('2023-04-02' AS DATE) + INTERVAL (col - 1) {unit} AS DATE)"
+        == f"SELECT CAST(CAST('2023-04-02' AS DATE) + INTERVAL (_FS_GLOBAL.MAIN._FS_ROUND_INC(col - 1)) {unit} AS DATE)"
     )
     assert (
         _gen(f"SELECT DATEADD({unit}, 3, col::DATE) as D")
         == f"SELECT CAST(CAST(col AS DATE) + INTERVAL 3 {unit} AS DATE) AS D"
     )
-    assert _gen(f"SELECT DATEADD({unit}, 3, col) as D") == f"SELECT col + INTERVAL 3 {unit} AS D"
+    assert (
+        _gen(f"SELECT DATEADD({unit}, 3, col) as D")
+        == f"SELECT _FS_GLOBAL.MAIN._FS_DATE_ADD_D(col, INTERVAL 3 {unit}) AS D"
+    )
 
 
 def test_dateadd_string_literal_timestamp_cast() -> None:
@@ -191,13 +190,13 @@ def test_datediff_string_literal_timestamp_cast() -> None:
     )
     assert (
         _gen("SELECT DATEDIFF(HOUR, '2023-04-02', somecolumn) AS D")
-        == "SELECT DATE_DIFF('HOUR', CAST('2023-04-02' AS TIMESTAMP), somecolumn) AS D"
+        == "SELECT _FS_GLOBAL.MAIN._FS_DATE_DIFF('HOUR', CAST('2023-04-02' AS TIMESTAMP), somecolumn) AS D"
     )
     assert (
         _gen("SELECT DATEDIFF(week, '2023-04-02', '2023-03-02') AS D")
-        == "SELECT DATE_DIFF('WEEK', DATE_TRUNC('WEEK', CAST('2023-04-02' AS TIMESTAMP)), DATE_TRUNC('WEEK', CAST('2023-03-02' AS TIMESTAMP))) AS D"  # noqa: E501
+        == "SELECT DATE_DIFF('WEEK', _FS_GLOBAL.MAIN._FS_DATE_TRUNC('WEEK', CAST('2023-04-02' AS TIMESTAMP)), _FS_GLOBAL.MAIN._FS_DATE_TRUNC('WEEK', CAST('2023-03-02' AS TIMESTAMP))) AS D"  # noqa: E501
     )
-    assert _gen("SELECT DATEDIFF(minute, c1, c2) AS D") == "SELECT DATE_DIFF('MINUTE', c1, c2) AS D"
+    assert _gen("SELECT DATEDIFF(minute, c1, c2) AS D") == "SELECT _FS_GLOBAL.MAIN._FS_DATE_DIFF('MINUTE', c1, c2) AS D"
 
 
 def test_float_to_double() -> None:
