@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import json
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, cast
@@ -312,12 +313,65 @@ def parts_from_var(var: str, current_database: str | None, current_schema: str |
     raise ValueError(f"Invalid stage name: {var}")
 
 
+def _norm_enc_key(enc_db: str, enc_schema: str, enc_table: str) -> LogicalName:
+    """Normalize an encoded DuckDB relation key to match upper(catalog)/upper(schema)/exact(table)."""
+    return (enc_db.upper(), enc_schema.upper(), enc_table)
+
+
+_META_ANY = 1
+_META_SCALE = 2
+_META_TZ = 4
+
+
+class ColumnMetaIndex:
+    """Shared conservative bitmask index of permanent relations with erased ColumnMeta overrides.
+
+    Monotonic superset across sessions (entries are OR'd on write/rename/reopen and never dropped),
+    so misses guarantee no _fs_columns_ext rows exist while hits fall back to querying DuckDB.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._flags: dict[LogicalName, int] = {}
+        self.all_flags = 0
+
+    def record(self, norm_key: LogicalName, flags: int) -> None:
+        with self._lock:
+            self._flags[norm_key] = self._flags.get(norm_key, 0) | flags
+            self.all_flags |= flags
+
+    def rename(self, old_key: LogicalName, new_key: LogicalName) -> None:
+        with self._lock:
+            if flags := self._flags.get(old_key, 0):
+                self._flags[new_key] = self._flags.get(new_key, 0) | flags
+
+    def flags_for(self, norm_key: LogicalName) -> int:
+        return self._flags.get(norm_key, 0)
+
+
 class TableMetadataStore:
     """Owns DuckDB metadata tables, overlay views, comments, text lengths, load history, stages, formats, and users."""
 
-    def __init__(self, duck_conn: DuckDBPyConnection) -> None:
+    def __init__(self, duck_conn: DuckDBPyConnection, meta_index: ColumnMetaIndex) -> None:
         self._duck_conn = duck_conn
         self._initialized = False
+        self._meta_index = meta_index
+        self._temp_flags: dict[str, int] = {}
+
+    def may_have_column_meta(self) -> bool:
+        return bool(self._meta_index.all_flags or self._temp_flags)
+
+    def may_have_temporal_meta(self, *, include_tz: bool) -> bool:
+        mask = _META_SCALE | (_META_TZ if include_tz else 0)
+        return bool((self._meta_index.all_flags & mask) or any(f & mask for f in self._temp_flags.values()))
+
+    def may_have_scaled_columns(self, target: ResolvedTable) -> bool:
+        if isinstance(target, TempTable):
+            return bool(self._temp_flags.get(target.temp_id, 0) & _META_SCALE)
+        return bool(
+            self._meta_index.flags_for(_norm_enc_key(*_enc_key(target.database, target.schema, target.table)))
+            & _META_SCALE
+        )
 
     @property
     def initialized(self) -> bool:
@@ -455,6 +509,7 @@ class TableMetadataStore:
                 f"DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{meta_table} WHERE temp_id = ?",
                 [table.temp_id],
             )
+        self._temp_flags.pop(table.temp_id, None)
         if drop_physical:
             self._duck_conn.execute(f"DROP {table.kind} IF EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{table.physical_name}")
 
@@ -487,6 +542,17 @@ class TableMetadataStore:
             "ORDER BY database_name"
         ).fetchall()
         self._duck_conn.execute(global_columns_ext_view_sql([str(r[0]) for r in rows]))
+
+    def seed_database_column_meta(self, logical_db: str) -> None:
+        """Seed shared ColumnMetaIndex from an existing persistent database's _fs_columns_ext table."""
+        rows = self._duck_conn.execute(
+            f"SELECT table_schema, table_name, bool_or(scale IS NOT NULL), bool_or(data_type IS NOT NULL) "
+            f"FROM {_per_db_columns_ext_sql(logical_db)} GROUP BY 1, 2"
+        ).fetchall()
+        enc_db = encode_ident(logical_db)
+        for enc_schema, enc_table, has_scale, has_tz in rows:
+            flags = _META_ANY | (_META_SCALE if has_scale else 0) | (_META_TZ if has_tz else 0)
+            self._meta_index.record(_norm_enc_key(enc_db, str(enc_schema), str(enc_table)), flags)
 
     def delete_schema_meta(self, database: str, schema: str) -> None:
         """Delete permanent table metadata for all tables in a dropped schema."""
@@ -552,6 +618,7 @@ class TableMetadataStore:
             "WHERE database_name = ? AND schema_name = ? AND table_name = ?",
             [*new_key, *old_key],
         )
+        self._meta_index.rename(_norm_enc_key(*old_key), _norm_enc_key(*new_key))
         self._duck_conn.execute(
             f"UPDATE {_per_db_columns_ext_sql(old.database)} SET table_schema = ?, table_name = ? "
             "WHERE table_schema = ? AND table_name = ?",
@@ -658,6 +725,13 @@ class TableMetadataStore:
             self.ensure_initialized()
         table_sql, key_cols, _, key_params = self._column_ext_target(target)
         placeholders = ", ".join(["?"] * (len(key_params) + 5))
+        flags = (
+            _META_ANY
+            | (_META_SCALE if any(m.scale is not None for _, m in to_upsert) else 0)
+            | (_META_TZ if any(m.data_type is not None for _, m in to_upsert) else 0)
+        )
+        if not isinstance(target, TempTable):
+            self._meta_index.record(_norm_enc_key(*_enc_key(target.database, target.schema, target.table)), flags)
         self._duck_conn.executemany(
             f"INSERT INTO {table_sql} ({key_cols}, column_name, data_type, length, scale, is_fixed) "
             f"VALUES ({placeholders}) "
@@ -678,6 +752,8 @@ class TableMetadataStore:
                 for col, m in to_upsert
             ],
         )
+        if isinstance(target, TempTable):
+            self._temp_flags[target.temp_id] = self._temp_flags.get(target.temp_id, 0) | flags
 
     def read_column_meta(self, src: ResolvedTable) -> dict[str, ColumnMeta]:
         """Read all stored ColumnMeta entries for a resolved relation, keyed by logical column name."""
@@ -688,7 +764,7 @@ class TableMetadataStore:
     def relation_column_meta(self, duck_catalog: str, duck_schema: str, duck_table: str) -> dict[str, ColumnMeta]:
         """Return logical {column_name: ColumnMeta} overrides for a DuckDB physical table/view reference."""
         if duck_catalog == TEMP_CATALOG and duck_schema == TEMP_SCHEMA and duck_table.startswith(TEMP_TABLE_PREFIX):
-            if not self._initialized:
+            if not self._temp_flags.get(duck_table.removeprefix(TEMP_TABLE_PREFIX)):
                 return {}
             rows = self._duck_conn.execute(
                 f"""
@@ -701,15 +777,17 @@ class TableMetadataStore:
                 [duck_table],
             ).fetchall()
         else:
+            if not self._meta_index.flags_for(_norm_enc_key(duck_catalog, duck_schema, duck_table)):
+                return {}
+            ident_db = duck_catalog.replace('"', '""')
             rows = self._duck_conn.execute(
-                """
+                f"""
                 SELECT column_name, data_type, length, scale, is_fixed
-                FROM _fs_global._fs_information_schema._fs_columns_ext
-                WHERE upper(table_catalog) = upper(?)
-                  AND upper(table_schema) = upper(?)
+                FROM "{ident_db}"._fs_information_schema._fs_columns_ext
+                WHERE upper(table_schema) = upper(?)
                   AND table_name = ?
                 """,
-                [duck_catalog, duck_schema, duck_table],
+                [duck_schema, duck_table],
             ).fetchall()
         return {
             decode_ident(str(col)): ColumnMeta(

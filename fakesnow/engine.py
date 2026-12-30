@@ -20,7 +20,7 @@ from sqlglot import Expr, exp
 from sqlglot.errors import ParseError, TokenError
 
 from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns, translate_errors
-from fakesnow.catalog import Catalog, global_init_sql
+from fakesnow.catalog import Catalog, ColumnMetaIndex, global_init_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import FakesnowDuckDB, parse_one, statement_type_of, syntax_error
 from fakesnow.lowering import expand_create_table_as, lower_ast
@@ -108,6 +108,7 @@ class FakeSnow:
 
         self.results_cache: dict[str, QueryResult] = {}
         self.storage = StageStorage()
+        self._meta_index = ColumnMetaIndex()
         self._backend = DuckDBInstance(init_sql=(global_init_sql(), TEMPORAL_MACROS_SQL))
 
     def open_session(
@@ -124,6 +125,7 @@ class FakeSnow:
                 self._backend.open_session(),
                 self.results_cache,
                 self.storage,
+                self._meta_index,
                 database=database,
                 schema=schema,
                 create_database=self.create_database_on_connect,
@@ -148,6 +150,7 @@ class Session:
         duck: DuckDBSession,
         results_cache: dict[str, QueryResult],
         storage: StageStorage,
+        meta_index: ColumnMetaIndex,
         *,
         database: str | None = None,
         schema: str | None = None,
@@ -168,7 +171,7 @@ class Session:
         self.db_path = Path(db_path) if db_path else None
         self.nop_regexes = nop_regexes
         self.variables: dict[str, Expr] = {}
-        self.catalog = Catalog(duck.raw)
+        self.catalog = Catalog(duck.raw, meta_index)
         self.results_cache = results_cache
         self.storage = storage
         self._autocommit = autocommit

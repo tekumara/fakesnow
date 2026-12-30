@@ -1264,19 +1264,36 @@ def test_db_path_reopen_preserves_temporal_scale(tmp_path: Path) -> None:
     db_dir.mkdir()
     with fakesnow.patch(db_path=db_dir), snowflake.connector.connect(database="db1", schema="schema1") as conn:
         cur = conn.cursor()
-        cur.execute("create table t_persist (id int, ts timestamp_ntz(0), tm time(3))")
+        cur.execute("create table t_persist (id int, ts timestamp_ntz(0), tm time(3), tz timestamp_tz, s varchar(10))")
 
     with fakesnow.patch(db_path=db_dir), snowflake.connector.connect(database="db1", schema="schema1") as conn:
         cur = conn.cursor()
         desc = {r[0]: r[1] for r in cur.execute("describe table t_persist").fetchall()}
-        assert desc == {"ID": "NUMBER(38,0)", "TS": "TIMESTAMP_NTZ(0)", "TM": "TIME(3)"}
+        assert desc == {
+            "ID": "NUMBER(38,0)",
+            "TS": "TIMESTAMP_NTZ(0)",
+            "TM": "TIME(3)",
+            "TZ": "TIMESTAMP_TZ(9)",
+            "S": "VARCHAR(10)",
+        }
 
         cur.execute(
             "insert into t_persist values "
-            "(1, timestamp '2024-01-01 00:00:02.1', time '01:02:04.123456'), "
-            "(2, timestamp '2024-01-01 00:00:02.9', time '01:02:04.123999')"
+            "(1, timestamp '2024-01-01 00:00:02.1', time '01:02:04.123456', "
+            " timestamp_tz '2024-01-01 00:00:00 +00:00', 'a'), "
+            "(2, timestamp '2024-01-01 00:00:02.9', time '01:02:04.123999', "
+            " timestamp_tz '2024-01-01 00:00:00 +00:00', 'b')"
         )
         assert cur.execute("select count(distinct ts), count(distinct tm) from t_persist").fetchall() == [(1, 1)]
+        cur.execute("select ts, tm, tz from t_persist")
+        assert cur.description is not None
+        assert [(d.type_code, d.scale) for d in cur.description] == [(8, 0), (12, 3), (7, 9)]
+        cur.execute("create view v_persist as select ts, tz, s from t_persist")
+        assert [r[1] for r in cur.execute("describe view v_persist").fetchall()] == [
+            "TIMESTAMP_NTZ(0)",
+            "TIMESTAMP_TZ(9)",
+            "VARCHAR(10)",
+        ]
 
 
 @pytest.mark.parametrize(
@@ -1291,6 +1308,39 @@ def test_drop_schema_clears_column_meta_and_constraints(
     cur.execute(drop_sql)
     cur.execute(f"create schema {schema}")
     assert cur.execute(f"show primary keys in schema db1.{schema}").fetchall() == []
+
+
+def test_drop_schema_clears_persisted_column_meta_on_reopen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fakesnow.plan_types as plan_types
+
+    db_dir = tmp_path / "drop_schema_meta"
+    db_dir.mkdir()
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create schema s_gone")
+        cur.execute("create table s_gone.t_gone (ts timestamp_ntz(0))")
+        cur.execute("drop schema s_gone")
+
+    probes = 0
+    orig = plan_types.serialize_plan
+
+    def spy(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal probes
+        probes += 1
+        return orig(*args, **kwargs)
+
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table t_plain (ts timestamp_ntz)")
+        monkeypatch.setattr(plan_types, "serialize_plan", spy)
+        cur.execute("select ts from t_plain").fetchall()
+        assert probes == 0
 
 
 def test_drop_if_exists_missing_database_no_error(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
@@ -1521,6 +1571,77 @@ def test_create_database_refreshes_columns_ext_view() -> None:
         assert [(d.type_code, d.scale) for d in cur.description] == [(12, 3), (7, 0)]
 
 
+def test_default_precision_temporal_and_plain_view_skip_plan_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fakesnow.plan_types as plan_types
+
+    probes = 0
+    orig = plan_types.serialize_plan
+
+    def spy(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+        nonlocal probes
+        probes += 1
+        return orig(*args, **kwargs)
+
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table t_plain (id int, ts timestamp_ntz, tm time)")
+        cur.execute("insert into t_plain values (1, timestamp '2024-01-01 00:00:01.5', time '12:34:56.789')")
+        monkeypatch.setattr(plan_types, "serialize_plan", spy)
+        cur.execute("select ts, tm from t_plain").fetchall()
+        cur.execute("create view v_plain as select id, ts from t_plain")
+        cur.execute("create table t_ctas_plain as select id, ts from t_plain")
+        assert probes == 0
+
+        # Non-scaled overrides (VARCHAR(10), unscaled TIMESTAMP_TZ) and dropped scaled temp tables
+        # must not force plan probes for default-precision TIMESTAMP_NTZ / TIME queries.
+        cur.execute("create table t_other (s varchar(10), tz timestamp_tz)")
+        cur.execute("create temporary table t_tmp_scaled (ts timestamp_ntz(0))")
+        cur.execute("drop table t_tmp_scaled")
+        cur.execute("select ts, tm from t_plain").fetchall()
+        assert probes == 0
+
+
+def test_scaled_dml_and_select_visible_across_sessions() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        conn1.cursor() as cur1,
+        conn2.cursor() as cur2,
+    ):
+        cur1.execute("create table t_ms (ts timestamp_ntz(0), tz timestamp_tz)")
+        cur2.execute(
+            "insert into t_ms values "
+            "(timestamp '2024-01-01 00:00:01.1', timestamp_tz '2024-01-01 00:00:00 +00:00'), "
+            "(timestamp '2024-01-01 00:00:01.9', timestamp_tz '2024-01-01 00:00:00 +00:00')"
+        )
+        assert cur2.execute("select count(distinct ts) from t_ms").fetchall() == [(1,)]
+        cur2.execute("select ts, tz from t_ms")
+        assert cur2.description is not None
+        assert [(d.type_code, d.scale) for d in cur2.description] == [(8, 0), (7, 9)]
+
+
+def test_alter_table_rename_preserves_scaled_dml_and_tz_select(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_ren_src (ts timestamp_ntz(0), tz timestamp_tz)")
+    cur.execute("alter table t_ren_src rename to t_ren_dst")
+    cur.execute(
+        "insert into t_ren_dst values "
+        "(timestamp '2024-01-01 00:00:02.1', timestamp_tz '2024-01-01 00:00:00 +00:00'), "
+        "(timestamp '2024-01-01 00:00:02.9', timestamp_tz '2024-01-01 00:00:00 +00:00')"
+    )
+    assert cur.execute("select count(distinct ts) from t_ren_dst").fetchall() == [(1,)]
+    cur.execute("select ts, tz from t_ren_dst")
+    assert cur.description is not None
+    assert [(d.type_code, d.scale) for d in cur.description] == [(8, 0), (7, 9)]
+
+
 def test_dateadd_varchar_column_and_qmark_numeric_string_rounds() -> None:
     with (
         fakesnow.patch(),
@@ -1613,3 +1734,37 @@ def test_time_nanosecond_dateadd_wraps_large_int64(cur: snowflake.connector.curs
         "select cast(dateadd('nanosecond', 9223372036854775807, time '01:00:00') as varchar), "
         "time '01:00:00' as t, cast(dateadd('nanosecond', 9223372036854775807, t) as varchar)"
     ).fetchall() == [("00:47:16.854775807", datetime.time(1, 0), "00:47:16.854775807")]
+
+
+def test_db_path_reopen_preserves_unscaled_timestamp_tz_only(tmp_path: Path) -> None:
+    db_dir = tmp_path / "tz_only"
+    db_dir.mkdir()
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table t_tz_only (tz timestamp_tz)")
+        cur.execute("insert into t_tz_only values (timestamp_tz '2024-01-01 00:00:00 +00:00')")
+
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("select tz from t_tz_only")
+        assert cur.description is not None
+        assert (cur.description[0].type_code, cur.description[0].scale) == (7, 9)
+
+
+def test_scaled_temp_table_dml_floors_and_reports_scale(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create temporary table t_tmp_floor (ts timestamp_ntz(0))")
+    cur.execute(
+        "insert into t_tmp_floor values (timestamp '2024-01-01 00:00:01.1'), (timestamp '2024-01-01 00:00:01.9')"
+    )
+    assert cur.execute("select count(distinct ts) from t_tmp_floor").fetchall() == [(1,)]
+    cur.execute("select ts from t_tmp_floor")
+    assert cur.description is not None
+    assert (cur.description[0].type_code, cur.description[0].scale) == (8, 0)

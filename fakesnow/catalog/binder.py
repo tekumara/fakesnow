@@ -26,6 +26,7 @@ from fakesnow.catalog.store import (
     TEMP_INFO_TABLES_VIEW,
     TEMP_SCHEMA,
     TEMP_TABLE_PREFIX,
+    ColumnMetaIndex,
     DeclaredConstraint,
     LogicalName,
     PermanentTable,
@@ -68,16 +69,19 @@ class Catalog(TableMetadataStore):
     the DuckDB storage boundary (TableMetadataStore, views, show, backend, FakesnowDuckDB).
     """
 
-    def __init__(self, duck_conn: DuckDBPyConnection) -> None:
-        super().__init__(duck_conn)
+    def __init__(self, duck_conn: DuckDBPyConnection, meta_index: ColumnMetaIndex) -> None:
+        super().__init__(duck_conn, meta_index)
         self._session_id = uuid.uuid4().hex
 
     def init_database(self, duck: DuckDBSession, logical_db: str) -> None:
         """Initialize a newly attached database with PUBLIC and Snowflake INFORMATION_SCHEMA views."""
-        if not duck.has_exact_schema(logical_db, "_fs_information_schema"):
+        existed = duck.has_exact_schema(logical_db, "_fs_information_schema")
+        if not existed:
             duck.create_schema(logical_db, "PUBLIC")
         duck.raw.execute(per_db_init_sql(logical_db))
         self.refresh_columns_ext_view()
+        if existed:
+            self.seed_database_column_meta(logical_db)
 
     def resolve_stage_storage(self, database: str, schema: str, stage_name: str) -> str:
         """Resolve a named or table stage to its storage key (for PUT / LIST)."""
@@ -814,6 +818,8 @@ class Catalog(TableMetadataStore):
         params: Sequence[Any] | dict[Any, Any] | None = None,
     ) -> None:
         """Cast values written into scaled temporal columns so SQL sees Snowflake-floored precision."""
+        if not self.may_have_scaled_columns(target):
+            return
         metas = self.read_column_meta(target)
         if not any(m.scale is not None for m in metas.values()):
             return

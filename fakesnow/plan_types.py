@@ -22,7 +22,12 @@ from sqlglot.optimizer.scope import traverse_scope
 
 from fakesnow.backend import decode_ident, ident_logical
 from fakesnow.dialect import FakesnowDuckDB
-from fakesnow.temporal import DATETIME_DATA_TYPES, dtype_param_int, temporal_scale_param
+from fakesnow.temporal import (
+    DATETIME_DATA_TYPES,
+    TIMESTAMP_WITH_OFFSET_TYPES,
+    dtype_param_int,
+    temporal_scale_param,
+)
 from fakesnow.types import (
     DEFAULT_BINARY_LENGTH,
     DEFAULT_TIME_SCALE,
@@ -145,6 +150,32 @@ def serialize_plan(duck_conn: DuckDBPyConnection, expression: Expr) -> dict[str,
     return None if plan.get("error") or not plan.get("plans") else plan
 
 
+def _node_erasable_meta(node: Expr) -> ColumnMeta | None:
+    """Return ColumnMeta for an AST node that introduces or resets erased metadata, or None otherwise."""
+    if isinstance(node, exp.Cast) and (node.to.this in _LENGTH_DEFAULTS or node.to.this in DATETIME_DATA_TYPES):
+        return column_meta_from_dtype(node.to)
+    if (
+        isinstance(node, exp.StrToTime)
+        and isinstance(target := node.args.get("target_type"), exp.DataType)
+        and target.this in TIMESTAMP_WITH_OFFSET_TYPES
+    ):
+        return column_meta_from_dtype(target)
+    if isinstance(node, exp.ConvertTimezone) and node.args.get("source_tz") is None:
+        return ColumnMeta(data_type=TypeKind.TIMESTAMP_TZ)
+    return None
+
+
+def _has_erasable_expr(expression: Expr, *, temporal_only: bool = False, include_tz: bool = True) -> bool:
+    """Return True if expression contains an AST node that can introduce non-default ColumnMeta."""
+    for node in expression.find_all(exp.Cast, exp.StrToTime, exp.ConvertTimezone):
+        meta = _node_erasable_meta(node)
+        if not meta:
+            continue
+        if not temporal_only or meta.scale is not None or (include_tz and meta.data_type is not None):
+            return True
+    return False
+
+
 def infer_column_types(
     duck_conn: DuckDBPyConnection,
     catalog: Catalog,
@@ -154,6 +185,27 @@ def infer_column_types(
     current_schema: str | None = None,
 ) -> list[ColumnMeta] | None:
     """Infer erased Snowflake ColumnMeta overrides per output column of a bound SQL expression."""
+    if not (
+        (catalog.may_have_column_meta() and expression.find(exp.Table) is not None) or _has_erasable_expr(expression)
+    ):
+        return None
+    return _infer_column_types(
+        duck_conn,
+        catalog,
+        expression,
+        current_database=current_database,
+        current_schema=current_schema,
+    )
+
+
+def _infer_column_types(
+    duck_conn: DuckDBPyConnection,
+    catalog: Catalog,
+    expression: Expr,
+    *,
+    current_database: str | None = None,
+    current_schema: str | None = None,
+) -> list[ColumnMeta] | None:
     markers: dict[str, ColumnMeta] = {}
     marker_keys: dict[tuple[str, ColumnMeta], str] = {}
 
@@ -166,24 +218,17 @@ def infer_column_types(
         return wrap_sentinel(key, expr)
 
     def mark_expressions(node: Expr) -> Expr:
-        if isinstance(node, exp.Cast) and (node.to.this in _LENGTH_DEFAULTS or node.to.this in DATETIME_DATA_TYPES):
-            meta = column_meta_from_dtype(node.to)
-            node.set("this", node.this.transform(mark_expressions, copy=False))
-            if node.to.this in (exp.DataType.Type.TIMESTAMPLTZ, exp.DataType.Type.TIMESTAMPTZ):
-                node.set("to", exp.DataType(this=exp.DataType.Type.TIMESTAMPTZ))
-            return wrap_marker(node, meta)
-        if (
-            isinstance(node, exp.StrToTime)
-            and isinstance(target := node.args.get("target_type"), exp.DataType)
-            and target.this in (exp.DataType.Type.TIMESTAMPLTZ, exp.DataType.Type.TIMESTAMPTZ)
-        ):
-            node.set("this", node.this.transform(mark_expressions, copy=False))
-            return wrap_marker(node, column_meta_from_dtype(target))
-        if isinstance(node, exp.ConvertTimezone) and node.args.get("source_tz") is None:
+        meta = _node_erasable_meta(node)
+        if meta is None:
+            return node
+        if isinstance(node, exp.ConvertTimezone):
             if isinstance(ts := node.args.get("timestamp"), Expr):
                 node.set("timestamp", ts.transform(mark_expressions, copy=False))
-            return wrap_marker(node, ColumnMeta(data_type=TypeKind.TIMESTAMP_TZ))
-        return node
+            return wrap_marker(node, meta)
+        node.set("this", node.this.transform(mark_expressions, copy=False))
+        if isinstance(node, exp.Cast) and node.to.this in TIMESTAMP_WITH_OFFSET_TYPES:
+            node.set("to", exp.DataType(this=exp.DataType.Type.TIMESTAMPTZ))
+        return wrap_marker(node, meta)
 
     plan_ast = expression.copy().transform(mark_expressions, copy=False)
     for scope in traverse_scope(plan_ast):
@@ -375,7 +420,12 @@ def refine_columns(
     if not any(col.type.kind in TEMPORAL_KINDS for col in columns):
         return columns
 
-    inferred = infer_column_types(
+    needs_tz = any(col.type.kind == TypeKind.TIMESTAMP_LTZ for col in columns)
+    needs_catalog = catalog.may_have_temporal_meta(include_tz=needs_tz) and expression.find(exp.Table) is not None
+    if not needs_catalog and not _has_erasable_expr(expression, temporal_only=True, include_tz=needs_tz):
+        return columns
+
+    inferred = _infer_column_types(
         duck_conn,
         catalog,
         expression,
