@@ -2,13 +2,16 @@
 
 import datetime
 from collections.abc import Iterator
+from pathlib import Path
 from typing import cast
 
 import pytest
 import pytz
+import snowflake.connector
 import snowflake.connector.cursor
 import snowflake.connector.errors
 
+import fakesnow
 from tests.matchers import IsResultMetadata
 
 
@@ -171,6 +174,44 @@ def test_show_columns_binary_length_like(dcur: snowflake.connector.cursor.DictCu
 
     assert rows["B18"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'
     assert rows["VB16"]["data_type"] == '{"type":"BINARY","length":16,"byteLength":16,"nullable":true,"fixed":false}'
+
+
+def test_show_columns_binary_view_and_coalesce(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create table t_bin_vsrc (b18 binary(18), vb16 varbinary(16))")
+    dcur.execute(
+        "create view v_bin as "
+        "select b18, vb16, coalesce(b18, vb16) as mixed, cast(b18 as varbinary(12)) as vb12 from t_bin_vsrc"
+    )
+    dcur.execute("show columns in view v_bin")
+    rows = {row["column_name"]: row for row in dcur.fetchall()}
+
+    assert rows["B18"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'
+    assert rows["VB16"]["data_type"] == '{"type":"BINARY","length":16,"byteLength":16,"nullable":true,"fixed":false}'
+    assert rows["MIXED"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":false}'
+    assert rows["VB12"]["data_type"] == '{"type":"BINARY","length":12,"byteLength":12,"nullable":true,"fixed":false}'
+
+
+def test_show_columns_binary_persists_across_db_path_reopen(tmp_path: Path):
+    db_dir = tmp_path / "persisted_bin"
+    db_dir.mkdir()
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table t_bin_persist (b18 binary(18), vb16 varbinary(16))")
+
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor(snowflake.connector.DictCursor) as dcur,
+    ):
+        dcur.execute("show columns in table t_bin_persist")
+        rows = {row["column_name"]: row for row in dcur.fetchall()}
+        assert rows["B18"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'
+        assert (
+            rows["VB16"]["data_type"] == '{"type":"BINARY","length":16,"byteLength":16,"nullable":true,"fixed":false}'
+        )
 
 
 def test_show_tables_comment(dcur: snowflake.connector.cursor.DictCursor):

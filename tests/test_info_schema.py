@@ -303,6 +303,26 @@ def test_info_schema_columns_binary_length(cur: snowflake.connector.cursor.Snowf
     ]
 
 
+@pytest.mark.parametrize("kind", ["", "TEMPORARY"], ids=["permanent", "temporary"])
+def test_info_schema_columns_datetime_precision(cur: snowflake.connector.cursor.SnowflakeCursor, kind: str) -> None:
+    cur.execute(
+        f"create {kind} table t_dt_prec "
+        "(id int, t0 time(0), ts3 timestamp_ntz(3), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6), ts_def timestamp)"
+    )
+    cur.execute(
+        "select column_name, data_type, datetime_precision "
+        "from information_schema.columns where table_name = 'T_DT_PREC' order by ordinal_position"
+    )
+    assert cur.fetchall() == [
+        ("ID", "NUMBER", None),
+        ("T0", "TIME", 0),
+        ("TS3", "TIMESTAMP_NTZ", 3),
+        ("LTZ3", "TIMESTAMP_LTZ", 3),
+        ("TZ6", "TIMESTAMP_TZ", 6),
+        ("TS_DEF", "TIMESTAMP_NTZ", 9),
+    ]
+
+
 def test_info_schema_columns_text(cur: snowflake.connector.cursor.SnowflakeCursor):
     # see https://docs.snowflake.com/en/sql-reference/data-types-text
     cur.execute(

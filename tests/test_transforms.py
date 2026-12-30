@@ -3,8 +3,8 @@ import snowflake.connector.errors
 import sqlglot
 from sqlglot import Expr, exp
 
-from fakesnow.backend import encode_ident
-from fakesnow.dialect import FakesnowDuckDB, parse_one, raw_identifier
+from fakesnow.backend import encode_ident, raw_identifier
+from fakesnow.dialect import FakesnowDuckDB, parse_one
 from fakesnow.lowering import (
     alias_in_join,
     create_clone,

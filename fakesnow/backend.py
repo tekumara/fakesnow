@@ -46,6 +46,20 @@ def sql_decode(sql_expr: str) -> str:
     return f"translate({sql_expr}, '{_PUA_LOWER}', '{_ASCII_LOWER}')"
 
 
+def ident_logical(node: Expr | None) -> str | None:
+    """Return the logical Snowflake name of an Identifier node (case-folded if unquoted)."""
+    if not isinstance(node, exp.Identifier):
+        return None
+    return node.name if node.quoted else node.name.upper()
+
+
+def raw_identifier(name: str, *, quoted: bool | None = None) -> exp.Identifier:
+    """Build a DuckDB Identifier emitted without PUA encoding (e.g. external Parquet columns)."""
+    ident = exp.to_identifier(name, quoted=quoted)
+    ident.meta["raw"] = True
+    return ident
+
+
 def log_sql(sql: str, params: Sequence[Any] | dict[Any, Any] | None = None) -> None:
     """Log executed DuckDB SQL with PUA identifiers decoded when FAKESNOW_DEBUG is set."""
     if (fs_debug := os.environ.get("FAKESNOW_DEBUG")) and fs_debug != "snowflake":
@@ -432,5 +446,8 @@ class DuckDBSession:
     def set_schema(self, logical_db: str, logical_schema: str | None) -> None:
         enc_db = encode_ident(logical_db)
         duck_schema = _duck_schema_name(logical_schema) if logical_schema else "main"
+        target = f'"{enc_db.replace(chr(34), chr(34) * 2)}"."{duck_schema.replace(chr(34), chr(34) * 2)}"'.replace(
+            "'", "''"
+        )
         with translate_errors(is_use_op=True):
-            self.raw.execute(f"SET schema='{enc_db}.{duck_schema}'")
+            self.raw.execute(f"SET schema='{target}'")

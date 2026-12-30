@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum, StrEnum
 from typing import Any
 
@@ -17,11 +17,14 @@ SERVER_VERSION = "10.0.0"
 
 # Snowflake default column lengths and precisions.
 DEFAULT_VARCHAR_LENGTH = 16777216
+# Snowflake's maximum VARCHAR byte size is 128 MiB; UTF-8 characters use up to 4 bytes.
+MAX_VARCHAR_OCTET_LENGTH = 134217728
 DEFAULT_BINARY_LENGTH = 8388608
 DEFAULT_FIXED_PRECISION = 38
 DEFAULT_FIXED_SCALE = 0
 DEFAULT_TIME_PRECISION = 0
 DEFAULT_TIME_SCALE = 9
+UNITS_PER_SECOND = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
 
 _DECIMAL_RE = re.compile(r"\((\d+),(\d+)\)")
 
@@ -125,7 +128,7 @@ class SnowflakeType:
             return cls.fixed()
         if kind == TypeKind.TEXT:
             return cls.text()
-        if kind in {TypeKind.TIME, TypeKind.TIMESTAMP_NTZ, TypeKind.TIMESTAMP_LTZ, TypeKind.TIMESTAMP_TZ}:
+        if kind in TEMPORAL_KINDS:
             return cls(kind, precision=DEFAULT_TIME_PRECISION, scale=DEFAULT_TIME_SCALE)
         if kind == TypeKind.BINARY:
             return cls(TypeKind.BINARY, length=DEFAULT_BINARY_LENGTH, byte_length=DEFAULT_BINARY_LENGTH)
@@ -134,6 +137,79 @@ class SnowflakeType:
     def arrow_type(self) -> pa.DataType:
         """Default PyArrow physical type for constructing synthetic Python results."""
         return _ARROW_TYPES.get(self.kind, pa.timestamp("us"))
+
+    def apply_meta(self, meta: ColumnMeta) -> SnowflakeType:
+        """Apply erased temporal ColumnMeta overrides (TIMESTAMP_TZ kind and scale 0..9)."""
+        if self.kind not in TEMPORAL_KINDS or not (meta.data_type or meta.scale is not None):
+            return self
+        return replace(
+            self,
+            kind=meta.data_type if self.kind == TypeKind.TIMESTAMP_LTZ and meta.data_type else self.kind,
+            scale=meta.scale if meta.scale is not None else self.scale,
+        )
+
+
+TEMPORAL_KINDS: frozenset[TypeKind] = frozenset(
+    {TypeKind.TIME, TypeKind.TIMESTAMP_NTZ, TypeKind.TIMESTAMP_LTZ, TypeKind.TIMESTAMP_TZ}
+)
+
+
+def duckdb_type_kind(duckdb_type: str) -> TypeKind | None:
+    """Return canonical Snowflake TypeKind for a DuckDB logical type string (or None if unknown)."""
+    return _DUCKDB_TO_KIND.get("DECIMAL" if duckdb_type.startswith("DECIMAL") else duckdb_type)
+
+
+def _join_length(a: int | None, b: int | None) -> int | None:
+    if a is not None and b is not None:
+        return max(a, b)
+    # BINARY max equals DEFAULT_BINARY_LENGTH (< DEFAULT_VARCHAR_LENGTH), so only VARCHAR can exceed 16M.
+    other = a if b is None else b
+    return other if other is not None and other > DEFAULT_VARCHAR_LENGTH else None
+
+
+@dataclass(frozen=True)
+class ColumnMeta:
+    """DuckDB-erased Snowflake column type attributes stored in the catalog and propagated by plan_types."""
+
+    data_type: TypeKind | None = None
+    length: int | None = None
+    scale: int | None = None
+    is_fixed: bool | None = None
+
+    def __bool__(self) -> bool:
+        return (
+            self.data_type is not None or self.length is not None or self.scale is not None or self.is_fixed is not None
+        )
+
+    def join(self, other: ColumnMeta) -> ColumnMeta:
+        """Combine erased attributes across branches (UNION / COALESCE / CASE / VALUES)."""
+        return ColumnMeta(
+            data_type=TypeKind.TIMESTAMP_TZ if TypeKind.TIMESTAMP_TZ in (self.data_type, other.data_type) else None,
+            length=_join_length(self.length, other.length),
+            scale=None if self.scale is None or other.scale is None else max(self.scale, other.scale),
+            is_fixed=False if False in (self.is_fixed, other.is_fixed) else None,
+        )
+
+    def for_duckdb_type(self, duckdb_type: str) -> ColumnMeta:
+        """Restrict attributes to those valid for a DuckDB physical type."""
+        kind = _DUCKDB_TO_KIND.get(duckdb_type)
+        if kind == TypeKind.TIMESTAMP_LTZ:
+            return ColumnMeta(data_type=self.data_type, scale=self.scale)
+        if kind in (TypeKind.TIME, TypeKind.TIMESTAMP_NTZ, TypeKind.TIMESTAMP_TZ):
+            return ColumnMeta(scale=self.scale)
+        if kind == TypeKind.TEXT:
+            return ColumnMeta(length=self.length)
+        if kind == TypeKind.BINARY:
+            return ColumnMeta(length=self.length, is_fixed=self.is_fixed)
+        return EMPTY_COLUMN_META
+
+
+EMPTY_COLUMN_META = ColumnMeta()
+ERASABLE_DUCKDB_TYPES: frozenset[str] = frozenset(
+    dt
+    for dt, kind in _DUCKDB_TO_KIND.items()
+    if kind in (TypeKind.TEXT, TypeKind.BINARY, TypeKind.TIME, TypeKind.TIMESTAMP_NTZ, TypeKind.TIMESTAMP_LTZ)
+)
 
 
 @dataclass(frozen=True)

@@ -13,8 +13,9 @@ import sqlglot
 from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import traverse_scope
 
+from fakesnow.backend import ident_logical
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, is_show_statement, parts_from_var
-from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical, parse_options, statement_type_of
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, parse_options, statement_type_of
 from fakesnow.lowering import expand_statements
 from fakesnow.types import StatementType
 

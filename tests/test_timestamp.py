@@ -610,13 +610,100 @@ def test_alter_column_rejects_incompatible_type_change(
 
 def test_timestamp_s_and_ms_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("create table t_ts_prec (ts0 timestamp(0), ts3 timestamp(3))")
-    cur.execute("insert into t_ts_prec values (timestamp '1932-04-01 00:00:01', timestamp '1932-04-01 00:00:01.123')")
+    cur.execute(
+        "insert into t_ts_prec values (timestamp '1932-04-01 00:00:01.123456', timestamp '1932-04-01 00:00:01.123456')"
+    )
     assert cur.execute("select ts0, ts3 from t_ts_prec").fetchall() == [
         (datetime.datetime(1932, 4, 1, 0, 0, 1), datetime.datetime(1932, 4, 1, 0, 0, 1, 123000))
     ]
 
 
-def test_time_nanosecond_precision(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    cur.execute("create table t_time_ns (t9 time(9))")
-    cur.execute("insert into t_time_ns values (time '23:59:59.999999995')")
-    assert cur.execute("select cast(t9 as varchar) from t_time_ns").fetchall() == [("23:59:59.999999995",)]
+def test_timestamp_high_scale_supports_wide_date_range(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_ts_wide (ts9 timestamp(9), ts7 timestamp_ntz(7))")
+    cur.execute(
+        "insert into t_ts_wide values (timestamp '9999-12-31 23:59:59.123456', timestamp '0001-01-01 00:00:00')"
+    )
+    rows = cur.execute("select ts9, ts7 from t_ts_wide").fetchall()
+    assert rows == [(datetime.datetime(9999, 12, 31, 23, 59, 59, 123456), datetime.datetime(1, 1, 1, 0, 0, 0))]
+    assert type(rows[0][0]) is datetime.datetime
+    assert type(rows[0][1]) is datetime.datetime
+
+
+def test_time_9_supports_dateadd(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_time_9 (t9 time(9))")
+    cur.execute("insert into t_time_9 values (time '22:30:00')")
+    assert cur.execute("select dateadd('hour', 1, t9) from t_time_9").fetchall() == [(datetime.time(23, 30, 0),)]
+
+
+def test_union_varchar_exceeding_default_length_preserves_width(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_big_v (a varchar(33554432), b varchar)")
+    cur.execute("create view v_big_v as select a from t_big_v union all select b from t_big_v")
+    assert cur.execute("describe view v_big_v").fetchall()[0][1] == "VARCHAR(33554432)"
+
+
+@pytest.mark.parametrize(
+    ("schema", "drop_sql"),
+    [("s_drop1", "drop schema s_drop1"), ("s_drop2", "drop schema db1.s_drop2")],
+)
+def test_drop_schema_clears_column_meta_and_constraints(
+    cur: snowflake.connector.cursor.SnowflakeCursor, schema: str, drop_sql: str
+) -> None:
+    cur.execute(f"create schema {schema}")
+    cur.execute(f"create table {schema}.t_gone (id int primary key, ts timestamp_ntz(0))")
+    cur.execute(drop_sql)
+    cur.execute(f"create schema {schema}")
+    assert cur.execute(f"show primary keys in schema db1.{schema}").fetchall() == []
+
+
+def test_drop_if_exists_missing_database_no_error(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("drop schema if exists missing_db.s_none")
+    cur.execute("drop table if exists missing_db.s_none.t_none")
+
+
+def test_view_group_by_cast_preserves_varchar_length(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_gb_v (a varchar)")
+    cur.execute(
+        "create view v_gb_v as "
+        "select cast(a as varchar(10)) as k, count(*) as n from t_gb_v group by cast(a as varchar(10))"
+    )
+    assert cur.execute("describe view v_gb_v").fetchall()[0][1] == "VARCHAR(10)"
+
+
+def test_create_database_refreshes_columns_ext_view() -> None:
+    import fakesnow
+
+    with (
+        fakesnow.patch(create_database_on_connect=False),
+        snowflake.connector.connect() as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("""create database "my'db" """)
+        cur.execute("""use database "my'db" """)
+        cur.execute("use schema public")
+        cur.execute("create table t_ext (t time(3), ts timestamp_tz(0))")
+        assert [r[1] for r in cur.execute("describe table t_ext").fetchall()] == ["TIME(3)", "TIMESTAMP_TZ(0)"]
+        assert [
+            r[0]
+            for r in cur.execute(
+                "select datetime_precision from information_schema.columns "
+                "where table_name = 'T_EXT' order by ordinal_position"
+            ).fetchall()
+        ] == [3, 0]
+        cur.execute("select t, ts from t_ext")
+        assert cur.description is not None
+        assert [(d.type_code, d.scale) for d in cur.description] == [(12, 3), (7, 0)]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "create table t_bad_scale (tm time(30))",
+        "create table t_bad_scale (ts timestamp_ntz(10))",
+    ],
+)
+def test_temporal_scale_above_nine_rejected(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute(sql)
+    assert exc.value.errno == 1815

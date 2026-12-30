@@ -13,8 +13,9 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
 import fakesnow.backend as backend
+from fakesnow.backend import raw_identifier
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, LoadHistoryRecord
-from fakesnow.dialect import FakesnowDuckDB, parse_options, raw_identifier
+from fakesnow.dialect import FakesnowDuckDB, parse_options
 from fakesnow.planner import ParamBinder, Params
 from fakesnow.storage import StageStorage
 from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType

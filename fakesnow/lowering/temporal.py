@@ -104,24 +104,12 @@ def to_timestamp(expression: Expr) -> Expr:
                 ),
                 to=exp.DataType(this=dtype),
             )
-    if (
-        isinstance(expression, exp.TryCast)
-        and expression.to.this in (exp.DataType.Type.TIMESTAMPLTZ, exp.DataType.Type.TIMESTAMPTZ)
-        and not (
-            isinstance(expression.this, exp.Anonymous)
-            and expression.this.name.lower() == "_fs_global.main._fs_try_to_timestamptz"
-        )
-    ):
-        return exp.TryCast(
-            this=exp.Anonymous(
-                this="_fs_global.main._fs_try_to_timestamptz",
-                expressions=[expression.this, default_scale],
-            ),
-            to=exp.DataType(this=expression.to.this),
-        )
     if isinstance(expression, exp.Cast) and expression.to.this in (
         exp.DataType.Type.TIMESTAMP,
         exp.DataType.Type.TIMESTAMPNTZ,
     ):
-        return exp.Anonymous(this="_fs_global.main._fs_to_timestamp", expressions=[expression.this, default_scale])
+        call = exp.Anonymous(this="_fs_global.main._fs_to_timestamp", expressions=[expression.this, default_scale])
+        if expression.to.expressions:
+            return exp.Cast(this=call, to=expression.to)
+        return call
     return expression

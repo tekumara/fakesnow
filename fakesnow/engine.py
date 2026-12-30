@@ -639,7 +639,7 @@ class Session:
         self._commit_if_active()
         if not (if_not_exists and self._duck.has_database(logical_db)):
             self._duck.attach_database(logical_db, db_path=self.db_path)
-        self.catalog.init_database(self._duck, logical_db)
+            self.catalog.init_database(self._duck, logical_db)
         return self._cache(QueryResult.status(f"Database {logical_db} successfully created."))
 
     def _execute_show(self, show_expr: Expr, params: list[Any] | dict[Any, Any] | None = None) -> QueryResult:
