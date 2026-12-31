@@ -1,6 +1,9 @@
 import pytest
+import snowflake.connector
+import snowflake.connector.errors
 import sqlglot
 
+import fakesnow
 from fakesnow.planner import is_unqualified_table_expression
 
 
@@ -88,3 +91,21 @@ def test_check_table_function_does_not_require_current_database() -> None:
 )
 def test_check_unqualified_joins(sql: str, expected: tuple[bool, bool]) -> None:
     assert is_unqualified_table_expression(sqlglot.parse_one(sql)) == expected
+
+
+def test_unpivot_cte_without_current_schema() -> None:
+    with fakesnow.patch(), snowflake.connector.connect(database="db1") as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            with t as (select 1 as id, 10 as a, 20 as b)
+            select id, metric, val from t unpivot (val for metric in (a, b)) order by metric
+            """
+        )
+        assert cur.fetchall() == [(1, "A", 10), (1, "B", 20)]
+
+
+def test_unpivot_table_without_current_schema() -> None:
+    with fakesnow.patch(), snowflake.connector.connect(database="db1") as conn, conn.cursor() as cur:
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            cur.execute("select * from t unpivot (val for metric in (a, b))")
+        assert "does not have a current schema" in str(excinfo.value)

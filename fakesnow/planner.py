@@ -11,7 +11,7 @@ from urllib.request import url2pathname
 import snowflake.connector.errors
 import sqlglot
 from sqlglot import Expr, exp
-from sqlglot.optimizer.scope import traverse_scope
+from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, is_show_statement, parts_from_var
 from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical, parse_options, statement_type_of
@@ -242,7 +242,7 @@ def _relevant_tables(expression: Expr) -> list[exp.Table]:
         source
         for scope in traverse_scope(expression)
         for source in scope.sources.values()
-        if isinstance(source, exp.Table)
+        if isinstance(source, exp.Table) and not _is_pivoted_cte(source, scope)
     ]
 
     this = expression.args.get("this")
@@ -263,6 +263,13 @@ def _relevant_tables(expression: Expr) -> list[exp.Table]:
         tables.append(using)
 
     return tables
+
+
+def _is_pivoted_cte(table: exp.Table, scope: Scope) -> bool:
+    """Check for a CTE with a PIVOT or UNPIVOT, which sqlglot reports as a table instead of resolving it to the CTE."""
+    return bool(
+        table.args.get("pivots") and not table.db and table.name.upper() in {name.upper() for name in scope.cte_sources}
+    )
 
 
 def _cte_names(expression: Expr) -> set[str]:
