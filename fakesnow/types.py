@@ -139,14 +139,16 @@ class SnowflakeType:
         return _ARROW_TYPES.get(self.kind, pa.timestamp("us"))
 
     def apply_meta(self, meta: ColumnMeta) -> SnowflakeType:
-        """Apply erased temporal ColumnMeta overrides (TIMESTAMP_TZ kind and scale 0..9)."""
-        if self.kind not in TEMPORAL_KINDS or not (meta.data_type or meta.scale is not None):
-            return self
-        return replace(
-            self,
-            kind=meta.data_type if self.kind == TypeKind.TIMESTAMP_LTZ and meta.data_type else self.kind,
-            scale=meta.scale if meta.scale is not None else self.scale,
-        )
+        """Apply erased Snowflake ColumnMeta overrides (TIMESTAMP_TZ kind, scale 0..9, and length)."""
+        if self.kind in TEMPORAL_KINDS and (meta.data_type or meta.scale is not None):
+            return replace(
+                self,
+                kind=meta.data_type if self.kind == TypeKind.TIMESTAMP_LTZ and meta.data_type else self.kind,
+                scale=meta.scale if meta.scale is not None else self.scale,
+            )
+        if self.kind in (TypeKind.TEXT, TypeKind.BINARY) and meta.length is not None:
+            return replace(self, length=meta.length, byte_length=meta.length)
+        return self
 
 
 TEMPORAL_KINDS: frozenset[TypeKind] = frozenset(

@@ -6,8 +6,6 @@ import snowflake.connector.cursor
 import snowflake.connector.pandas_tools
 from snowflake.connector.cursor import ResultMetadata
 
-from tests.matchers import IsResultMetadata
-
 
 def test_describe(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute(
@@ -40,8 +38,7 @@ def test_describe(cur: snowflake.connector.cursor.SnowflakeCursor):
         ResultMetadata(name='XSMALLINT', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True),
         ResultMetadata(name='XTINYINT', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True),
         ResultMetadata(name='XBYTEINT', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True),
-        # TODO: store actual size, ie: internal_size=20
-        IsResultMetadata(name='XVARCHAR20', type_code=2, precision=None, scale=None, is_nullable=True),
+        ResultMetadata(name='XVARCHAR20', type_code=2, display_size=20, internal_size=20, precision=None, scale=None, is_nullable=True),
         ResultMetadata(name='XVARCHAR', type_code=2, display_size=16777216, internal_size=16777216, precision=None, scale=None, is_nullable=True),
         ResultMetadata(name='XTEXT', type_code=2, display_size=16777216, internal_size=16777216, precision=None, scale=None, is_nullable=True),
         ResultMetadata(name='XTIMESTAMP', type_code=8, display_size=None, internal_size=None, precision=0, scale=9, is_nullable=True),

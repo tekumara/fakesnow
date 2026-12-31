@@ -1509,10 +1509,12 @@ def test_union_varchar_exceeding_default_length_preserves_width(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:
     # Live Snowflake clamps DESCRIBE to VARCHAR(16777216) for views (even single-column) and CTAS,
-    # while SELECT * from the union view still reports internal_size=33554432.
+    # while SELECT * from the union view still reports display_size=internal_size=33554432.
     cur.execute("create table t_big_v (a varchar(33554432), b varchar)")
     cur.execute("create view v_big_v as select a from t_big_v union all select b from t_big_v")
-    assert cur.execute("describe view v_big_v").fetchall()[0][1] == "VARCHAR(33554432)"
+    cur.execute("select * from v_big_v")
+    assert cur.description is not None
+    assert (cur.description[0].display_size, cur.description[0].internal_size) == (33554432, 33554432)
 
 
 def test_create_database_refreshes_columns_ext_view() -> None:

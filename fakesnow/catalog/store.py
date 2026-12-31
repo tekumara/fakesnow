@@ -321,6 +321,7 @@ def _norm_enc_key(enc_db: str, enc_schema: str, enc_table: str) -> LogicalName:
 _META_ANY = 1
 _META_SCALE = 2
 _META_TZ = 4
+_META_LENGTH = 8
 
 
 class ColumnMetaIndex:
@@ -361,8 +362,12 @@ class TableMetadataStore:
     def may_have_column_meta(self) -> bool:
         return bool(self._meta_index.all_flags or self._temp_flags)
 
-    def may_have_temporal_meta(self, *, include_tz: bool) -> bool:
-        mask = _META_SCALE | (_META_TZ if include_tz else 0)
+    def may_have_refinable_meta(self, *, include_scale: bool, include_tz: bool, include_length: bool) -> bool:
+        mask = (
+            (_META_SCALE if include_scale else 0)
+            | (_META_TZ if include_tz else 0)
+            | (_META_LENGTH if include_length else 0)
+        )
         return bool((self._meta_index.all_flags & mask) or any(f & mask for f in self._temp_flags.values()))
 
     def may_have_scaled_columns(self, target: ResolvedTable) -> bool:
@@ -546,12 +551,18 @@ class TableMetadataStore:
     def seed_database_column_meta(self, logical_db: str) -> None:
         """Seed shared ColumnMetaIndex from an existing persistent database's _fs_columns_ext table."""
         rows = self._duck_conn.execute(
-            f"SELECT table_schema, table_name, bool_or(scale IS NOT NULL), bool_or(data_type IS NOT NULL) "
+            f"SELECT table_schema, table_name, bool_or(scale IS NOT NULL), bool_or(data_type IS NOT NULL), "
+            f"bool_or(length IS NOT NULL) "
             f"FROM {_per_db_columns_ext_sql(logical_db)} GROUP BY 1, 2"
         ).fetchall()
         enc_db = encode_ident(logical_db)
-        for enc_schema, enc_table, has_scale, has_tz in rows:
-            flags = _META_ANY | (_META_SCALE if has_scale else 0) | (_META_TZ if has_tz else 0)
+        for enc_schema, enc_table, has_scale, has_tz, has_length in rows:
+            flags = (
+                _META_ANY
+                | (_META_SCALE if has_scale else 0)
+                | (_META_TZ if has_tz else 0)
+                | (_META_LENGTH if has_length else 0)
+            )
             self._meta_index.record(_norm_enc_key(enc_db, str(enc_schema), str(enc_table)), flags)
 
     def delete_schema_meta(self, database: str, schema: str) -> None:
@@ -729,6 +740,7 @@ class TableMetadataStore:
             _META_ANY
             | (_META_SCALE if any(m.scale is not None for _, m in to_upsert) else 0)
             | (_META_TZ if any(m.data_type is not None for _, m in to_upsert) else 0)
+            | (_META_LENGTH if any(m.length is not None for _, m in to_upsert) else 0)
         )
         if not isinstance(target, TempTable):
             self._meta_index.record(_norm_enc_key(*_enc_key(target.database, target.schema, target.table)), flags)

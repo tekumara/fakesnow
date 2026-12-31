@@ -165,13 +165,23 @@ def _node_erasable_meta(node: Expr) -> ColumnMeta | None:
     return None
 
 
-def _has_erasable_expr(expression: Expr, *, temporal_only: bool = False, include_tz: bool = True) -> bool:
+def _has_erasable_expr(
+    expression: Expr,
+    *,
+    include_scale: bool = True,
+    include_tz: bool = True,
+    include_length: bool = True,
+) -> bool:
     """Return True if expression contains an AST node that can introduce non-default ColumnMeta."""
     for node in expression.find_all(exp.Cast, exp.StrToTime, exp.ConvertTimezone):
         meta = _node_erasable_meta(node)
         if not meta:
             continue
-        if not temporal_only or meta.scale is not None or (include_tz and meta.data_type is not None):
+        if (
+            (include_scale and meta.scale is not None)
+            or (include_tz and meta.data_type is not None)
+            or (include_length and meta.length is not None)
+        ):
             return True
     return False
 
@@ -416,13 +426,27 @@ def refine_columns(
     current_database: str | None = None,
     current_schema: str | None = None,
 ) -> tuple[Column, ...]:
-    """Refine DuckDB temporal columns with erased Snowflake type kind (LTZ vs TZ) and scale (0..9)."""
-    if not any(col.type.kind in TEMPORAL_KINDS for col in columns):
+    """Refine DuckDB columns with erased Snowflake type kind (LTZ vs TZ), scale (0..9), and length."""
+    needs_scale = any(col.type.kind in TEMPORAL_KINDS for col in columns)
+    needs_tz = any(col.type.kind == TypeKind.TIMESTAMP_LTZ for col in columns)
+    needs_length = any(col.type.kind in (TypeKind.TEXT, TypeKind.BINARY) for col in columns)
+    if not (needs_scale or needs_length):
         return columns
 
-    needs_tz = any(col.type.kind == TypeKind.TIMESTAMP_LTZ for col in columns)
-    needs_catalog = catalog.may_have_temporal_meta(include_tz=needs_tz) and expression.find(exp.Table) is not None
-    if not needs_catalog and not _has_erasable_expr(expression, temporal_only=True, include_tz=needs_tz):
+    needs_catalog = (
+        catalog.may_have_refinable_meta(
+            include_scale=needs_scale,
+            include_tz=needs_tz,
+            include_length=needs_length,
+        )
+        and expression.find(exp.Table) is not None
+    )
+    if not needs_catalog and not _has_erasable_expr(
+        expression,
+        include_scale=needs_scale,
+        include_tz=needs_tz,
+        include_length=needs_length,
+    ):
         return columns
 
     inferred = _infer_column_types(
