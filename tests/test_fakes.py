@@ -1174,3 +1174,28 @@ def test_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor
 def test_cast_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("SELECT CAST(X'68656C6C6F' AS BINARY(18)), CAST(X'00010203' AS VARBINARY(16))")
     assert cur.fetchall() == [(b"hello", b"\x00\x01\x02\x03")]
+
+
+def test_arithmetic_varchar_and_number(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select '5'::varchar + 2, '5'::varchar - 2, 2 * '1.5'::varchar, '5'::varchar % 2")
+    assert cur.fetchall() == [(7, 3, 3, 1)]
+
+
+def test_coalesce_varchar_and_number(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select coalesce('5'::varchar, 0), coalesce(null::varchar, -2), nvl('5'::varchar, 0)")
+    assert cur.fetchall() == [(5, -2, 5)]
+
+
+def test_varchar_and_float_keeps_precision(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select '1.123456789'::varchar + 1::float, coalesce('1.123456789'::varchar, 0::float)")
+    assert cur.fetchall() == [(2.123456789, 1.123456789)]
+
+
+def test_coalesce_non_numeric_varchar_and_number(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(ProgrammingError):
+        cur.execute("select coalesce('a'::varchar, 0)")
+
+
+def test_coalesce_varchars_keeps_text(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select coalesce('05'::varchar, '0'::varchar)")
+    assert cur.fetchall() == [("05",)]

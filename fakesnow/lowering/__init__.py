@@ -18,6 +18,7 @@ from collections.abc import Callable
 
 from sqlglot import Expr, exp
 
+from fakesnow.lowering.coerce import varchar_operands_to_number
 from fakesnow.lowering.expand import (
     alter_table_add_multiple_columns,
     create_clone,
@@ -102,6 +103,10 @@ _PASS2_CORE: DispatchTable = {
     exp.DateTrunc: date_trunc_date,
     exp.TimestampTrunc: date_trunc_date,
     exp.Select: alias_in_join,
+    **dict.fromkeys(
+        (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod, exp.Coalesce),
+        varchar_operands_to_number,
+    ),
 }
 
 
@@ -133,4 +138,5 @@ __all__ = [
     "to_timestamp",
     "trim_cast_varchar",
     "upper_case_unquoted_identifiers",
+    "varchar_operands_to_number",
 ]
