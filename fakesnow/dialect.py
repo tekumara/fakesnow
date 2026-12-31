@@ -482,12 +482,7 @@ class FakesnowDuckDB(DuckDB):
                 and expression.this.this.upper() == "NEXTVAL"
                 and expression.table
             ):
-                table_ident = expression.args.get("table")
-                seq_name = (
-                    encode_ident(expression.table)
-                    if isinstance(table_ident, exp.Identifier) and table_ident.quoted
-                    else expression.table
-                )
+                seq_name = ".".join(self.sql(part) for part in expression.parts[:-1])
                 sql = self.func("NEXTVAL", exp.Literal.string(seq_name))
                 return f"{sql} AS NEXTVAL" if isinstance(expression.parent, exp.Select) else sql
             return super().column_sql(expression)

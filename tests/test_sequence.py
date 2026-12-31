@@ -56,3 +56,20 @@ def test_sequence_with_increment(dcur: snowflake.connector.cursor.SnowflakeCurso
     dcur.execute("CREATE OR REPLACE SEQUENCE seq_5 START = 10 INCREMENT = 5")
     dcur.execute("SELECT seq_5.nextval a, seq_5.nextval b, seq_5.nextval c, seq_5.nextval d")
     assert dcur.fetchall() == [{"A": 10, "B": 15, "C": 20, "D": 25}]
+
+
+def test_sequence_qualified_nextval(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create sequence seq_01 start with 1")
+    cur.execute("create schema other")
+    cur.execute("create sequence other.seq_01 start with 100")
+    cur.execute("use schema schema1")
+    cur.execute("select other.seq_01.nextval, db1.other.seq_01.nextval")
+    assert cur.fetchall() == [(100, 101)]
+
+
+def test_sequence_quoted_qualified_nextval(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute('create schema "my schema"')
+    cur.execute('create sequence "my schema"."seq 01"')
+    cur.execute("use schema schema1")
+    cur.execute('select "my schema"."seq 01".nextval')
+    assert cur.fetchall() == [(1,)]
