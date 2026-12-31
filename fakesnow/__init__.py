@@ -111,7 +111,11 @@ def server(
 
     import uvicorn
 
-    import fakesnow.server
+    # Importing a submodule binds it as an attribute of its package, so importing fakesnow.server
+    # replaces this function of the same name. Put the function back, so it can be called again.
+    this = globals()["server"]
+    create_app = importlib.import_module("fakesnow.server").create_app
+    globals()["server"] = this
 
     # find an unused TCP port between 1024-65535
     if not port:
@@ -120,15 +124,15 @@ def server(
             port = sock.getsockname()[1]
 
     assert port
-    app = fakesnow.server.create_app()
-    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
-    thread = threading.Thread(target=server.run, name="fakesnow server", daemon=True)
+    app = create_app()
+    uvicorn_server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="info"))
+    thread = threading.Thread(target=uvicorn_server.run, name="fakesnow server", daemon=True)
     thread.start()
 
-    while thread.is_alive() and not server.started:
+    while thread.is_alive() and not uvicorn_server.started:
         sleep(0.1)
 
-    if not server.started:
+    if not uvicorn_server.started:
         app.state.cleanup()
         raise RuntimeError("Failed to start server")
 
@@ -146,6 +150,6 @@ def server(
             network_timeout=1,
         )
     finally:
-        server.should_exit = True
+        uvicorn_server.should_exit = True
         # wait for server thread to end
         thread.join()

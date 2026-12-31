@@ -163,6 +163,41 @@ Additional parameters that may be helpful:
 - Session parameter `CLIENT_OUT_OF_BAND_TELEMETRY_ENABLED` set to `false`
 - Network timeout set to 1 second (since retries aren't needed in testing)
 
+#### Key-pair authentication
+
+Unlike password logins, [key-pair authentication](https://docs.snowflake.com/en/user-guide/key-pair-auth)
+is checked: the client's JWT must be signed by the private key paired with a public key registered
+for that user, so a test can assert that an invalid key pair is rejected. Register a key the same
+way as on Snowflake, with the PEM delimiters removed and the lines joined:
+
+```sql
+CREATE USER my_user;
+ALTER USER my_user ADD KEY PAIR my_key PUBLIC_KEY='MIIBIjANBgkqh...';
+```
+
+`ROLE_RESTRICTION`, `DAYS_TO_EXPIRY` and `COMMENT` are accepted, and an expired key pair can't
+authenticate. `SHOW USER KEY PAIRS FOR USER my_user` lists a user's key pairs with their
+fingerprints, and `ALTER USER my_user REMOVE KEY PAIR my_key` unregisters one. A user's key pairs
+go with it when it is dropped or replaced.
+
+The legacy properties work too:
+
+```sql
+ALTER USER my_user SET RSA_PUBLIC_KEY='MIIBIjANBgkqh...';
+```
+
+`RSA_PUBLIC_KEY_2` is supported as well, so both keys authenticate during a rotation, and
+`DESC USER my_user` reports `RSA_PUBLIC_KEY_FP` to verify a key was registered. A user with no
+registered public key cannot log in with a key pair. Note that users live in the server's
+database, so a client registering a key must not be using an isolated database
+(`FAKESNOW_DB_PATH` set to `:isolated:`).
+
+Not supported: `MODIFY KEY PAIR` and `ROTATE KEY PAIR` (both raise), the 10 key pairs per user
+limit, and `ROLE_RESTRICTION` is recorded but not enforced, because fakesnow has no privilege
+model. fakesnow has no session user either, so the user must be named: `SHOW USER KEY PAIRS`
+needs its `FOR USER` clause, and the key pair commands need the user name they allow to be
+omitted.
+
 #### Snowflake SQL API v2
 
 The server also supports the Snowflake SQL API v2 for single statements. Requests require a `Bearer` header, but Fakesnow does not validate the token. Example:
@@ -310,6 +345,7 @@ Fully supported:
 - Pandas integration including [write_pandas(..)](https://docs.snowflake.com/en/user-guide/python-connector-api#write_pandas)
 - Result batch retrieval via [get_result_batches()](https://docs.snowflake.com/en/user-guide/python-connector-api#get_result_batches)
 - HTTP server for non-Python connectors
+- [Key-pair authentication](https://docs.snowflake.com/en/user-guide/key-pair-auth) against the HTTP server
 
 Partially supported:
 

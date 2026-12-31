@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 import duckdb
 import pyarrow as pa
 import snowflake.connector.errors
+from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 from sqlglot.errors import ParseError, TokenError
 
@@ -30,7 +31,6 @@ from fakesnow.planner import (
     CreateDatabasePlan,
     CreateFileFormatPlan,
     CreateStagePlan,
-    CreateUserPlan,
     ListStagePlan,
     NopPlan,
     Plan,
@@ -44,6 +44,7 @@ from fakesnow.planner import (
     TxPlan,
     UnsetVariablePlan,
     UseDatabasePlan,
+    UserDdlPlan,
     UseSchemaPlan,
     merge_operations,
     plan_statement,
@@ -108,6 +109,11 @@ class FakeSnow:
         self.results_cache: dict[str, QueryResult] = {}
         self.storage = StageStorage()
         self._backend = DuckDBInstance(init_sql=(global_init_sql(),))
+
+    @property
+    def duck_conn(self) -> DuckDBPyConnection:
+        """The root connection holding the global tables, for account-level reads like key-pair login."""
+        return self._backend.conn
 
     def open_session(
         self,
@@ -578,10 +584,8 @@ class Session:
                 )
                 return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 
-            case CreateUserPlan(name=name):
-                self._commit_if_active()
-                msg = self.catalog.create_user(name)
-                return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
+            case UserDdlPlan(expression=user_expr, is_ddl=user_is_ddl):
+                return self._execute_user_ddl(user_expr, is_ddl=user_is_ddl)
 
             case ListStagePlan():
                 storage_name = self.catalog.resolve_stage_storage(plan.database, plan.schema, plan.stage_name)
@@ -641,6 +645,21 @@ class Session:
             self._duck.attach_database(logical_db, db_path=self.db_path)
         self.catalog.init_database(self._duck, logical_db)
         return self._cache(QueryResult.status(f"Database {logical_db} successfully created."))
+
+    def _execute_user_ddl(self, expression: Expr, *, is_ddl: bool) -> QueryResult:
+        # Committed before the statement is resolved, because resolving it writes to the global
+        # tables, and duckdb allows a transaction to write to only one attached database.
+        if is_ddl:
+            self._commit_if_active()
+
+        result = self.catalog.plan_user_ddl(expression)
+        if result.status is None:
+            assert result.sql is not None
+            return self._cache_table(self._duck.execute_relation(result.sql), StatementType.UNKNOWN)
+
+        if result.sql is not None:
+            self._duck.raw.execute(result.sql)
+        return self._cache(QueryResult.status(result.status, statement_type=StatementType.DDL))
 
     def _execute_show(self, show_expr: Expr, params: list[Any] | dict[Any, Any] | None = None) -> QueryResult:
         query = self.catalog.build_show_query(show_expr, self._database, self._schema, params)

@@ -8,6 +8,8 @@ classifiers = ["License :: OSI Approved :: MIT License"]
 keywords = ["snowflake", "snowflakedb", "emulator", "fake", "local", "mock", "testing"]
 requires-python = ">=3.11"
 dependencies = [
+    # used to verify key-pair authentication, also a snowflake-connector-python dependency
+    "cryptography",
     "duckdb~=2.0.1",
     "pyarrow",
     "snowflake-connector-python",
