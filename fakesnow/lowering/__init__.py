@@ -27,6 +27,7 @@ from fakesnow.lowering.expand import (
 )
 from fakesnow.lowering.names import (
     alias_in_join,
+    information_schema_column,
     information_schema_fs,
     upper_case_unquoted_identifiers,
 )
@@ -82,6 +83,7 @@ _PASS1_BASE: DispatchTable = {
     exp.Create: create_clone,
     exp.Trim: trim_cast_varchar,
     exp.Anonymous: to_date,
+    exp.Column: information_schema_column,
     exp.Select: alias_date_trunc_projections,
 }
 
@@ -125,6 +127,7 @@ __all__ = [
     "expand_create_table_as",
     "expand_statements",
     "indices_to_json_extract",
+    "information_schema_column",
     "information_schema_fs",
     "json_extract_cased_as_varchar",
     "json_extract_cast_as_varchar",

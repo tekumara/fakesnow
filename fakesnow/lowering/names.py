@@ -29,8 +29,23 @@ def information_schema_fs(expression: Expr, current_schema: str | None = None) -
         and (expression.db == "INFORMATION_SCHEMA" or (not expression.db and current_schema == "INFORMATION_SCHEMA"))
         and expression.name in _INFO_SCHEMA_VIEWS
     ):
+        if not expression.alias and isinstance(expression.parent, (exp.From, exp.Join)):
+            # Keep the view's own name in scope, so columns can still be qualified with it.
+            expression.set("alias", exp.TableAlias(this=exp.to_identifier(expression.name)))
         expression.set("this", exp.Identifier(this=f"_FS_{expression.name}", quoted=False))
         expression.set("db", exp.Identifier(this="_FS_INFORMATION_SCHEMA", quoted=False))
+    return expression
+
+
+def information_schema_column(expression: Expr) -> Expr:
+    """Strip the schema from INFORMATION_SCHEMA.<view>.<column>, leaving the alias set by information_schema_fs."""
+    if (
+        isinstance(expression, exp.Column)
+        and expression.db == "INFORMATION_SCHEMA"
+        and expression.table in _INFO_SCHEMA_VIEWS
+    ):
+        expression.set("catalog", None)
+        expression.set("db", None)
     return expression
 
 

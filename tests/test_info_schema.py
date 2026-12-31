@@ -562,3 +562,32 @@ def test_type_column_is_not_null(
         data_types = [dt for (_, dt, *_) in result]
         nulls = [dt for dt in data_types if "NULL" in dt]
         assert not nulls
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "table_name",
+        "columns.table_name",
+        "information_schema.columns.table_name",
+        "db1.information_schema.columns.table_name",
+    ],
+)
+def test_info_schema_qualified_column(cur: snowflake.connector.cursor.SnowflakeCursor, column: str):
+    cur.execute("create table example (id int)")
+    cur.execute(f"select {column} from db1.information_schema.columns where {column} = 'EXAMPLE'")
+    assert cur.fetchall() == [("EXAMPLE",)]
+
+
+def test_info_schema_qualified_columns_in_join(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (id int)")
+    cur.execute(
+        """
+        select information_schema.tables.table_type, information_schema.columns.column_name
+        from information_schema.tables
+        join information_schema.columns
+            on information_schema.tables.table_name = information_schema.columns.table_name
+        where information_schema.tables.table_name = 'EXAMPLE'
+        """
+    )
+    assert cur.fetchall() == [("BASE TABLE", "ID")]

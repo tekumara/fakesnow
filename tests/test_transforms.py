@@ -278,23 +278,23 @@ def test_integer_precision() -> None:
 def test_information_schema_fs() -> None:
     assert (
         sqlglot.parse_one("SELECT * FROM INFORMATION_SCHEMA.COLUMNS").transform(information_schema_fs).sql()
-        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_COLUMNS"
+        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_COLUMNS AS COLUMNS"
     )
     assert (
         sqlglot.parse_one("SELECT * FROM INFORMATION_SCHEMA.TABLES").transform(information_schema_fs).sql()
-        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_TABLES"
+        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_TABLES AS TABLES"
     )
     assert (
         sqlglot.parse_one("SELECT * FROM INFORMATION_SCHEMA.VIEWS").transform(information_schema_fs).sql()
-        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_VIEWS"
+        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_VIEWS AS VIEWS"
     )
     assert (
         sqlglot.parse_one("SELECT * FROM INFORMATION_SCHEMA.SCHEMATA").transform(information_schema_fs).sql()
-        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_SCHEMATA"
+        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_SCHEMATA AS SCHEMATA"
     )
     assert (
         sqlglot.parse_one("SELECT * FROM INFORMATION_SCHEMA.LOAD_HISTORY").transform(information_schema_fs).sql()
-        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_LOAD_HISTORY"
+        == "SELECT * FROM _FS_INFORMATION_SCHEMA._FS_LOAD_HISTORY AS LOAD_HISTORY"
     )
 
 
