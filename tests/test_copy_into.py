@@ -1,6 +1,7 @@
 # ruff: noqa: E501
 from __future__ import annotations
 
+import gzip
 import os
 import re
 import tempfile
@@ -9,27 +10,21 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
-from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
 import snowflake.connector.cursor
-import sqlglot
 from dirty_equals import IsNow
 from mypy_boto3_s3 import S3Client
 from sqlglot import exp
 
 import fakesnow
-from fakesnow import backend
-from fakesnow.copy_into import CopyParams, ReadCSV, _from_source, _params, _source_urls, _strip_json_extract
-from fakesnow.params import ParamBinder
 from fakesnow.storage import StageStorage
 from tests.utils import dindent
 
 
 class Case(NamedTuple):
     sql: str
-    expected_inserts: list[str]
     data: str | bytes
     expected_rows_loaded: int
     expected_data: list[dict[str, int | None]]
@@ -45,9 +40,6 @@ cases = [
             FILES=('foo.csv')
             FILE_FORMAT = (TYPE = 'CSV')
             """,
-            expected_inserts=[
-                "INSERT INTO TABLE1 SELECT * FROM READ_CSV('s3://{bucket}/foo.csv', header = FALSE, quote = '', nullstr = ['', '\\N'])"
-            ],
             data="1,2\n3,4",
             expected_rows_loaded=2,
             expected_data=[{"A": 1, "B": 2}, {"A": 3, "B": 4}],
@@ -63,9 +55,6 @@ cases = [
             FILES=('foo.csv')
             FILE_FORMAT = (TYPE = 'CSV')
             """,
-            expected_inserts=[
-                "INSERT INTO SCHEMA1.TABLE1 (B) SELECT column0 FROM READ_CSV('s3://{bucket}/foo.csv', header = FALSE, quote = '', nullstr = ['', '\\N'])"
-            ],
             data="1,2\n",
             expected_rows_loaded=1,
             expected_data=[{"A": None, "B": 1}],
@@ -81,9 +70,6 @@ cases = [
             FILES=('foo.csv')
             FILE_FORMAT = (TYPE = 'CSV' SKIP_HEADER = 1)
             """,
-            expected_inserts=[
-                "INSERT INTO TABLE1 (A, B) SELECT column0, column1 FROM READ_CSV('s3://{bucket}/foo.csv', header = FALSE, skip = 1, quote = '', nullstr = ['', '\\N'])"
-            ],
             data="a,b\n1,2\n",
             expected_rows_loaded=1,
             expected_data=[{"A": 1, "B": 2}],
@@ -97,9 +83,6 @@ cases = [
             FROM 's3://{bucket}/'
             FILES=('foo.csv')
             """,
-            expected_inserts=[
-                "INSERT INTO TABLE1 SELECT * FROM READ_CSV('s3://{bucket}/foo.csv', header = FALSE, quote = '', nullstr = ['', '\\N'])"
-            ],
             data="1,2\n",
             expected_rows_loaded=1,
             expected_data=[{"A": 1, "B": 2}],
@@ -115,9 +98,6 @@ cases = [
             FILES=('foo.csv')
             FILE_FORMAT = (TYPE = 'CSV' FIELD_DELIMITER = '|')
             """,
-            expected_inserts=[
-                "INSERT INTO TABLE1 (A, B) SELECT column0, column1 FROM READ_CSV('s3://{bucket}/foo.csv', header = FALSE, quote = '', sep = '|', nullstr = ['', '\\N'])"
-            ],
             data="1|2\n",
             expected_rows_loaded=1,
             expected_data=[{"A": 1, "B": 2}],
@@ -133,9 +113,6 @@ cases = [
             FILES=('foo.parquet')
             FILE_FORMAT = (TYPE = 'PARQUET')
             """,
-            expected_inserts=[
-                "INSERT INTO TABLE1 SELECT CAST(B AS DECIMAL(38, 0)), CAST(A AS DECIMAL(38, 0)) FROM READ_PARQUET('s3://{bucket}/foo.parquet')"
-            ],
             data=pd.DataFrame({"A": [1, 2], "B": [11, 12]}).to_parquet(),
             expected_rows_loaded=2,
             # columns are swapped to test the order of the select
@@ -147,10 +124,7 @@ cases = [
 
 
 @pytest.mark.parametrize("case", cases)
-@patch("fakesnow.copy_into.backend.log_sql", side_effect=backend.log_sql)
-def test_copy(
-    mock_log_sql: MagicMock, case: Case, dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client
-) -> None:
+def test_copy(case: Case, dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client) -> None:
     create_table(dcur)
     match = re.search(r"FILES=\('([^']+)'\)", case.sql)
     assert match
@@ -160,7 +134,6 @@ def test_copy(
         dcur.execute(case.stage.format(bucket=bucket))
     dcur.execute(case.sql.format(bucket=bucket))
 
-    assert captured_inserts(mock_log_sql) == [i.format(bucket=bucket) for i in case.expected_inserts]
     assert dcur.fetchall() == [
         {
             "file": f"s3://{bucket}/{key}",
@@ -837,10 +810,7 @@ def test_copy_default_quotes_are_literal(dcur: snowflake.connector.cursor.DictCu
         assert dcur.fetchall() == [{"VALUE": '"hello"', "ID": 1}, {"VALUE": "plain", "ID": 2}]
 
 
-@patch("fakesnow.copy_into.backend.log_sql", side_effect=backend.log_sql)
-def test_copy_two_files(
-    mock_log_sql: MagicMock, dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client
-) -> None:
+def test_copy_two_files(dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client) -> None:
     create_table(dcur)
     bucket = str(uuid.uuid4())
     upload_file(s3_client, "1,2\n3,4", bucket=bucket, key="foo.csv")
@@ -853,13 +823,6 @@ def test_copy_two_files(
     """
 
     dcur.execute(sql.format(bucket=bucket))
-
-    excepted_inserts = [
-        f"INSERT INTO TABLE1 SELECT * FROM READ_CSV('s3://{bucket}/bar.csv', header = FALSE, quote = '', nullstr = ['', '\\N'])",
-        f"INSERT INTO TABLE1 SELECT * FROM READ_CSV('s3://{bucket}/foo.csv', header = FALSE, quote = '', nullstr = ['', '\\N'])",
-    ]
-    assert captured_inserts(mock_log_sql) == excepted_inserts
-    mock_log_sql.reset_mock()
 
     expected_results = [
         {
@@ -906,7 +869,6 @@ def test_copy_two_files(
     """
 
     dcur.execute(sql.format(bucket=bucket))
-    assert captured_inserts(mock_log_sql) == excepted_inserts
     assert dcur.fetchall() == expected_results
 
 
@@ -994,6 +956,17 @@ def test_errors_abort_statement(_fakesnow: None) -> None:
                 FROM @%table1
                 FILES=('foo.csv')
                 ON_ERROR = ABORT_STATEMENT
+                """
+            )
+        assert "091016 (22000)" in str(excinfo.value)
+
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            dcur.execute(
+                """
+                COPY INTO table1
+                FROM @%table1
+                FILES=('foo.csv')
+                ON_ERROR = 'ABORT_STATEMENT'
                 """
             )
         assert "091016 (22000)" in str(excinfo.value)
@@ -1402,60 +1375,22 @@ def test_load_history(dcur: snowflake.connector.cursor.DictCursor, s3_client: S3
     ]
 
 
-def test_param_files_single():
-    expr, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/'
-    files=('file1.csv')
-    """)
-    assert params.files == ["file1.csv"]
-    from_source = _from_source(expr)
-    assert _source_urls(from_source, params.files) == ["s3://mybucket/file1.csv"]
-
-
-def test_param_files_prefix():
-    expr, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/pre'
-    FILES=('file1.csv')
-    """)
-    assert params.files == ["file1.csv"]
-    from_source = _from_source(expr)
-    assert _source_urls(from_source, params.files) == ["s3://mybucket/prefile1.csv"]
-
-
-def test_param_files_prefix_query():
-    expr, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/pre?query=1'
-    FILES=('file1.csv')
-    """)
-    assert params.files == ["file1.csv"]
-    from_source = _from_source(expr)
-    assert _source_urls(from_source, params.files) == ["s3://mybucket/pre?query=1file1.csv"]
-
-
-def test_param_files_host_without_trailing_slash():
-    expr, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket'
-    FILES=('file1.csv')
-    """)
-    assert params.files == ["file1.csv"]
-    from_source = _from_source(expr)
-    assert _source_urls(from_source, params.files) == ["s3://mybucket/file1.csv"]
-
-
-def test_params_files_multiple():
-    expr, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/data/'
-    FILES=('file1.csv', 'file2.csv')
-    """)
-
-    assert params.files == ["file1.csv", "file2.csv"]
-    from_source = _from_source(expr)
-    assert _source_urls(from_source, params.files) == ["s3://mybucket/data/file1.csv", "s3://mybucket/data/file2.csv"]
+@pytest.mark.parametrize(
+    ("source_suffix", "key"),
+    [
+        ("/pre", "prefile1.csv"),
+        ("/pre?query=1", "pre?query=1file1.csv"),
+        ("", "file1.csv"),
+    ],
+    ids=["prefix", "prefix_query", "bare_host"],
+)
+def test_copy_from_url_prefix_variants(
+    dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client, source_suffix: str, key: str
+) -> None:
+    create_table(dcur)
+    bucket = upload_file(s3_client, "1,2\n", key=key)
+    dcur.execute(f"COPY INTO table1 FROM 's3://{bucket}{source_suffix}' FILES=('file1.csv')")
+    assert dcur.execute("SELECT * FROM table1").fetchall() == [{"A": 1, "B": 2}]
 
 
 def test_load_history_is_per_table(dcur: snowflake.connector.cursor.DictCursor, s3_client: S3Client) -> None:
@@ -1641,121 +1576,64 @@ def test_copy_temp_table_load_history_does_not_leak_after_disconnect(_fakesnow: 
         assert cur2.fetchall() == []
 
 
-def test_params_csv_default():
-    # Snowflake defaults are
-    # TYPE='CSV' SKIP_HEADER = 0 FIELD_OPTIONALLY_ENCLOSED_BY = NONE FIELD_DELIMITER = ',' NULL_IF = '\N' COMPRESSION = 'AUTO'
-    _, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/data/'
-    """)
-
-    assert params.file_format == ReadCSV()
-    assert (
-        params.file_format.read_expression("s3://mybucket/data/file1.csv").sql(dialect="duckdb")
-        == "READ_CSV('s3://mybucket/data/file1.csv', header = FALSE, quote = '', nullstr = ['', '\\N'])"
+def test_copy_csv_custom_options(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    path = tmp_path / "custom.csv.gz"
+    path.write_bytes(gzip.compress(b'skip1\nskip2\n"a"|\n"b"|""\n'))
+    dcur.execute("CREATE TABLE custom_csv_target (a VARCHAR, b VARCHAR)")
+    dcur.execute(f"PUT 'file://{path}' @%custom_csv_target AUTO_COMPRESS=FALSE")
+    dcur.execute(
+        "COPY INTO custom_csv_target FROM @%custom_csv_target "
+        "FILE_FORMAT = (TYPE='CSV' SKIP_HEADER=2 FIELD_OPTIONALLY_ENCLOSED_BY='\"' FIELD_DELIMITER='|' "
+        "NULL_IF=('') COMPRESSION='GZIP')"
     )
+    assert dcur.execute("SELECT a, b FROM custom_csv_target ORDER BY a").fetchall() == [
+        {"A": "a", "B": None},
+        {"A": "b", "B": None},
+    ]
 
 
-def test_params_csv_custom():
-    _, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/data/'
-    FILE_FORMAT = (TYPE='CSV' SKIP_HEADER=2 FIELD_OPTIONALLY_ENCLOSED_BY='"' FIELD_DELIMITER='|'
-        NULL_IF=('') COMPRESSION='GZIP')
-    """)
-
-    assert params.file_format == ReadCSV(
-        skip_header=2,
-        quote='"',
-        sep="|",
-        null_if=[""],
-        compression="gzip",
-    )
-    assert (
-        params.file_format.read_expression("s3://mybucket/data/file1.csv").sql(dialect="duckdb")
-        == "READ_CSV('s3://mybucket/data/file1.csv', header = FALSE, skip = 2, quote = '\"', sep = '|', nullstr = [''], compression = 'gzip')"
-    )
+def test_copy_csv_file_format_without_type(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    path = tmp_path / "no_type.csv"
+    path.write_text("a,b\n1,2\n")
+    create_table(dcur)
+    dcur.execute(f"PUT 'file://{path}' @%table1 AUTO_COMPRESS=FALSE")
+    dcur.execute("COPY INTO table1 FROM @%table1 FILE_FORMAT = (SKIP_HEADER = 1)")
+    assert dcur.execute("SELECT * FROM table1").fetchall() == [{"A": 1, "B": 2}]
 
 
-def test_params_csv_file_format_without_type():
-    # a FILE_FORMAT clause with options but no TYPE and no FORMAT_NAME defaults to CSV
-    _, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/data/'
-    FILE_FORMAT = (SKIP_HEADER = 1)
-    """)
-
-    assert params.file_format == ReadCSV(skip_header=1)
+def test_copy_csv_escape_unenclosed_field_none(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    path = tmp_path / "escape_none.csv"
+    path.write_text("1,2\n")
+    create_table(dcur)
+    dcur.execute(f"PUT 'file://{path}' @%table1 AUTO_COMPRESS=FALSE")
+    dcur.execute("COPY INTO table1 FROM @%table1 FILE_FORMAT = (TYPE='CSV' ESCAPE_UNENCLOSED_FIELD='NONE')")
+    assert dcur.execute("SELECT * FROM table1").fetchall() == [{"A": 1, "B": 2}]
 
 
-def test_params_csv_escape_unenclosed_field_none():
-    # duckdb does not escape unenclosed fields, so NONE is only valid value
-    _, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/data/'
-    FILE_FORMAT = (TYPE='CSV' ESCAPE_UNENCLOSED_FIELD='NONE')
-    """)
-
-    assert params.file_format == ReadCSV()
-
-
-def test_params_csv_null_if_multiple():
-    _, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/data/'
-    FILE_FORMAT = (TYPE='CSV' NULL_IF=('NULL', 'null'))
-    """)
-
-    # Snowflake's default EMPTY_FIELD_AS_NULL is TRUE, so null_if contains "" in addition to specified values
-    assert params.file_format == ReadCSV(null_if=["", "NULL", "null"])
+def test_copy_csv_null_if_multiple(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    path = tmp_path / "nulls.csv"
+    path.write_text("1,\n2,NULL\n3,null\n4,keep\n")
+    dcur.execute("CREATE TABLE null_if_multi (id INT, val VARCHAR)")
+    dcur.execute(f"PUT 'file://{path}' @%null_if_multi AUTO_COMPRESS=FALSE")
+    dcur.execute("COPY INTO null_if_multi FROM @%null_if_multi FILE_FORMAT = (TYPE='CSV' NULL_IF=('NULL', 'null'))")
+    assert dcur.execute("SELECT id, val FROM null_if_multi ORDER BY id").fetchall() == [
+        {"ID": 1, "VAL": None},
+        {"ID": 2, "VAL": None},
+        {"ID": 3, "VAL": None},
+        {"ID": 4, "VAL": "keep"},
+    ]
 
 
-def test_params_csv_empty_field_as_null_false():
-    _, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/data/'
-    FILE_FORMAT = (TYPE='CSV' EMPTY_FIELD_AS_NULL=FALSE)
-    """)
-
-    assert params.file_format == ReadCSV(null_if=["\\N"])
-
-
-def test_params_on_error_quoted():
-    _, params = parse("""
-    COPY INTO table1
-    FROM 's3://mybucket/data/'
-    ON_ERROR = 'ABORT_STATEMENT'
-    """)
-
-    assert params.on_error == "ABORT_STATEMENT"
-
-
-def test__strip_json_extract():
-    sql = 'SELECT $1:"A"::integer, $1:"B"::integer FROM @stage1'
-
-    assert (
-        sqlglot.parse_one(
-            sql,
-            read="snowflake",
-        )
-        .transform(_strip_json_extract)
-        .sql()
-        # TODO: quoted????
-        == "SELECT CAST(A AS INT), CAST(B AS INT) FROM @stage1"
-    )
-
-    # after all our transforms sql becomes
-    sql = "SELECT CAST((JSON_EXTRACT_PATH_TEXT($1, 'A')) AS BIGINT), CAST((JSON_EXTRACT_PATH_TEXT($1, 'B')) AS BIGINT) FROM @stage1"
-
-    assert (
-        sqlglot.parse_one(
-            sql,
-            read="snowflake",
-        )
-        .transform(_strip_json_extract)
-        .sql()
-        == "SELECT CAST((A) AS BIGINT), CAST((B) AS BIGINT) FROM @stage1"
-    )
+def test_copy_csv_empty_field_as_null_false(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    path = tmp_path / "empty_kept.csv"
+    path.write_text("1,\n2,\\N\n")
+    dcur.execute("CREATE TABLE empty_kept (id INT, val VARCHAR)")
+    dcur.execute(f"PUT 'file://{path}' @%empty_kept AUTO_COMPRESS=FALSE")
+    dcur.execute("COPY INTO empty_kept FROM @%empty_kept FILE_FORMAT = (TYPE='CSV' EMPTY_FIELD_AS_NULL=FALSE)")
+    assert dcur.execute("SELECT id, val FROM empty_kept ORDER BY id").fetchall() == [
+        {"ID": 1, "VAL": ""},
+        {"ID": 2, "VAL": None},
+    ]
 
 
 def test_copy_into_skips_loaded_internal_file_after_db_path_reopen(tmp_path: Path) -> None:
@@ -1862,18 +1740,6 @@ def test_copy_into_out_of_bounds_numbered_bind_errors() -> None:
         assert exc_info.value.sqlstate == "42601"
 
 
-def captured_inserts(mock_log_sql: MagicMock) -> list[str]:
-    """
-    Return the captured SQL inserts from mock_log_sql.
-    """
-    return [
-        call[0][0]
-        for call in mock_log_sql.call_args_list
-        # filter out create stage inserts
-        if call[0][0].startswith("INSERT INTO") and "_fs_stages" not in call[0][0]
-    ]
-
-
 def test_copy_into_transform_honors_time_output_format(
     cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path
 ) -> None:
@@ -1897,10 +1763,3 @@ def upload_file(s3_client: S3Client, data: str | bytes, bucket: str | None = Non
     s3_client.create_bucket(Bucket=bucket)
     s3_client.put_object(Bucket=bucket, Key=key, Body=data)
     return bucket
-
-
-def parse(sql: str) -> tuple[exp.Copy, CopyParams]:
-    expr = sqlglot.parse_one(sql, read="snowflake")
-    assert isinstance(expr, exp.Copy)
-    cparams = _params(expr, ParamBinder(expr, None))
-    return expr, cparams

@@ -11,7 +11,6 @@ import pytz
 from fakesnow.backend import describe_rows_to_columns
 from fakesnow.types import Column, SnowflakeType, TypeKind
 from fakesnow.wire.codec import (
-    timestamp_to_sf_struct,
     to_arrow_ipc,
     to_json_rows,
     to_sf_arrow,
@@ -93,44 +92,6 @@ def test_ipc_multiple_batches() -> None:
 # TODO: cover to_sf
 
 
-def test_timestamp_to_sf_struct():
-    timestamp = datetime.datetime(2013, 4, 5, 1, 2, 3, 123456, tzinfo=pytz.utc)
-    # this is what duckdb returns
-    timestamp_array = pa.array([timestamp], type=pa.timestamp("us", tz="UTC"))
-
-    result = timestamp_to_sf_struct(timestamp_array, include_tz=True)
-
-    assert result == pa.StructArray.from_arrays(
-        arrays=[
-            pa.array([1365123723], type=pa.int64()),
-            pa.array([123456000], type=pa.int32()),
-            pa.array([1440], type=pa.int32()),
-        ],
-        fields=[
-            pa.field("epoch", nullable=False, type=pa.int64()),
-            pa.field("fraction", nullable=False, type=pa.int32()),
-            pa.field("timezone", nullable=False, type=pa.int32()),
-        ],
-    )
-
-    timestamp = datetime.datetime(2013, 4, 5, 1, 2, 3, 123456)
-    # this is what duckdb returns
-    timestamp_array = pa.array([timestamp], type=pa.timestamp("us"))
-
-    result = timestamp_to_sf_struct(timestamp_array, include_tz=False)
-
-    assert result == pa.StructArray.from_arrays(
-        arrays=[
-            pa.array([1365123723], type=pa.int64()),
-            pa.array([123456000], type=pa.int32()),
-        ],
-        fields=[
-            pa.field("epoch", nullable=False, type=pa.int64()),
-            pa.field("fraction", nullable=False, type=pa.int32()),
-        ],
-    )
-
-
 def test_timestamp_to_sf_struct_rounded() -> None:
     # 7843 microseconds = 0.007843 secs = 7843000 nanoseconds
     # but float value 0.007843 x 1_000_000_000 = 7842999.999...
@@ -140,9 +101,14 @@ def test_timestamp_to_sf_struct_rounded() -> None:
     timestamp_array = pa.array([timestamp], type=pa.timestamp("us"))
 
     # This should not raise ArrowInvalid
-    result = timestamp_to_sf_struct(timestamp_array, include_tz=False)
+    sf_table = to_sf_arrow(
+        pa.table({"TS": timestamp_array}),
+        (Column("TS", SnowflakeType(TypeKind.TIMESTAMP_NTZ, precision=0, scale=9)),),
+    )
 
-    assert result[0]["fraction"].as_py() == 7843000
+    row = sf_table.column("TS").to_pylist()[0]
+    assert row is not None
+    assert row["fraction"] == 7843000
 
 
 @pytest.mark.parametrize(

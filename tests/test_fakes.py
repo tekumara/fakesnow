@@ -1121,6 +1121,13 @@ def test_numeric_aggs_variant_numeric_string(dcur: snowflake.connector.cursor.Di
     assert dcur.fetchone() == {"S_VARIANT": 123.0}
 
 
+def test_numeric_agg_window_with_alias(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("CREATE TABLE t_win_agg (k INT, amount VARCHAR)")
+    dcur.execute("INSERT INTO t_win_agg VALUES (1, '10'), (1, '20')")
+    dcur.execute("SELECT SUM(amount) OVER (PARTITION BY k) AS s FROM t_win_agg")
+    assert dcur.fetchall() == [{"S": 30.0}, {"S": 30.0}]
+
+
 def test_insert_overwrite(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("CREATE TABLE example (a INT)")
     dcur.execute("INSERT INTO example VALUES (1), (2)")
