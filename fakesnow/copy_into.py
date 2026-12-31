@@ -53,12 +53,22 @@ def copy_into(
     remaining_params = binder.remaining()
 
     from_source = _from_source(expr)
-    source = (
-        catalog.resolve_stage_url_for_copy(from_source[1:], current_database, current_schema, target, storage)
-        if from_source.startswith("@")
-        else from_source
-    )
-    urls = _source_urls(source, cparams.files) if cparams.files else _source_glob(source, duck_conn, storage)
+    if from_source.startswith("@"):
+        stage_root, subpath = catalog.resolve_stage_url_for_copy(
+            from_source[1:], current_database, current_schema, target, storage
+        )
+        source = f"{stage_root.rstrip('/')}/{subpath}" if subpath else stage_root
+    else:
+        stage_root, subpath = from_source, ""
+        source = from_source
+    if cparams.files:
+        urls = (
+            [storage.resolve_internal_path(stage_root, subpath, file) for file in cparams.files]
+            if storage.is_internal(stage_root)
+            else _source_urls(source, cparams.files)
+        )
+    else:
+        urls = _source_glob(source, duck_conn, storage)
     if not cparams.files and not cparams.force:
         # Without an explicit FILES=(...) list, Snowflake silently omits already-loaded files
         # and reports 0 files processed if none remain.
@@ -95,7 +105,7 @@ def copy_into(
 
     inserts_to_load = _inserts(expr, cparams, urls_to_load, storage, parquet_info)
     if inserts_to_load:
-        catalog.enforce_dml_scale(inserts_to_load, target, params=remaining_params)
+        catalog.enforce_dml_scale(inserts_to_load, target)
     insert_iter = iter(inserts_to_load)
 
     histories: list[LoadHistoryRecord] = []
@@ -161,8 +171,10 @@ def copy_into(
             rows,
             statement_type=StatementType.COPY,
         )
-    except duckdb.HTTPException as e:
-        raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=91016, sqlstate="22000") from None
+    except duckdb.IOException as e:
+        if isinstance(e, duckdb.HTTPException) or "No files found" in str(e):
+            raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=91016, sqlstate="22000") from None
+        raise
     except duckdb.ConversionException as e:
         raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=100038, sqlstate="22018") from None
 
@@ -174,7 +186,7 @@ def _result_file_name(url: str, storage: StageStorage) -> str:
 
 def _params(
     expr: exp.Copy,
-    binder: ParamBinder | None = None,
+    binder: ParamBinder,
     catalog: Catalog | None = None,
     current_database: str | None = None,
     current_schema: str | None = None,
@@ -222,7 +234,6 @@ def _params(
             if isinstance(param.expression, (exp.Var, exp.Literal)):
                 on_error = param.expression.name.upper()
             elif isinstance(param.expression, exp.Placeholder):
-                assert binder is not None
                 on_error = binder.consume(param.expression)
             else:
                 raise NotImplementedError(f"{param.expression.__class__=}")
@@ -255,27 +266,25 @@ def _params(
     )
 
 
-def _bool_option(expr: Expr | None, name: str, binder: ParamBinder | None = None) -> bool:
+def _bool_option(expr: Expr | None, name: str, binder: ParamBinder) -> bool:
     if isinstance(expr, exp.Boolean):
         return bool(expr.this)
-    if isinstance(expr, exp.Literal) and expr.is_string:
-        val: Any = expr.this
-    elif isinstance(expr, exp.Placeholder):
-        assert binder is not None
+    if isinstance(expr, exp.Placeholder):
         val = binder.consume(expr)
-    else:
-        raw = expr.sql(dialect="snowflake") if expr is not None else None
+        if isinstance(val, bool):
+            return val
+        param_type = "fixed" if isinstance(val, int) else "real" if isinstance(val, float) else "text"
         raise snowflake.connector.errors.ProgrammingError(
-            msg=f"SQL compilation error:\nInvalid value '{raw}' for parameter {name}",
-            errno=1008,
+            msg=(
+                f"SQL compilation error:\nCan not convert parameter '{expr.name}' "
+                f"of type [{param_type}] into expected type [boolean]"
+            ),
+            errno=1038,
             sqlstate="22023",
         )
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str) and (upper := val.upper()) in ("TRUE", "FALSE"):
-        return upper == "TRUE"
+    raw = expr.sql(dialect="snowflake") if expr is not None else None
     raise snowflake.connector.errors.ProgrammingError(
-        msg=f"SQL compilation error:\nInvalid value '{val}' for parameter {name}",
+        msg=f"SQL compilation error:\nInvalid value '{raw}' for parameter {name}",
         errno=1008,
         sqlstate="22023",
     )
@@ -360,7 +369,6 @@ def _inserts(
     """Generate INSERT statements for COPY INTO."""
     target = expr.this
     from_ = expr.args["files"][0]
-    by_name = bool(parquet_info and parquet_info.target_columns)
 
     def _select_exprs(url: str) -> list[Expr]:
         if isinstance(from_, exp.Subquery):
@@ -403,7 +411,6 @@ def _inserts(
             expression=exp.Select(expressions=_select_exprs(url)).from_(
                 exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
             ),
-            by_name=by_name,
         )
         for url in urls
     ]

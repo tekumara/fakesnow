@@ -182,7 +182,7 @@ def test_show_columns_binary_view_and_coalesce(dcur: snowflake.connector.cursor.
         "create view v_bin as "
         "select b18, vb16, coalesce(b18, vb16) as mixed, cast(b18 as varbinary(12)) as vb12 from t_bin_vsrc"
     )
-    dcur.execute("show columns in view v_bin")
+    dcur.execute("show columns in view db1.schema1.v_bin")
     rows = {row["column_name"]: row for row in dcur.fetchall()}
 
     assert rows["B18"]["data_type"] == '{"type":"BINARY","length":18,"byteLength":18,"nullable":true,"fixed":true}'

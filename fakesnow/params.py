@@ -45,6 +45,15 @@ def placeholders_sql_order(node: Expr) -> list[exp.Placeholder]:
     return [phs[i] for i in seen] if len(seen) == len(phs) else phs
 
 
+def _validate_key(key: int | str) -> None:
+    if isinstance(key, int) and key < 1:
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=f"SQL compilation error:\nBind variable :{key} not set.",
+            errno=2049,
+            sqlstate="42601",
+        )
+
+
 class ParamBinder:
     """Positional, numbered, and named placeholder resolver in rendered SQL order."""
 
@@ -64,7 +73,6 @@ class ParamBinder:
         for ph in placeholders_sql_order(self._expression):
             if ph.this is not None and ph.name.isascii() and ph.name.isdigit():
                 key: int | str = int(ph.name)
-                next_pos = max(next_pos, key)
             elif ph.this is None:
                 next_pos += 1
                 key = next_pos
@@ -111,12 +119,7 @@ class ParamBinder:
         """Consume and return the bound value for placeholder, raising on invalid or missing binds."""
         self._ensure_indexed()
         key = self._keys[id(placeholder)]
-        if isinstance(key, int) and key < 1:
-            raise snowflake.connector.errors.ProgrammingError(
-                msg="Parser Error: Parameter numbers must be greater than 0",
-                errno=1003,
-                sqlstate="42000",
-            )
+        _validate_key(key)
         self._consumed.add(id(placeholder))
         found, value = self._lookup(key)
         if found:
@@ -128,13 +131,20 @@ class ParamBinder:
         )
 
     def remaining(self) -> list[Any] | dict[Any, Any] | None:
-        if self._params is None:
-            return None
         if not self._consumed:
             phs = list(self._expression.find_all(exp.Placeholder, bfs=False))
+            for ph in phs:
+                if ph.this is not None and ph.name.isascii() and ph.name.isdigit():
+                    _validate_key(int(ph.name))
+            if self._params is None:
+                return None
             if len(phs) <= 1 or not any(ph.this is None for ph in phs):
                 return dict(self._params) if isinstance(self._params, dict) else list(self._params)
+        elif self._params is None:
+            return None
         placeholders = self._ensure_indexed()
+        for _, key in placeholders:
+            _validate_key(key)
         consumed_keys = {self._keys[pid] for pid in self._consumed}
         unconsumed_keys = {key for ph, key in placeholders if id(ph) not in self._consumed}
         drop_keys = consumed_keys - unconsumed_keys

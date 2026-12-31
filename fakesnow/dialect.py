@@ -36,7 +36,6 @@ from fakesnow.temporal import (
     datetrunc_sql,
     floor_spec_for_dtype,
     floor_sql,
-    interval_add_sub_sql,
     timefromparts_sql,
 )
 from fakesnow.types import SERVER_VERSION, StatementType
@@ -479,12 +478,6 @@ class FakesnowDuckDB(DuckDB):
         timefromparts_sql = timefromparts_sql
         datetrunc_sql = datetrunc_sql
         timestamptrunc_sql = datetrunc_sql
-
-        def add_sql(self, expression: exp.Add) -> str:
-            return interval_add_sub_sql(self, expression) or super().add_sql(expression)
-
-        def sub_sql(self, expression: exp.Sub) -> str:
-            return interval_add_sub_sql(self, expression) or super().sub_sql(expression)
 
         def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
             if (

@@ -1,7 +1,7 @@
 """Quarantined workaround for DuckDB 2.0.1 lateral SELECT alias macro overload misbinding.
 
 TODO(https://github.com/duckdb/duckdb/issues/30795): remove this module (and the
-rewrite_known_temporal_call helper / monomorphic macros in fakesnow.temporal) once
+KNOWN_TEMPORAL_TYPES_KEY lowering / monomorphic macros in fakesnow.temporal) once
 DuckDB resolves lateral SELECT alias types before selecting overloaded typed macros.
 """
 
@@ -18,10 +18,9 @@ import fakesnow.plan_types as plan_types
 from fakesnow.backend import ident_logical
 from fakesnow.params import ParamBinder, Params
 from fakesnow.temporal import (
+    KNOWN_TEMPORAL_TYPES_KEY,
     cast_str_to_timestamp,
-    interval_add_sub_parts,
     is_date_widening_dateadd,
-    rewrite_known_temporal_call,
 )
 
 _TEMPORAL_DISPATCH_NODES = (
@@ -30,17 +29,11 @@ _TEMPORAL_DISPATCH_NODES = (
     exp.DateDiff,
     exp.DateTrunc,
     exp.TimestampTrunc,
-    exp.Add,
-    exp.Sub,
 )
 
 
 def _find_temporal_targets(root: Expr) -> list[Expr]:
-    return [
-        node
-        for node in root.find_all(*_TEMPORAL_DISPATCH_NODES)
-        if not isinstance(node, (exp.Add, exp.Sub)) or interval_add_sub_parts(node) is not None
-    ]
+    return list(root.find_all(*_TEMPORAL_DISPATCH_NODES))
 
 
 def _collect_bound_case_types(node: Any, prefix: str, out: dict[str, str]) -> None:  # noqa: ANN401
@@ -82,8 +75,6 @@ def _probe_expr_for_value(val: Any) -> Expr:  # noqa: ANN401
 def _temporal_arg_nodes(node: Expr) -> tuple[Expr, ...]:
     if isinstance(node, exp.DateDiff):
         return (node.this, node.expression)
-    if (parts := interval_add_sub_parts(node)) is not None:
-        return (parts[0],)
     return (node.this,)
 
 
@@ -140,11 +131,6 @@ def _probe_temporal_types(
         tag = node_tags[i]
         if isinstance(node, (exp.DateTrunc, exp.TimestampTrunc)):
             replacement: Expr = plan_types.wrap_sentinel(tag, node.this)
-        elif (parts := interval_add_sub_parts(node)) is not None:
-            arg = parts[0]
-            if i in widened_to_ts:
-                arg = exp.cast(arg, exp.DataType.Type.TIMESTAMP)
-            replacement = plan_types.wrap_sentinel(tag, arg)
         elif isinstance(node, (exp.DateAdd, exp.TimeAdd)):
             arg = cast_str_to_timestamp(node.this)
             if i in widened_to_ts:
@@ -190,8 +176,6 @@ def dispatch_temporal_calls(
     """
     if isinstance(expression, exp.Create) and isinstance(expression.expression, Expr):
         target_root = expression.expression
-    elif isinstance(expression, exp.Describe) and isinstance(expression.this, Expr):
-        target_root = expression.this
     else:
         target_root = expression
     targets = _find_temporal_targets(target_root)
@@ -223,24 +207,12 @@ def dispatch_temporal_calls(
     if widened and len(gated) > 1:
         bound_types = _probe_temporal_types(duck_conn, target_root, params, widened, node_tags)
 
-    for i in reversed(gated):
+    for i in gated:
         node = targets[i]
         tag = node_tags[i]
-        if isinstance(node, exp.DateDiff):
-            new_node = rewrite_known_temporal_call(node, bound_types.get(f"{tag}_a"), bound_types.get(f"{tag}_b"))
-        else:
-            new_node = rewrite_known_temporal_call(node, bound_types.get(tag))
-        if new_node is not None:
-            if node is target_root:
-                target_root = new_node
-            else:
-                node.replace(new_node)
-
-    if target_root is not expression:
-        if isinstance(expression, exp.Create):
-            expression.set("expression", target_root)
-            return expression
-        if isinstance(expression, exp.Describe):
-            expression.set("this", target_root)
-            return expression
-    return target_root
+        node.meta[KNOWN_TEMPORAL_TYPES_KEY] = (
+            (bound_types.get(f"{tag}_a"), bound_types.get(f"{tag}_b"))
+            if isinstance(node, exp.DateDiff)
+            else (bound_types.get(tag), None)
+        )
+    return expression

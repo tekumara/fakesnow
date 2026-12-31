@@ -14,20 +14,19 @@ import snowflake.connector.errors
 from sqlglot import Expr, exp
 from sqlglot.dialects.duckdb import DuckDB
 
-from fakesnow.backend import encode_ident, ident_logical, raw_identifier
+from fakesnow.backend import ident_logical
 from fakesnow.types import DEFAULT_TIME_SCALE, ColumnMeta, TypeKind, duckdb_type_kind
 
 DATEADD_DATE_UNITS = frozenset({"DAY", "WEEK", "MONTH", "QUARTER", "YEAR"})
 NANOSECOND_UNITS = frozenset({"NANOSECOND", "NANOSECONDS", "NS", "NSEC", "NSECS", "NSECOND", "NSECONDS"})
-_TEMPORAL_UNIT_ALIASES: dict[str, str] = {"WEEKS": "WEEK", "WKS": "WEEK"}
+_TEMPORAL_UNIT_ALIASES: dict[str, str] = {"WEEKS": "WEEK"}
 
 TS_FLOOR_TYPES = frozenset({exp.DataType.Type.TIMESTAMP, exp.DataType.Type.TIMESTAMPNTZ, exp.DataType.Type.DATETIME})
 TIMESTAMP_WITH_OFFSET_TYPES = (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ)
 DATETIME_DATA_TYPES = TS_FLOOR_TYPES | {exp.DataType.Type.TIME, *TIMESTAMP_WITH_OFFSET_TYPES}
 
 _DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
-_ASCII_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-_DIRECT_META_KEY = "_fs_direct"
+KNOWN_TEMPORAL_TYPES_KEY = "_fs_known_types"
 
 _KIND_TO_AST_TYPE: dict[TypeKind, exp.DataType.Type] = {
     TypeKind.TIME: exp.DataType.Type.TIME,
@@ -185,6 +184,19 @@ def temporal_unit_name(expression: Expr) -> str:
     if not isinstance(unit, (exp.Var, exp.Literal, exp.RawString)):
         return ""
     raw = unit.name.upper()
+    if raw == "WKS":
+        fn = (
+            "DATE_TRUNC"
+            if isinstance(expression, (exp.DateTrunc, exp.TimestampTrunc))
+            else "DATEDIFF"
+            if isinstance(expression, exp.DateDiff)
+            else "DATEADD"
+        )
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=f"SQL compilation error: ['{unit.name}'] is not a valid date/time component for function {fn}.",
+            errno=2151,
+            sqlstate="22023",
+        )
     return _TEMPORAL_UNIT_ALIASES.get(raw, raw)
 
 
@@ -212,30 +224,6 @@ def round_float_increment(inc: Expr) -> Expr:
     return exp.Anonymous(this="_fs_global.main._fs_round_inc", expressions=[inc.copy()])
 
 
-def interval_add_sub_parts(node: Expr) -> tuple[Expr, Expr, bool] | None:
-    """Return (target, interval_expr, is_sub) for an Add/Sub expression with an Interval operand, or None."""
-    if isinstance(node, exp.Add):
-        if isinstance(node.expression, exp.Interval):
-            return node.this, node.expression, False
-        if isinstance(node.this, exp.Interval):
-            return node.expression, node.this, False
-    elif isinstance(node, exp.Sub) and isinstance(node.expression, exp.Interval):
-        return node.this, node.expression, True
-    return None
-
-
-def _signed_interval(iv: Expr, *, is_sub: bool) -> Expr:
-    return exp.Neg(this=exp.Paren(this=iv.copy())) if is_sub else iv.copy()
-
-
-def interval_add_sub_sql(gen: DuckDB.Generator, expression: exp.Add | exp.Sub) -> str | None:
-    """Route infix +/- INTERVAL through _fs_date_add so TIME_NS works alongside DATE/TIMESTAMP."""
-    if expression.meta.get(_DIRECT_META_KEY) or (parts := interval_add_sub_parts(expression)) is None:
-        return None
-    target, iv, is_sub = parts
-    return gen.func("_fs_global.main._fs_date_add", target, _signed_interval(iv, is_sub=is_sub))
-
-
 def _maybe_paren(sql: str, expression: Expr) -> str:
     if not expression.same_parent and isinstance(expression.parent, (exp.Binary, exp.Unary)):
         return f"({sql})"
@@ -244,36 +232,46 @@ def _maybe_paren(sql: str, expression: Expr) -> str:
 
 def dateadd_sql(gen: DuckDB.Generator, expression: exp.DateAdd | exp.TimeAdd) -> str:
     unit_name = temporal_unit_name(expression)
-    target = cast_str_to_timestamp(expression.this)
-    direct = bool(expression.meta.get(_DIRECT_META_KEY))
+    known: tuple[str | None, str | None] | None = expression.meta.get(KNOWN_TEMPORAL_TYPES_KEY)
+    left_type = known[0] if known else None
+    if known and (isinstance(expression.this, exp.Null) or left_type == "NULL"):
+        return "NULL"
+    target = (
+        exp.cast(expression.this, exp.DataType.Type.TIMESTAMP)
+        if left_type == "VARCHAR"
+        else cast_str_to_timestamp(expression.this)
+    )
     inc = round_float_increment(expression.expression)
+    is_time = left_type == "TIME_NS"
     if unit_name in NANOSECOND_UNITS:
-        if direct:
+        if known and not is_time:
             return _maybe_paren(
                 f"{gen.sql(target)} + TO_MICROSECONDS(CAST({gen.sql(inc)} AS BIGINT) // 1000)",
                 expression,
             )
-        return gen.func("_fs_global.main._fs_date_add_ns", target, inc)
+        fn = "_fs_global.main._fs_time_add_ns" if is_time else "_fs_global.main._fs_date_add_ns"
+        return gen.func(fn, target, inc)
     interval = (
         inc
         if isinstance(inc, exp.Interval)
         else exp.Interval(this=inc, unit=exp.var(unit_name) if unit_name else expression.args.get("unit"))
     )
+    direct = bool(known and (not is_time or unit_name in DATEADD_DATE_UNITS))
     if direct or (
         isinstance(target, exp.Cast)
         and target.to.this in (exp.DataType.Type.DATE, exp.DataType.Type.TIMESTAMP)
         and isinstance(expression, exp.DateAdd)
     ):
         sql = f"{gen.sql(target)} + {gen.sql(interval)}"
-        if (
-            unit_name in DATEADD_DATE_UNITS
-            and isinstance(target, exp.Cast)
-            and target.to.this == exp.DataType.Type.DATE
+        if unit_name in DATEADD_DATE_UNITS and (
+            left_type == "DATE" or (isinstance(target, exp.Cast) and target.to.this == exp.DataType.Type.DATE)
         ):
             return f"CAST({sql} AS DATE)"
         return _maybe_paren(sql, expression)
     fn = (
-        "_fs_global.main._fs_date_add_d"
+        "_fs_global.main._fs_time_add"
+        if is_time
+        else "_fs_global.main._fs_date_add_d"
         if unit_name in DATEADD_DATE_UNITS and not isinstance(target, exp.Null)
         else "_fs_global.main._fs_date_add"
     )
@@ -283,11 +281,23 @@ def dateadd_sql(gen: DuckDB.Generator, expression: exp.DateAdd | exp.TimeAdd) ->
 def datediff_sql(gen: DuckDB.Generator, expression: exp.DateDiff) -> str:
     this, expr = cast_str_to_timestamp(expression.this), cast_str_to_timestamp(expression.expression)
     unit_name = temporal_unit_name(expression)
-    direct = bool(expression.meta.get(_DIRECT_META_KEY)) or unit_name in DATEADD_DATE_UNITS
+    known: tuple[str | None, str | None] | None = expression.meta.get(KNOWN_TEMPORAL_TYPES_KEY)
+    is_time_diff = (
+        known is not None
+        and unit_name not in DATEADD_DATE_UNITS
+        and "TIME_NS" in known
+        and set(known) <= {"TIME_NS", "TIME", "NULL"}
+    )
+    direct = (known is not None and not is_time_diff) or unit_name in DATEADD_DATE_UNITS
     if unit_name in NANOSECOND_UNITS:
+        if is_time_diff:
+            return gen.func("_fs_global.main._fs_time_diff_ns", expr, this)
         if direct:
             return _maybe_paren(f"DATE_DIFF('microsecond', {gen.sql(expr)}, {gen.sql(this)}) * 1000", expression)
         return gen.func("_fs_global.main._fs_date_diff_ns", expr, this)
+    if is_time_diff:
+        unit_arg: Expr = exp.Literal.string(unit_name) if unit_name else expression.args["unit"]
+        return gen.func("_fs_global.main._fs_time_diff", unit_arg, expr, this)
     raw_unit = expression.args.get("unit")
     needs_unit = bool(unit_name) and not (isinstance(raw_unit, exp.Var) and raw_unit.name.upper() == unit_name)
     if this is not expression.this or expr is not expression.expression or needs_unit:
@@ -303,11 +313,17 @@ def datediff_sql(gen: DuckDB.Generator, expression: exp.DateDiff) -> str:
 
 
 def datetrunc_sql(gen: DuckDB.Generator, expression: exp.DateTrunc | exp.TimestampTrunc) -> str:
-    if isinstance(expression.this, exp.Null):
-        return gen.sql(expression.this)
+    known: tuple[str | None, str | None] | None = expression.meta.get(KNOWN_TEMPORAL_TYPES_KEY)
+    left_type = known[0] if known else None
+    if isinstance(expression.this, exp.Null) or left_type == "NULL":
+        return "NULL"
     unit_name = temporal_unit_name(expression)
     unit_arg: Expr = exp.Literal.string(unit_name) if unit_name else expression.args["unit"]
-    return gen.func("_fs_global.main._fs_date_trunc", unit_arg, expression.this)
+    if known is not None:
+        fn = "_fs_global.main._fs_date_trunc_date" if left_type == "DATE" else "date_trunc"
+    else:
+        fn = "_fs_global.main._fs_date_trunc"
+    return gen.func(fn, unit_arg, expression.this)
 
 
 def timefromparts_sql(gen: DuckDB.Generator, expression: exp.TimeFromParts) -> str:
@@ -325,95 +341,10 @@ def timefromparts_sql(gen: DuckDB.Generator, expression: exp.TimeFromParts) -> s
 
 
 def is_date_widening_dateadd(node: Expr, target_type: str | None) -> bool:
-    """Return True if a DATEADD/TIMEADD or +/- INTERVAL widens a DATE operand to TIMESTAMP."""
+    """Return True if a DATEADD/TIMEADD widens a DATE operand to TIMESTAMP."""
     if target_type != "DATE":
         return False
-    if interval_add_sub_parts(node) is not None:
-        return True
     return isinstance(node, (exp.DateAdd, exp.TimeAdd)) and temporal_unit_name(node) not in DATEADD_DATE_UNITS
-
-
-def rewrite_known_temporal_call(
-    node: Expr,
-    left_type: str | None,
-    right_type: str | None = None,
-) -> Expr | None:
-    """Rewrite a temporal call with statically known DuckDB operand type(s) to avoid overloaded macros."""
-    unit_name = temporal_unit_name(node)
-    if isinstance(node, (exp.DateTrunc, exp.TimestampTrunc)):
-        arg = node.this
-        unit_arg: Expr = exp.Literal.string(unit_name) if unit_name else node.args["unit"]
-        if isinstance(arg, exp.Null) or left_type == "NULL":
-            return exp.Null()
-        if left_type == "DATE":
-            return exp.Anonymous(this="_fs_global.main._fs_date_trunc_date", expressions=[unit_arg, arg])
-        return exp.Anonymous(this="date_trunc", expressions=[unit_arg, arg])
-
-    if isinstance(node, (exp.DateAdd, exp.TimeAdd)):
-        if isinstance(node.this, exp.Null) or left_type == "NULL":
-            return exp.Null()
-        if left_type == "TIME_NS":
-            if unit_name in DATEADD_DATE_UNITS:
-                node.meta[_DIRECT_META_KEY] = True
-                return None
-            if unit_name in NANOSECOND_UNITS:
-                return exp.Anonymous(
-                    this="_fs_global.main._fs_time_add_ns",
-                    expressions=[node.this, round_float_increment(node.expression)],
-                )
-            return exp.Anonymous(
-                this="_fs_global.main._fs_time_add",
-                expressions=[
-                    node.this,
-                    exp.Interval(
-                        this=round_float_increment(node.expression),
-                        unit=exp.var(unit_name) if unit_name else node.args.get("unit"),
-                    ),
-                ],
-            )
-        if (
-            left_type == "DATE"
-            and unit_name in DATEADD_DATE_UNITS
-            and not (isinstance(node.this, exp.Cast) and node.this.to.this == exp.DataType.Type.DATE)
-        ):
-            inner = node.copy()
-            inner.meta[_DIRECT_META_KEY] = True
-            return exp.Cast(
-                this=inner,
-                to=exp.DataType(this=exp.DataType.Type.DATE, nested=False, prefix=False),
-            )
-        node.meta[_DIRECT_META_KEY] = True
-        return None
-
-    if isinstance(node, exp.DateDiff):
-        if (
-            unit_name not in DATEADD_DATE_UNITS
-            and "TIME_NS" in (left_type, right_type)
-            and {left_type, right_type} <= {"TIME_NS", "TIME", "NULL"}
-        ):
-            lhs, rhs = cast_str_to_timestamp(node.expression), cast_str_to_timestamp(node.this)
-            if unit_name in NANOSECOND_UNITS:
-                return exp.Anonymous(this="_fs_global.main._fs_time_diff_ns", expressions=[lhs, rhs])
-            return exp.Anonymous(
-                this="_fs_global.main._fs_time_diff",
-                expressions=[exp.Literal.string(unit_name) if unit_name else node.args["unit"], lhs, rhs],
-            )
-        node.meta[_DIRECT_META_KEY] = True
-        return None
-
-    if (parts := interval_add_sub_parts(node)) is not None:
-        target, iv, is_sub = parts
-        if isinstance(target, exp.Null) or left_type == "NULL":
-            return exp.Null()
-        if left_type == "TIME_NS":
-            return exp.Anonymous(
-                this="_fs_global.main._fs_time_add",
-                expressions=[target, _signed_interval(iv, is_sub=is_sub)],
-            )
-        node.meta[_DIRECT_META_KEY] = True
-        return None
-
-    return None
 
 
 # --- Fractional-second scale flooring (casts, column defaults, and DML writes) ---
@@ -430,18 +361,19 @@ def _floor_spec(kind: TypeKind | None, scale: int | None) -> tuple[str, int] | N
 
 
 def temporal_scale_param(dtype: exp.DataType) -> int | None:
-    """Return validated temporal precision (0..9) from a DataType node, raising errno 1815 if invalid."""
+    """Return validated temporal precision (0..9), raising 1815 (TIME) or 1813 (timestamp) if invalid."""
     if not dtype.expressions:
         return None
     scale = dtype_param_int(dtype) if len(dtype.expressions) == 1 else None
     if scale is None or scale > DEFAULT_TIME_SCALE:
         raw = ", ".join(e.sql(dialect="snowflake") for e in dtype.expressions)
+        if dtype.this == exp.DataType.Type.TIME:
+            errno, label = 1815, "time"
+        else:
+            errno, label = 1813, "timestamp"
         raise snowflake.connector.errors.ProgrammingError(
-            msg=(
-                f"SQL compilation error:\nInvalid precision [{raw}] for type {dtype.this.value}. "
-                f"Must be between 0 and {DEFAULT_TIME_SCALE}."
-            ),
-            errno=1815,
+            msg=f"SQL compilation error:\nInvalid {label} scale: {raw}. Must be between 0 and {DEFAULT_TIME_SCALE}.",
+            errno=errno,
             sqlstate="42601",
         )
     return scale
@@ -507,11 +439,33 @@ def wrap_scaled_defaults(nodes: Sequence[Expr]) -> None:
                 kind.set("this", exp.Cast(this=kind.this.copy(), to=node.kind.copy()))
 
 
+def reject_alter_non_literal_defaults(actions: Sequence[Expr]) -> None:
+    """Reject non-literal default expressions on ALTER TABLE ADD COLUMN (Snowflake errno 2263)."""
+    for node in actions:
+        if not isinstance(node, exp.ColumnDef):
+            continue
+        for constraint in node.args.get("constraints") or ():
+            kind = constraint.args.get("kind")
+            if not (isinstance(kind, exp.DefaultColumnConstraint) and isinstance(default := kind.this, Expr)):
+                continue
+            inner = default.unnest()
+            if isinstance(inner, (exp.Literal, exp.RawString, exp.Boolean, exp.Null)) or (
+                isinstance(inner, exp.Neg) and isinstance(op := inner.this.unnest(), exp.Literal) and op.is_number
+            ):
+                continue
+            raw = default.sql(dialect="snowflake")
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nInvalid column default expression [{raw}]",
+                errno=2263,
+                sqlstate="22000",
+            )
+
+
 def enforce_dml_scale(
     statements: exp.Insert | exp.Update | exp.Merge | Sequence[exp.Insert],
     all_cols: Sequence[tuple[str, str]],
     metas: dict[str, ColumnMeta],
-    describe_fn: Callable[[Expr, Expr | None], list[str] | None],
+    describe_fn: Callable[[Expr], list[str] | None],
 ) -> None:
     """Cast values written into scaled temporal columns so SQL sees Snowflake-floored precision."""
     col_dtypes = {
@@ -522,7 +476,6 @@ def enforce_dml_scale(
     if not col_dtypes:
         return
     all_col_names = [name for name, _ in all_cols]
-    encoded_dtypes = {encode_ident(name): dtype for name, dtype in col_dtypes.items()}
 
     def wrap(node: Expr, col_name: str | None) -> Expr:
         dtype = col_dtypes.get(col_name) if col_name is not None else None
@@ -549,37 +502,10 @@ def enforce_dml_scale(
             return
         if not isinstance(src, exp.Query):
             return
-        if not insert.args.get("by_name") and not any(c in col_dtypes for c in target_cols):
+        if not any(c in col_dtypes for c in target_cols):
             return
-        described = describe_fn(src, insert.args.get("with_"))
-        if described is None:
-            return
-        if insert.args.get("by_name"):
-            # Match raw DuckDB column names via DuckDB's ASCII case-insensitive binding;
-            # PUA-encoded Snowflake lowercase identifiers are non-ASCII and remain distinct.
-            norm_described = [raw.translate(_ASCII_UPPER) for raw in described]
-            if len(set(norm_described)) != len(norm_described):
-                return
-            replacements = [
-                exp.Alias(
-                    this=exp.Cast(
-                        this=exp.Column(this=raw_identifier(raw, quoted=True)),
-                        to=dtype.copy(),
-                    ),
-                    alias=raw_identifier(raw, quoted=True),
-                )
-                for raw, norm in zip(described, norm_described, strict=True)
-                if (dtype := encoded_dtypes.get(norm)) is not None
-            ]
-            if not replacements:
-                return
-            sub = exp.Subquery(
-                this=src.copy(),
-                alias=exp.TableAlias(this=exp.Identifier(this="_fs_src", quoted=False)),
-            )
-            insert.set("expression", exp.Select(expressions=[exp.Star(replace=replacements)]).from_(sub))
-            return
-        if len(described) != len(target_cols):
+        described = describe_fn(src)
+        if described is None or len(described) != len(target_cols):
             return
         aliases = [exp.Identifier(this=f"_fs_c{i}", quoted=True) for i in range(len(target_cols))]
         sub = exp.Subquery(

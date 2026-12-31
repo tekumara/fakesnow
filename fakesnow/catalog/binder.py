@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import duckdb
 import snowflake.connector.errors
@@ -42,7 +42,7 @@ from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, FakesnowDuckDB
 from fakesnow.lateral_temporal import dispatch_temporal_calls
 from fakesnow.plan_types import column_meta_from_dtype, infer_column_types
 from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.temporal import enforce_dml_scale, wrap_scaled_defaults
+from fakesnow.temporal import enforce_dml_scale, reject_alter_non_literal_defaults, wrap_scaled_defaults
 from fakesnow.types import ColumnMeta
 
 if TYPE_CHECKING:
@@ -105,8 +105,8 @@ class Catalog(TableMetadataStore):
         current_schema: str | None,
         target: ResolvedTable,
         storage: StageStorage,
-    ) -> str:
-        """Resolve a stage reference (without leading '@') to a concrete URL/directory for COPY INTO."""
+    ) -> tuple[str, str]:
+        """Resolve a stage reference (without leading '@') to (stage_root_or_url, subpath) for COPY INTO."""
         stage_var, _, path = var.partition("/")
         database, schema, stage_name = parts_from_var(stage_var, current_database, current_schema)
         fqname = f"{database}.{schema}.{stage_name}"
@@ -130,7 +130,7 @@ class Catalog(TableMetadataStore):
                 raise stage_not_found_error(fqname)
             url = named_url or storage.internal_dir(fqname)
 
-        return f"{url.rstrip('/')}/{path}" if path else url
+        return url, path
 
     # --- SHOW and DESCRIBE ---
 
@@ -294,8 +294,14 @@ class Catalog(TableMetadataStore):
             and str(expression.args.get("kind") or "").upper() == "SCHEMA"
             and (drop_table := expression.find(exp.Table)) is not None
             and (drop_schema := ident_logical(drop_table.args.get("db")))
-            and (drop_db := ident_logical(drop_table.args.get("catalog")) or current_database)
+            and (drop_db := (drop_catalog := ident_logical(drop_table.args.get("catalog"))) or current_database)
         ):
+            if drop_catalog and not self.show_database_exists(drop_catalog):
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=f"SQL compilation error:\nDatabase '{drop_catalog}' does not exist or not authorized.",
+                    errno=2003,
+                    sqlstate="02000",
+                )
             effects.append(partial(self.delete_schema_meta, drop_db, drop_schema))
         elif isinstance(expression, exp.Alter) and (
             (alter_kind := str(expression.args.get("kind") or "").upper()) == "TABLE"
@@ -333,7 +339,7 @@ class Catalog(TableMetadataStore):
 
         # Enforce scaled temporal casts after source binding so DESCRIBE sees rewritten temp/public tables.
         if isinstance(expression, (exp.Insert, exp.Update, exp.Merge)) and resolved_target is not None:
-            self.enforce_dml_scale(expression, resolved_target, params=params)
+            self.enforce_dml_scale(expression, resolved_target)
 
         # 3. Pre-execution type inference for CTAS/CREATE VIEW so self-referential CREATE OR REPLACE
         #    still sees the prior relation's schema and metadata before DuckDB replaces it.
@@ -542,6 +548,14 @@ class Catalog(TableMetadataStore):
         first_target: ResolvedTable | None = None
         for table in tables:
             skip_ids.add(id(table))
+            if (drop_catalog := ident_logical(table.args.get("catalog"))) and not self.show_database_exists(
+                drop_catalog
+            ):
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=f"SQL compilation error:\nDatabase '{drop_catalog}' does not exist or not authorized.",
+                    errno=2003,
+                    sqlstate="02000",
+                )
             resolved = self._resolve_table(table, current_database, current_schema, live, allow_public_fallback=False)
             if resolved is None:
                 continue
@@ -673,7 +687,7 @@ class Catalog(TableMetadataStore):
         column_meta = _extract_column_meta(expression, existing_cols)
         if column_meta:
             effects.append(partial(self.write_column_meta, resolved, column_meta))
-        wrap_scaled_defaults(actions)
+        reject_alter_non_literal_defaults(actions)
         return False, resolved
 
     def _prepare_alter_actions(
@@ -775,30 +789,8 @@ class Catalog(TableMetadataStore):
             _rewrite_table_ref(target, resolved, expression, allow_alias=allow_alias)
         return resolved
 
-    def _describe_query_columns(
-        self,
-        query: Expr,
-        with_: Expr | None,
-        params: Sequence[Any] | dict[Any, Any] | None = None,
-    ) -> list[str] | None:
+    def _describe_query_columns(self, query: Expr) -> list[str] | None:
         desc_query = query.copy()
-        if with_ is not None:
-            if desc_query.args.get("with_") is not None:
-                desc_query = exp.select(exp.Star()).from_(
-                    exp.Subquery(
-                        this=desc_query,
-                        alias=exp.TableAlias(this=exp.Identifier(this="_fs_desc", quoted=False)),
-                    )
-                )
-            desc_query.set("with_", with_.copy())
-        if params is not None and desc_query.find(exp.Placeholder) is not None:
-            sql = desc_query.sql(dialect=FakesnowDuckDB)
-            if sql:
-                try:
-                    rows = self._duck_conn.execute(f"DESCRIBE {sql}", params).fetchall()
-                    return [str(r[0]) for r in rows]
-                except duckdb.Error:
-                    pass
         for ph in list(desc_query.find_all(exp.Placeholder)):
             ph.replace(exp.Null())
         sql = desc_query.sql(dialect=FakesnowDuckDB)
@@ -814,8 +806,6 @@ class Catalog(TableMetadataStore):
         self,
         statements: exp.Insert | exp.Update | exp.Merge | Sequence[exp.Insert],
         target: ResolvedTable,
-        *,
-        params: Sequence[Any] | dict[Any, Any] | None = None,
     ) -> None:
         """Cast values written into scaled temporal columns so SQL sees Snowflake-floored precision."""
         if not self.may_have_scaled_columns(target):
@@ -827,7 +817,7 @@ class Catalog(TableMetadataStore):
             statements,
             self.table_columns(target),
             metas,
-            lambda query, with_: self._describe_query_columns(query, with_, params=params),
+            self._describe_query_columns,
         )
 
     def _rewrite_references(

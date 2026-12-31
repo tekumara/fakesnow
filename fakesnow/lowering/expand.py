@@ -10,6 +10,8 @@ import snowflake.connector.errors
 import sqlglot
 from sqlglot import Expr, exp
 
+from fakesnow.temporal import reject_alter_non_literal_defaults
+
 
 def alter_table_add_multiple_columns(expression: Expr) -> list[Expr]:
     """Split ALTER TABLE ADD COLUMN with multiple columns into separate statements for DuckDB."""
@@ -25,6 +27,7 @@ def alter_table_add_multiple_columns(expression: Expr) -> list[Expr]:
     ):
         return [expression]
 
+    reject_alter_non_literal_defaults(actions)
     return [
         exp.Alter(
             this=expression.this.copy() if expression.this else None,

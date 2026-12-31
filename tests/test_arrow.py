@@ -12,6 +12,7 @@ from fakesnow.types import Column, SnowflakeType, TypeKind
 from fakesnow.wire.codec import (
     timestamp_to_sf_struct,
     to_arrow_ipc,
+    to_json_rows,
     to_sf_arrow,
     to_sf_schema,
 )
@@ -169,7 +170,32 @@ def test_timestamp_to_sf_struct_floors_to_scale() -> None:
         pa.table({"TS": ts_array}),
         (Column("TS", SnowflakeType(TypeKind.TIMESTAMP_LTZ, precision=0, scale=3)),),
     )
-    assert sf_table.column("TS").to_pylist() == res3.to_pylist()
+    assert sf_table.column("TS").to_pylist() == [
+        {"epoch": 1704067200, "fraction": 123000000},
+        {"epoch": -1, "fraction": 123000000},
+        None,
+    ]
+
+
+def test_to_json_rows_floors_unfloored_temporal_values() -> None:
+    table = pa.table(
+        {
+            "TS0": pa.array([datetime.datetime(1969, 12, 31, 23, 59, 59, 987654)], type=pa.timestamp("us")),
+            "TS3": pa.array([datetime.datetime(2024, 1, 1, 0, 0, 0, 123999)], type=pa.timestamp("us")),
+            "TZ3": pa.array(
+                [datetime.datetime(2024, 1, 1, 0, 0, 0, 123999, tzinfo=pytz.utc)],
+                type=pa.timestamp("us", tz="UTC"),
+            ),
+            "T3": pa.array([3_661_123_999_999], type=pa.time64("ns")),
+        }
+    )
+    cols = (
+        Column("TS0", SnowflakeType(TypeKind.TIMESTAMP_NTZ, precision=0, scale=0)),
+        Column("TS3", SnowflakeType(TypeKind.TIMESTAMP_NTZ, precision=0, scale=3)),
+        Column("TZ3", SnowflakeType(TypeKind.TIMESTAMP_TZ, precision=0, scale=3)),
+        Column("T3", SnowflakeType(TypeKind.TIME, precision=0, scale=3)),
+    )
+    assert to_json_rows(table, cols) == [["-1", "1704067200.123", "1704067200.123 1440", "3661.123"]]
 
 
 def test_to_sf_timestamp_ltz_uses_two_field_struct() -> None:

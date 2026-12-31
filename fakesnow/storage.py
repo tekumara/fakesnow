@@ -69,6 +69,35 @@ class StageStorage:
             )
         return directory
 
+    def resolve_internal_path(self, stage_root: str, subpath: str, file: str) -> str:
+        """Resolve an internal-stage file path, rejecting traversal, '.' segments, and trailing slashes."""
+        rel = f"{subpath.rstrip('/')}/{file}" if subpath else file
+        real_root = os.path.realpath(self.root)
+        real_stage_root = os.path.realpath(stage_root)
+        real_source = os.path.realpath(os.path.join(real_stage_root, subpath)) if subpath else real_stage_root
+        real_target = os.path.realpath(os.path.join(real_source, file))
+        if (
+            not file
+            or os.path.isabs(file)
+            or file.endswith("/")
+            or "." in file.split("/")
+            or ".." in PurePath(subpath).parts
+            or ".." in PurePath(file).parts
+            or not PurePath(real_source).is_relative_to(real_stage_root)
+            or not PurePath(real_target).is_relative_to(real_source)
+        ):
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=(
+                    f"Remote file '{rel}' was not found. If you are running a copy command, please make sure "
+                    "files are not deleted when they are being loaded or files are not being loaded into two "
+                    "different tables concurrently with auto purge option."
+                ),
+                errno=91016,
+                sqlstate="22000",
+            )
+        # Keep the validated path rooted at self.root (e.g. macOS /var -> /private/var) without '..' segments.
+        return os.path.join(self.root, os.path.relpath(real_target, real_root))
+
     def resolve_upload_path(self, rel_path: str) -> str | None:
         """Resolve an HTTP upload path within this bucket, returning None if it escapes root."""
         if not rel_path or os.path.isabs(rel_path):
@@ -102,7 +131,7 @@ class StageStorage:
 
     def remove_file(self, path: str) -> None:
         """Remove a single internal-stage file (used by COPY INTO ... PURGE)."""
-        if self.is_internal(path):
+        if self.is_internal(path) and PurePath(os.path.realpath(path)).is_relative_to(os.path.realpath(self.root)):
             os.remove(path)
 
     def internal_files_sql(self, prefix: str) -> str:
