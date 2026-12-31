@@ -1,5 +1,7 @@
+import snowflake.connector
 import sqlglot
 
+import fakesnow
 from fakesnow.planner import ParamBinder
 
 
@@ -20,3 +22,16 @@ def test_param_binder_consumes_by_position():
     assert binder.remaining() == ["@stage"]
     assert binder.consume(from_ph) == "@stage"
     assert binder.remaining() == []
+
+
+def test_param_approx_percentile_rank() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "select approx_percentile(column1, ?), approx_percentile(column1, ?) from values (1), (2), (3), (4), (5)",
+            (0.5, 1),
+        )
+        assert cur.fetchall() == [(3, 5)]
