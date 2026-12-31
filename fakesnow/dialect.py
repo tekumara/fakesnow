@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
 import snowflake.connector.errors
 import sqlglot
@@ -118,6 +118,8 @@ _INTEGER_TYPES = frozenset(
 _TIMESTAMP_WITH_OFFSET_TYPES = (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ)
 _DATEADD_DATE_UNITS = frozenset({"DAY", "WEEK", "MONTH", "YEAR"})
 _STAR_FILTERS = ("ilike", "except_", "replace", "rename")
+# A type name DuckDB gets as is, because datatype_sql renders Snowflake's BIGINT as DECIMAL(38, 0).
+_DUCKDB_BIGINT = exp.DataType(this=exp.DataType.Type.USERDEFINED, kind="BIGINT")
 
 # A UTC offset in a strftime format, as sqlglot maps Snowflake's TZH:TZM (%:z) and TZHTZM (%z).
 _STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
@@ -126,8 +128,12 @@ _TIMESTAMP_OFFSET = re.compile(r"(\d)\s+([+-]\d{2}:?(?:\d{2})?|Z)$")
 # A fractional second with 7+ digits (nanosecond precision) in a TIME literal.
 _SUBMICROSECOND_TIME_RE = re.compile(r"\.\d{7,}")
 
+_E = TypeVar("_E", bound=Expr)
+
 _DUCKDB_DATEADD = DuckDB.Generator.TRANSFORMS[exp.DateAdd]
 _DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
+_DUCKDB_BITWISE_AND = DuckDB.Generator.TRANSFORMS[exp.BitwiseAnd]
+_DUCKDB_BITWISE_OR = DuckDB.Generator.TRANSFORMS[exp.BitwiseOr]
 _DUCKDB_LATERAL = DuckDB.Generator.TRANSFORMS[exp.Lateral]
 _DUCKDB_JSON_EXTRACT = DuckDB.Generator.TRANSFORMS[exp.JSONExtract]
 
@@ -302,6 +308,20 @@ def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str
     return sql
 
 
+def _is_binary(expression: Expr) -> bool:
+    return isinstance(expression, (exp.HexString, exp.ToBinary)) or expression.is_type("BINARY", "VARBINARY")
+
+
+def _round_args(expression: _E, *arg_keys: str) -> _E:
+    """Round arguments to integers, as Snowflake does. DuckDB has no DECIMAL or DOUBLE overloads of these functions."""
+    expression = expression.copy()
+    for key in arg_keys:
+        if (arg := expression.args.get(key)) and not arg.is_int and not _is_binary(arg):
+            # DuckDB rounds a DOUBLE half to even, but a DECIMAL half away from zero like Snowflake.
+            expression.set(key, exp.cast(exp.cast(arg, "DECIMAL(38, 18)"), _DUCKDB_BIGINT.copy()))
+    return expression
+
+
 def _wrap_to_numeric(arg: Expr) -> Expr:
     if isinstance(arg, (exp.Cast, exp.TryCast, exp.ToNumber)):
         return arg
@@ -347,6 +367,8 @@ class FakesnowDuckDB(DuckDB):
             exp.CurrentVersion: lambda self, _: self.sql(exp.Literal.string(SERVER_VERSION)),
             exp.ToVariant: lambda self, e: self.func("TO_JSON", e.this),
             exp.SHA2: _sha2_sql,
+            exp.BitwiseAnd: lambda self, e: _DUCKDB_BITWISE_AND(self, _round_args(e, "this", "expression")),
+            exp.BitwiseOr: lambda self, e: _DUCKDB_BITWISE_OR(self, _round_args(e, "this", "expression")),
             exp.SHA2Digest: _sha2_sql,
             exp.ConvertTimezone: _convert_timezone_sql,
             exp.TimeToStr: _time_to_str_sql,
@@ -427,6 +449,21 @@ class FakesnowDuckDB(DuckDB):
             if kind in _INTEGER_TYPES or (kind == exp.DataType.Type.DECIMAL and not expression.expressions):
                 return "DECIMAL(38, 0)"
             return super().datatype_sql(expression)
+
+        def left_sql(self, expression: exp.Left) -> str:
+            return super().left_sql(_round_args(expression, "expression"))
+
+        def right_sql(self, expression: exp.Right) -> str:
+            return super().right_sql(_round_args(expression, "expression"))
+
+        def substring_sql(self, expression: exp.Substring) -> str:
+            return super().substring_sql(_round_args(expression, "start", "length"))
+
+        def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
+            return super().bitwisexor_sql(_round_args(expression, "this", "expression"))
+
+        def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
+            return super().bitwisenot_sql(_round_args(expression, "this"))
 
         def split_sql(self, expression: exp.Split) -> str:
             return f"TO_JSON({super().split_sql(expression)})"
