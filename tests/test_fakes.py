@@ -1174,3 +1174,20 @@ def test_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor
 def test_cast_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("SELECT CAST(X'68656C6C6F' AS BINARY(18)), CAST(X'00010203' AS VARBINARY(16))")
     assert cur.fetchall() == [(b"hello", b"\x00\x01\x02\x03")]
+
+
+def test_like_non_text_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t (n number(38, 0), b boolean, d date)")
+    cur.execute("insert into t values (12, true, '2020-01-01')")
+    cur.execute("select n like '1%', n ilike '%2', b like 'tr%', d like '2020%' from t")
+    assert cur.fetchall() == [(True, True, True, True)]
+
+
+def test_like_escape_non_text(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select 12 like '1^%' escape '^', 12 ilike '1%' escape '^'")
+    assert cur.fetchall() == [(False, True)]
+
+
+def test_like_any_non_text(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select 12 like any ('3%', '1%')")
+    assert cur.fetchall() == [(True,)]

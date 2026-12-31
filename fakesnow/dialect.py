@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
 import snowflake.connector.errors
 import sqlglot
@@ -125,6 +125,8 @@ _STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
 _TIMESTAMP_OFFSET = re.compile(r"(\d)\s+([+-]\d{2}:?(?:\d{2})?|Z)$")
 # A fractional second with 7+ digits (nanosecond precision) in a TIME literal.
 _SUBMICROSECOND_TIME_RE = re.compile(r"\.\d{7,}")
+
+_LikeT = TypeVar("_LikeT", exp.Like, exp.ILike)
 
 _DUCKDB_DATEADD = DuckDB.Generator.TRANSFORMS[exp.DateAdd]
 _DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
@@ -302,6 +304,16 @@ def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str
     return sql
 
 
+def _like_operands_as_text(expression: _LikeT) -> _LikeT:
+    """Cast LIKE and ILIKE operands to VARCHAR, as Snowflake does implicitly."""
+    expression = expression.copy()
+    for key in ("this", "expression"):
+        operand = expression.args[key]
+        if not (operand.is_string or isinstance(operand, (exp.Any, exp.All))):
+            expression.set(key, exp.cast(operand, exp.DataType.Type.VARCHAR))
+    return expression
+
+
 def _wrap_to_numeric(arg: Expr) -> Expr:
     if isinstance(arg, (exp.Cast, exp.TryCast, exp.ToNumber)):
         return arg
@@ -427,6 +439,12 @@ class FakesnowDuckDB(DuckDB):
             if kind in _INTEGER_TYPES or (kind == exp.DataType.Type.DECIMAL and not expression.expressions):
                 return "DECIMAL(38, 0)"
             return super().datatype_sql(expression)
+
+        def like_sql(self, expression: exp.Like) -> str:
+            return super().like_sql(_like_operands_as_text(expression))
+
+        def ilike_sql(self, expression: exp.ILike) -> str:
+            return super().ilike_sql(_like_operands_as_text(expression))
 
         def split_sql(self, expression: exp.Split) -> str:
             return f"TO_JSON({super().split_sql(expression)})"
