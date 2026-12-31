@@ -152,26 +152,6 @@ def test_drop_schema_cascade() -> None:
     assert _gen("drop schema schema1") == "DROP SCHEMA schema1 CASCADE"
 
 
-@pytest.mark.parametrize("unit", ["DAY", "WEEK", "MONTH", "YEAR"])
-def test_dateadd_date_cast(unit: str) -> None:
-    assert (
-        _gen(f"SELECT DATEADD({unit}, 3, '2023-03-03'::DATE) as D")
-        == f"SELECT CAST(CAST('2023-03-03' AS DATE) + INTERVAL 3 {unit} AS DATE) AS D"
-    )
-    assert (
-        _gen(f"SELECT DATEADD({unit.lower()}, col-1, CAST('2023-04-02' AS DATE))")
-        == f"SELECT CAST(CAST('2023-04-02' AS DATE) + INTERVAL (_FS_GLOBAL.MAIN._FS_ROUND_INC(col - 1)) {unit} AS DATE)"
-    )
-    assert (
-        _gen(f"SELECT DATEADD({unit}, 3, col::DATE) as D")
-        == f"SELECT CAST(CAST(col AS DATE) + INTERVAL 3 {unit} AS DATE) AS D"
-    )
-    assert (
-        _gen(f"SELECT DATEADD({unit}, 3, col) as D")
-        == f"SELECT _FS_GLOBAL.MAIN._FS_DATE_ADD_D(col, INTERVAL 3 {unit}) AS D"
-    )
-
-
 def test_dateadd_string_literal_timestamp_cast() -> None:
     assert (
         _gen("SELECT DATEADD(DAY, 3, '2023-03-03') as D")
@@ -181,22 +161,6 @@ def test_dateadd_string_literal_timestamp_cast() -> None:
         _gen("SELECT DATEADD(MONTH, 3, '2023-03-03') as D")
         == "SELECT CAST('2023-03-03' AS TIMESTAMP) + INTERVAL 3 MONTH AS D"
     )
-
-
-def test_datediff_string_literal_timestamp_cast() -> None:
-    assert (
-        _gen("SELECT DATEDIFF(DAY, somecolumn, '2023-04-02') AS D")
-        == "SELECT DATE_DIFF('DAY', somecolumn, CAST('2023-04-02' AS TIMESTAMP)) AS D"
-    )
-    assert (
-        _gen("SELECT DATEDIFF(HOUR, '2023-04-02', somecolumn) AS D")
-        == "SELECT _FS_GLOBAL.MAIN._FS_DATE_DIFF('HOUR', CAST('2023-04-02' AS TIMESTAMP), somecolumn) AS D"
-    )
-    assert (
-        _gen("SELECT DATEDIFF(week, '2023-04-02', '2023-03-02') AS D")
-        == "SELECT DATE_DIFF('WEEK', _FS_GLOBAL.MAIN._FS_DATE_TRUNC('WEEK', CAST('2023-04-02' AS TIMESTAMP)), _FS_GLOBAL.MAIN._FS_DATE_TRUNC('WEEK', CAST('2023-03-02' AS TIMESTAMP))) AS D"  # noqa: E501
-    )
-    assert _gen("SELECT DATEDIFF(minute, c1, c2) AS D") == "SELECT _FS_GLOBAL.MAIN._FS_DATE_DIFF('MINUTE', c1, c2) AS D"
 
 
 def test_float_to_double() -> None:

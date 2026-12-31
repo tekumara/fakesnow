@@ -27,41 +27,6 @@ def test_param_binder_consumes_by_position():
     assert binder.remaining() == []
 
 
-def test_param_binder_numbered_and_renumbered():
-    expression = sqlglot.parse_one(
-        "COPY INTO t FROM (SELECT $1, :2 FROM @stage) PURGE = :1",
-        read="snowflake",
-    )
-    select_ph = next(expression.args["files"][0].find_all(sqlglot.exp.Placeholder))
-    purge_ph = expression.args["params"][0].expression
-
-    binder = ParamBinder(expression, [False, 99])
-    assert binder.consume(purge_ph) is False
-    assert binder.remaining() == [99]
-    assert select_ph.name == "1"
-
-
-def test_param_binder_numbered_dict_and_unconsumed_qmark():
-    expression = sqlglot.parse_one(
-        "COPY INTO IDENTIFIER(:2) FROM (SELECT $1, ? FROM @stage)",
-        read="snowflake",
-    )
-    id_ph = expression.this.this.this
-    select_ph = next(expression.args["files"][0].find_all(sqlglot.exp.Placeholder))
-
-    binder = ParamBinder(expression, {"1": 99, "2": "tbl"})
-    assert binder.consume(id_ph) == "tbl"
-    assert binder.remaining() == {"1": 99}
-    assert select_ph.name == "1"
-
-
-def test_param_binder_out_of_bounds_errors():
-    oob = sqlglot.parse_one("COPY INTO t FROM @stage FORCE = :2", read="snowflake")
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_oob:
-        ParamBinder(oob, [False]).consume(oob.args["params"][0].expression)
-    assert exc_oob.value.errno == 2049
-
-
 def test_identifier_bind_reused_alongside_qmark():
     with (
         fakesnow.patch(),
@@ -120,28 +85,23 @@ def test_nested_dateadd_qmark_preserves_snowflake_order():
         ).fetchall() == [(datetime.date(2024, 3, 31),)]
 
 
-def test_show_parameters_numbered_binds():
+@pytest.mark.parametrize("params", [["x"], None])
+def test_select_zero_numbered_bind_errors(params: list[str] | None) -> None:
     with (
         fakesnow.patch(),
         snowflake.connector.connect(database="db1", schema="schema1", paramstyle="numeric") as conn,
         conn.cursor() as cur,
     ):
-        rows = cur.execute("SHOW PARAMETERS LIKE :1", ["TIMEZONE"]).fetchall()
-        assert len(rows) == 1
-        assert rows[0][0] == "TIMEZONE"
         with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
-            cur.execute("SHOW PARAMETERS LIKE :0", ["TIMEZONE"])
+            cur.execute("SELECT :0", params)
         assert exc.value.errno == 2049
+        assert exc.value.sqlstate == "42601"
 
 
-def test_select_zero_numbered_bind_errors() -> None:
+def test_mixed_reused_numbered_and_qmark_binds() -> None:
     with (
         fakesnow.patch(),
-        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="numeric") as conn,
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
         conn.cursor() as cur,
     ):
-        for params in (["x"], None):
-            with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
-                cur.execute("SELECT :0", params)
-            assert exc.value.errno == 2049
-            assert exc.value.sqlstate == "42601"
+        assert cur.execute("select :1 as a, :1 as b, ? as c", [1]).fetchall() == [(1, 1, 1)]

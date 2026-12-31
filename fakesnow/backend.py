@@ -186,6 +186,16 @@ def translate_duckdb_error(
             errno, sqlstate = (2001, "02000") if has_qualified_star else (904, "42000")
         elif "does not exist on left side of join" in msg or "does not exist on right side of join" in msg:
             errno, sqlstate = 2004, "42601"
+        elif re.search(r"has \d+ columns? but \d+ values were supplied", msg):
+            errno, sqlstate = 2020, "21S01"
+        elif "No function matches the given name and argument types" in msg and (
+            "+(TIME_NS, INTERVAL)" in msg or re.search(r"date_diff\([^,]+,\s*TIME_NS,\s*TIME_NS\)", msg)
+        ):
+            errno, sqlstate = 2152, "22023"
+        elif "No function matches the given name and argument types" in msg and re.search(
+            r"date_diff\([^,]+,\s*(?:TIME_NS,|[^,]+,\s*TIME_NS\))", msg
+        ):
+            errno, sqlstate = 1044, "42P13"
         else:
             errno, sqlstate = 2043, "02000"
         return snowflake.connector.errors.ProgrammingError(msg=msg, errno=errno, sqlstate=sqlstate)

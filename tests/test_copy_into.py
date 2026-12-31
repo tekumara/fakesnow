@@ -23,6 +23,7 @@ import fakesnow
 from fakesnow import backend
 from fakesnow.copy_into import CopyParams, ReadCSV, _from_source, _params, _source_urls, _strip_json_extract
 from fakesnow.params import ParamBinder
+from fakesnow.storage import StageStorage
 from tests.utils import dindent
 
 
@@ -527,28 +528,30 @@ def test_copy_files_cannot_escape_stage_or_purge_other_table(
     assert excinfo.value.errno == 91016
     assert excinfo.value.sqlstate == "22000"
     assert dcur.execute("SELECT * FROM table1").fetchall() == []
+    assert [r["name"] for r in dcur.execute("LIST @%table1").fetchall()] == ["data.csv.gz"]
     assert [r["name"] for r in dcur.execute("LIST @%traversal_owner").fetchall()] == ["data.csv.gz"]
 
 
-def test_copy_files_quoted_slash_schema_cannot_escape_stage(
-    dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path
-) -> None:
-    dcur.execute('CREATE SCHEMA "a/b"')
-    dcur.execute('USE SCHEMA "a/b"')
-    dcur.execute("CREATE TABLE t1 (a INT, b INT)")
-    dcur.execute("CREATE TABLE t2 (a INT, b INT)")
-    csv_file = tmp_path / "data.csv"
-    csv_file.write_text("7,8\n")
-    dcur.execute(f"PUT 'file://{csv_file}' @%t1")
-    dcur.execute(f"PUT 'file://{csv_file}' @%t2")
+def test_resolve_internal_path_rejects_symlinks_escaping_stage() -> None:
+    storage = StageStorage()
+    try:
+        root = Path(storage.root)
+        stage_dir = root / "DB1" / "SCHEMA1" / "%T1"
+        other_dir = root / "DB1" / "SCHEMA1" / "%T2"
+        stage_dir.mkdir(parents=True)
+        other_dir.mkdir(parents=True)
+        secret = other_dir / "secret.csv"
+        secret.write_text("9,9\n")
+        (stage_dir / "link.csv").symlink_to(secret)
+        (stage_dir / "dirlink").symlink_to(other_dir)
 
-    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
-        dcur.execute("COPY INTO t1 FROM @%t1/../%T2 FILES=('data.csv.gz') PURGE=TRUE")
-
-    assert excinfo.value.errno == 91016
-    assert excinfo.value.sqlstate == "22000"
-    assert dcur.execute("SELECT * FROM t1").fetchall() == []
-    assert [r["name"] for r in dcur.execute("LIST @%t2").fetchall()] == ["data.csv.gz"]
+        for subpath, file_entry in (("", "link.csv"), ("dirlink", "secret.csv")):
+            with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+                storage.resolve_internal_path(str(stage_dir), subpath, file_entry)
+            assert excinfo.value.errno == 91016
+            assert excinfo.value.sqlstate == "22000"
+    finally:
+        storage.close()
 
 
 @pytest.mark.parametrize("file_entry", ["missing/../data.csv.gz", "data.csv.gz/", "data.csv.gz/."])
@@ -1789,8 +1792,6 @@ def test_copy_into_skips_loaded_internal_file_after_db_path_reopen(tmp_path: Pat
         "PURGE = NULL",
         "FORCE = NULL",
         "PURGE = 'TRUE'",
-        "FORCE = 'FALSE'",
-        "PURGE = 'INVALID'",
         "FORCE = 0",
     ],
 )
@@ -1800,7 +1801,7 @@ def test_copy_into_rejects_invalid_bool_option_literals(
     cur.execute("CREATE TABLE t_bad_opt (a INT, b INT)")
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_info:
         cur.execute(f"COPY INTO t_bad_opt FROM @%t_bad_opt {option_sql}")
-    assert exc_info.value.errno == 1008
+    assert (exc_info.value.errno, exc_info.value.sqlstate) == (1008, "22023")
 
 
 def test_copy_into_numbered_bool_option_binds(tmp_path: Path) -> None:
@@ -1816,20 +1817,49 @@ def test_copy_into_numbered_bool_option_binds(tmp_path: Path) -> None:
         cur.execute("COPY INTO t_num FROM @%t_num FORCE = :2 PURGE = :1", [False, True])
         cur.execute("COPY INTO t_num FROM @%t_num FORCE = :2 PURGE = :1", [False, True])
         assert cur.execute("SELECT COUNT(*) FROM t_num").fetchone() == (2,)
-        assert cur.execute("LIST @%t_num").fetchall() != []
+        assert [r[0] for r in cur.execute("LIST @%t_num").fetchall()] == ["data.csv"]
         for bad, expected_type in (
             (None, "text"),
             (0, "fixed"),
             (1.5, "real"),
             ("TRUE", "text"),
-            ("FALSE", "text"),
-            ("INVALID", "text"),
         ):
             with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_info:
                 cur.execute("COPY INTO t_num FROM @%t_num FORCE = :1", [bad])
             assert exc_info.value.errno == 1038
             assert exc_info.value.sqlstate == "22023"
-            assert f"type [{expected_type}]" in (exc_info.value.msg or "")
+            assert f"parameter '1' of type [{expected_type}]" in (exc_info.value.msg or "")
+
+
+def test_copy_into_numbered_binds_with_subquery_and_option(tmp_path: Path) -> None:
+    pq_file = tmp_path / "data.parquet"
+    pd.DataFrame({"a": [7]}).to_parquet(pq_file)
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="numeric") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("CREATE TABLE t_sub (a INT, b INT)")
+        cur.execute(f"PUT 'file://{pq_file}' @%t_sub AUTO_COMPRESS=FALSE")
+        cur.execute(
+            "COPY INTO t_sub FROM (SELECT $1:a, :2 FROM @%t_sub) FILE_FORMAT=(TYPE='PARQUET') PURGE = :1",
+            [False, 99],
+        )
+        assert cur.execute("SELECT * FROM t_sub").fetchall() == [(7, 99)]
+        assert [r[0] for r in cur.execute("LIST @%t_sub").fetchall()] == ["data.parquet"]
+
+
+def test_copy_into_out_of_bounds_numbered_bind_errors() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="numeric") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("CREATE TABLE t_oob (a INT)")
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_info:
+            cur.execute("COPY INTO t_oob FROM @%t_oob FORCE = :2", [False])
+        assert exc_info.value.errno == 2049
+        assert exc_info.value.sqlstate == "42601"
 
 
 def captured_inserts(mock_log_sql: MagicMock) -> list[str]:

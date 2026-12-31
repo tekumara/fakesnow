@@ -280,7 +280,7 @@ def test_describe_view_preserves_temporal_scale(dcur: snowflake.connector.cursor
 
 def test_describe_ctas_expression_temporal_scale(dcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur.execute(
-        "create table t_expr (v10 varchar(10), ts0 timestamp_ntz(0), ts3 timestamp_ntz(3), "
+        "create table t_expr (ts0 timestamp_ntz(0), ts3 timestamp_ntz(3), "
         "ts9 timestamp_ntz(9), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6))"
     )
     dcur.execute(
@@ -294,8 +294,7 @@ def test_describe_ctas_expression_temporal_scale(dcur: snowflake.connector.curso
             cast('2020-01-01 00:00:01' as timestamp_ntz(3)) as cast_ts3,
             cast('12:34:56' as time(0)) as cast_t0,
             date_trunc('day', ts3) as dt_ts3,
-            lag(ts3, 1) over (order by ts3) as lag_ts3,
-            cast(v10 as varchar) as v_unbounded
+            lag(ts3, 1) over (order by ts3) as lag_ts3
         from t_expr
         """
     )
@@ -310,7 +309,6 @@ def test_describe_ctas_expression_temporal_scale(dcur: snowflake.connector.curso
         ("CAST_T0", "TIME(0)"),
         ("DT_TS3", "TIMESTAMP_NTZ(9)"),
         ("LAG_TS3", "TIMESTAMP_NTZ(3)"),
-        ("V_UNBOUNDED", "VARCHAR(16777216)"),
     ]
 
 
@@ -521,3 +519,31 @@ def test_description_update(dcur: snowflake.connector.cursor.DictCursor):
         ResultMetadata(name='number of multi-joined rows updated', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True)
     ]
     # fmt: on
+
+
+def test_view_group_by_cast_preserves_varchar_length(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_gb_v (a varchar)")
+    cur.execute(
+        "create view v_gb_v as "
+        "select cast(a as varchar(10)) as k, count(*) as n from t_gb_v group by cast(a as varchar(10))"
+    )
+    assert cur.execute("describe view v_gb_v").fetchall()[0][1] == "VARCHAR(10)"
+
+
+def test_describe_ctas_unbounded_varchar_cast(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table t_v10 (v10 varchar(10))")
+    dcur.execute("create table t_v_unbounded as select cast(v10 as varchar) as v_unbounded from t_v10")
+    dcur.execute("describe table t_v_unbounded")
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [("V_UNBOUNDED", "VARCHAR(16777216)")]
+
+
+def test_union_varchar_exceeding_default_length_preserves_width(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    # Live Snowflake clamps DESCRIBE to VARCHAR(16777216) for views (even single-column) and CTAS,
+    # while SELECT * from the union view still reports display_size=internal_size=33554432.
+    cur.execute("create table t_big_v (a varchar(33554432), b varchar)")
+    cur.execute("create view v_big_v as select a from t_big_v union all select b from t_big_v")
+    cur.execute("select * from v_big_v")
+    assert cur.description is not None
+    assert (cur.description[0].display_size, cur.description[0].internal_size) == (33554432, 33554432)

@@ -391,3 +391,15 @@ def test_sql_api_lateral_alias_date_binding(api: tuple[str, dict[str, str], str]
     body = response.json()
     assert body["data"] == [["19723", "19724"]]
     assert [col["type"] for col in body["resultSetMetaData"]["rowType"]] == ["date", "date"]
+
+
+def test_sql_api_identifier_dict_bind_with_qmark(api: tuple[str, dict[str, str], str]) -> None:
+    assert submit(api, "CREATE TABLE T_MIX (a INT)").status_code == 200
+    assert submit(api, "INSERT INTO T_MIX VALUES (1), (2)").status_code == 200
+    response = submit(
+        api,
+        "SELECT a, ? FROM IDENTIFIER(:2) WHERE a = 2",
+        bindings={"1": {"type": "FIXED", "value": "99"}, "2": {"type": "TEXT", "value": "T_MIX"}},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == [["2", "99"]]

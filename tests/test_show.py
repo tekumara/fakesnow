@@ -1272,6 +1272,16 @@ def test_show_tables_like_and_limit_numeric_reversed(ndcur: snowflake.connector.
     assert rows[0]["name"].startswith("T")
 
 
+def test_show_parameters_numbered_binds(ndcur: snowflake.connector.cursor.DictCursor) -> None:
+    rows = ndcur.execute("SHOW PARAMETERS LIKE :1", ["TIMEZONE"]).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["key"] == "TIMEZONE"
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        ndcur.execute("SHOW PARAMETERS LIKE :0", ["TIMEZONE"])
+    assert exc.value.errno == 2049
+    assert exc.value.sqlstate == "42601"
+
+
 def test_show_schemas_in_table_raises(dcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur.execute("create database db2")
 

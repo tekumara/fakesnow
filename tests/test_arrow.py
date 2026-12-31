@@ -5,6 +5,7 @@ from base64 import b64decode
 
 import pandas as pd
 import pyarrow as pa
+import pytest
 import pytz
 
 from fakesnow.backend import describe_rows_to_columns
@@ -14,7 +15,6 @@ from fakesnow.wire.codec import (
     to_arrow_ipc,
     to_json_rows,
     to_sf_arrow,
-    to_sf_schema,
 )
 
 
@@ -25,7 +25,7 @@ def columns(types: list[str]) -> tuple[Column, ...]:
 def test_with_sf_schema() -> None:
     # see https://arrow.apache.org/docs/python/api/datatypes.html
     def f(t: pa.DataType, cols: tuple[Column, ...]) -> dict[bytes, bytes] | None:
-        return to_sf_schema(pa.schema([pa.field(str(t), t)]), cols).field(0).metadata
+        return to_sf_arrow(pa.table({str(t): pa.array([], type=t)}), cols).schema.field(0).metadata
 
     assert f(pa.string(), columns(["VARCHAR"])) == {
         b"logicalType": b"TEXT",
@@ -145,7 +145,14 @@ def test_timestamp_to_sf_struct_rounded() -> None:
     assert result[0]["fraction"].as_py() == 7843000
 
 
-def test_timestamp_to_sf_struct_floors_to_scale() -> None:
+@pytest.mark.parametrize(
+    ("scale", "expected_fractions"),
+    [
+        (3, [123000000, 123000000]),
+        (0, [0, 0]),
+    ],
+)
+def test_timestamp_to_sf_struct_floors_to_scale(scale: int, expected_fractions: list[int]) -> None:
     ts_array = pa.array(
         [
             datetime.datetime(2024, 1, 1, 0, 0, 0, 123456, tzinfo=pytz.utc),
@@ -154,25 +161,13 @@ def test_timestamp_to_sf_struct_floors_to_scale() -> None:
         ],
         type=pa.timestamp("us", tz="UTC"),
     )
-    res3 = timestamp_to_sf_struct(ts_array, include_tz=False, scale=3)
-    assert res3.to_pylist() == [
-        {"epoch": 1704067200, "fraction": 123000000},
-        {"epoch": -1, "fraction": 123000000},
-        None,
-    ]
-    res0 = timestamp_to_sf_struct(ts_array, include_tz=False, scale=0)
-    assert res0.to_pylist() == [
-        {"epoch": 1704067200, "fraction": 0},
-        {"epoch": -1, "fraction": 0},
-        None,
-    ]
     sf_table = to_sf_arrow(
         pa.table({"TS": ts_array}),
-        (Column("TS", SnowflakeType(TypeKind.TIMESTAMP_LTZ, precision=0, scale=3)),),
+        (Column("TS", SnowflakeType(TypeKind.TIMESTAMP_LTZ, precision=0, scale=scale)),),
     )
     assert sf_table.column("TS").to_pylist() == [
-        {"epoch": 1704067200, "fraction": 123000000},
-        {"epoch": -1, "fraction": 123000000},
+        {"epoch": 1704067200, "fraction": expected_fractions[0]},
+        {"epoch": -1, "fraction": expected_fractions[1]},
         None,
     ]
 

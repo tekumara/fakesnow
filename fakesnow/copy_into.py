@@ -284,7 +284,7 @@ def _bool_option(expr: Expr | None, name: str, binder: ParamBinder) -> bool:
         )
     raw = expr.sql(dialect="snowflake") if expr is not None else None
     raise snowflake.connector.errors.ProgrammingError(
-        msg=f"SQL compilation error:\nInvalid value '{raw}' for parameter {name}",
+        msg=f"SQL compilation error:\ninvalid value [{raw}] for parameter '{name}'",
         errno=1008,
         sqlstate="22023",
     )

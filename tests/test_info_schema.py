@@ -4,11 +4,13 @@ from datetime import datetime
 
 import pytest
 import pytz
+import snowflake.connector
 import snowflake.connector.cursor
 import snowflake.connector.errors
 from dirty_equals import IsDatetime
 from snowflake.connector.cursor import ResultMetadata
 
+import fakesnow
 from tests.matchers import IsResultMetadata
 
 
@@ -582,3 +584,26 @@ def test_type_column_is_not_null(
         data_types = [dt for (_, dt, *_) in result]
         nulls = [dt for dt in data_types if "NULL" in dt]
         assert not nulls
+
+
+def test_create_database_refreshes_columns_ext_view() -> None:
+    with (
+        fakesnow.patch(create_database_on_connect=False),
+        snowflake.connector.connect() as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("""create database "my'db" """)
+        cur.execute("""use database "my'db" """)
+        cur.execute("use schema public")
+        cur.execute("create table t_ext (t time(3), ts timestamp_tz(0))")
+        assert [r[1] for r in cur.execute("describe table t_ext").fetchall()] == ["TIME(3)", "TIMESTAMP_TZ(0)"]
+        assert [
+            r[0]
+            for r in cur.execute(
+                "select datetime_precision from information_schema.columns "
+                "where table_name = 'T_EXT' order by ordinal_position"
+            ).fetchall()
+        ] == [3, 0]
+        cur.execute("select t, ts from t_ext")
+        assert cur.description is not None
+        assert [(d.type_code, d.scale) for d in cur.description] == [(12, 3), (7, 0)]
