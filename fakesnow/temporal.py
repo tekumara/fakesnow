@@ -8,6 +8,7 @@ how declared fractional-second scales (0..9) are floored on casts, defaults, and
 from __future__ import annotations
 
 import datetime
+import re
 from collections.abc import Callable, Sequence
 
 import snowflake.connector.errors
@@ -27,6 +28,48 @@ DATETIME_DATA_TYPES = TS_FLOOR_TYPES | {exp.DataType.Type.TIME, *TIMESTAMP_WITH_
 
 _DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
 KNOWN_TEMPORAL_TYPES_KEY = "_fs_known_types"
+_TEXT_CAST_TYPES = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT, exp.DataType.Type.CHAR)
+
+
+def is_text_cast(node: Expr) -> bool:
+    """Return True for non-TRY, unformatted CAST(... AS VARCHAR/TEXT/CHAR) nodes."""
+    return (
+        isinstance(node, exp.Cast)
+        and node.to.this in _TEXT_CAST_TYPES
+        and not node.args.get("safe")
+        and not node.args.get("format")
+    )
+
+
+_TIME_OUTPUT_TOKEN_RE = re.compile(r"\.?FF0|FF[0-9]?|HH24|HH12|HH|MI|SS|AM|PM", re.IGNORECASE)
+_TIME_OUTPUT_TOKENS: dict[str, str] = {
+    "HH24": "%H",
+    "HH12": "%I",
+    "HH": "%H",
+    "MI": "%M",
+    "SS": "%S",
+    "AM": "%p",
+    "PM": "%p",
+    "FF": "%n",
+    "FF9": "%n",
+    "FF6": "%f",
+    "FF3": "%g",
+    "FF0": "",
+    ".FF0": "",
+}
+
+
+def time_output_strftime(fmt: str) -> str:
+    """Convert a Snowflake TIME_OUTPUT_FORMAT string to a DuckDB strftime format string."""
+
+    def _sub(match: re.Match[str]) -> str:
+        tok = match.group(0).upper()
+        if (mapped := _TIME_OUTPUT_TOKENS.get(tok)) is not None:
+            return mapped
+        raise NotImplementedError(f"TIME_OUTPUT_FORMAT token '{match.group(0)}' in '{fmt}'")
+
+    return _TIME_OUTPUT_TOKEN_RE.sub(_sub, fmt.replace("%", "%%"))
+
 
 _KIND_TO_AST_TYPE: dict[TypeKind, exp.DataType.Type] = {
     TypeKind.TIME: exp.DataType.Type.TIME,
@@ -39,6 +82,15 @@ _KIND_TO_AST_TYPE: dict[TypeKind, exp.DataType.Type] = {
 TEMPORAL_MACROS_SQL = """
 CREATE OR REPLACE MACRO _fs_global.main._fs_date_trunc(part, input DATE) AS CAST(date_trunc(part, input) AS DATE),
     (part, input) AS date_trunc(part, input);
+
+CREATE OR REPLACE MACRO _fs_global.main._fs_cast_varchar(x) AS
+    CASE WHEN typeof(x) = 'TIME_NS'
+        THEN STRFTIME(
+            MAKE_TIMESTAMP_NS(EPOCH_NS(TRY_CAST(x AS TIME_NS))),
+            COALESCE(getvariable('_fs_time_output_format'), '%H:%M:%S')
+        )
+        ELSE CAST(x AS VARCHAR)
+    END;
 
 CREATE OR REPLACE MACRO _fs_global.main._fs_date_add(input TIME_NS, iv) AS
     CAST(make_timestamp_ns(epoch_ns(input)) + iv AS TIME_NS),

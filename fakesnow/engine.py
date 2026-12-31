@@ -37,6 +37,7 @@ from fakesnow.planner import (
     PutStagePlan,
     ResultScanPlan,
     SetAutocommitPlan,
+    SetTimeOutputFormatPlan,
     SetVariablePlan,
     ShowPlan,
     SqlPlan,
@@ -49,7 +50,7 @@ from fakesnow.planner import (
     plan_statement,
 )
 from fakesnow.storage import StageStorage
-from fakesnow.temporal import TEMPORAL_MACROS_SQL
+from fakesnow.temporal import TEMPORAL_MACROS_SQL, time_output_strftime
 from fakesnow.types import (
     Column,
     DescribeResult,
@@ -529,6 +530,13 @@ class Session:
 
             case SetAutocommitPlan(enabled=enabled):
                 self.set_autocommit(enabled)
+                return self._cache(QueryResult.status(statement_type=StatementType.DDL))
+
+            case SetTimeOutputFormatPlan(fmt=fmt):
+                if fmt is None:
+                    self._duck.raw.execute("RESET VARIABLE _fs_time_output_format")
+                else:
+                    self._duck.raw.execute("SET VARIABLE _fs_time_output_format = ?", [time_output_strftime(fmt)])
                 return self._cache(QueryResult.status(statement_type=StatementType.DDL))
 
             case UseDatabasePlan(database=db):

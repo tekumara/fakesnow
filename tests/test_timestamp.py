@@ -771,11 +771,143 @@ def test_timestamp_high_scale_supports_wide_date_range(cur: snowflake.connector.
 
 
 def test_time_nanosecond_precision(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
     cur.execute("create table t_time_ns (t_default time, t9 time(9))")
     cur.execute("insert into t_time_ns values (time '23:59:59.999999995', time '23:59:59.999999995')")
     assert cur.execute("select cast(t_default as varchar), cast(t9 as varchar) from t_time_ns").fetchall() == [
         ("23:59:59.999999995", "23:59:59.999999995")
     ]
+
+
+def test_time_output_format_default_and_alter_session(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select cast(time '23:59:59.999999995' as varchar), cast(time_from_parts(25, 0, 0) as varchar)"
+    ).fetchall() == [("23:59:59", "01:00:00")]
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF3'")
+    assert cur.execute("select cast(time '23:59:59.999999995' as varchar)").fetchall() == [("23:59:59.999",)]
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    assert cur.execute(
+        "select cast(time '23:59:59.999999995' as varchar), cast(time_from_parts(25, 0, 0) as varchar)"
+    ).fetchall() == [("23:59:59.999999995", "01:00:00.000000000")]
+    cur.execute("alter session unset TIME_OUTPUT_FORMAT")
+    assert cur.execute("select cast(time '23:59:59.999999995' as varchar)").fetchall() == [("23:59:59",)]
+
+
+def test_time_output_format_group_by(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_grp (t time(9))")
+    cur.execute("insert into t_tof_grp values (time '12:00:00.1'), (time '12:00:00.2')")
+    assert cur.execute("select cast(t as varchar), count(*) from t_tof_grp group by cast(t as varchar)").fetchall() == [
+        ("12:00:00", 2)
+    ]
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    rows = cur.execute(
+        "select cast(t as varchar), count(*) from t_tof_grp group by cast(t as varchar) order by 1"
+    ).fetchall()
+    assert rows == [("12:00:00.100000000", 1), ("12:00:00.200000000", 1)]
+
+
+def test_time_output_format_group_by_reused_numeric_bind() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="numeric") as conn,
+        conn.cursor() as ncur,
+    ):
+        ncur.execute("create table t_tof_grp_bind (t time(9))")
+        ncur.execute("insert into t_tof_grp_bind values (time '12:00:00.1'), (time '12:00:00.2')")
+        assert ncur.execute(
+            "select cast(case when :1 = 1 then t else null end as varchar), count(*) "
+            "from t_tof_grp_bind group by cast(case when :1 = 1 then t else null end as varchar)",
+            [1],
+        ).fetchall() == [("12:00:00", 2)]
+        ncur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+        rows = ncur.execute(
+            "select cast(case when :1 = 1 then t else null end as varchar), count(*) "
+            "from t_tof_grp_bind group by cast(case when :1 = 1 then t else null end as varchar) order by 1",
+            [1],
+        ).fetchall()
+        assert rows == [("12:00:00.100000000", 1), ("12:00:00.200000000", 1)]
+
+
+def test_time_output_format_describe_and_execute_name(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_name (t time)")
+    sql = "select cast(t as varchar), (cast(t as varchar)), t::varchar, (t::varchar) from t_tof_name"
+    described = cur.describe(sql)
+    assert described is not None
+    cur.execute(sql)
+    assert cur.description is not None
+    expected = ["CAST(T AS VARCHAR)", "(CAST(T AS VARCHAR))", "T::VARCHAR", "(T::VARCHAR)"]
+    assert [c.name for c in described] == expected
+    assert [c.name for c in cur.description] == expected
+
+
+def test_time_output_format_derived_table_generated_name(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_drv (t time(9))")
+    cur.execute("insert into t_tof_drv values (time '12:00:00.1'), (time '12:00:00.2')")
+    assert cur.execute('select "CAST(T AS VARCHAR)" from (select cast(t as varchar) from t_tof_drv)').fetchall() == [
+        ("12:00:00",),
+        ("12:00:00",),
+    ]
+
+
+def test_time_output_format_dcolon_cast_does_not_collide_with_cast_label(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_tof_dcolon (t time(9), a array)")
+    cur.execute("insert into t_tof_dcolon select time '12:00:00.123456789', array_construct(1, 2)")
+    assert cur.execute(
+        'select "CAST(ARRAY_SIZE(A) AS VARCHAR)", cast(t as varchar) '
+        "from (select 'label' as \"CAST(ARRAY_SIZE(A) AS VARCHAR)\", t from t_tof_dcolon) as d1 "
+        "cross join (select array_size(a)::varchar from t_tof_dcolon) as d2"
+    ).fetchall() == [("label", "12:00:00")]
+
+
+def test_time_output_format_preserves_window_frame_on_cast(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_win (id int)")
+    cur.execute("insert into t_tof_win values (1), (2)")
+    assert cur.execute(
+        "select cast(last_value(id) over (order by id rows between unbounded preceding and unbounded following) "
+        "as varchar) from t_tof_win"
+    ).fetchall() == [("2",), ("2",)]
+
+
+def test_time_output_format_bounded_varchar(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_bnd (t time(9))")
+    cur.execute("insert into t_tof_bnd values (time '13:04:05.123')")
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI'")
+    assert cur.execute("select cast(t as varchar(30)) from t_tof_bnd").fetchall() == [("13:04",)]
+    assert cur.description is not None
+    col = cur.description[0]
+    assert (col.name, col.type_code, col.display_size, col.internal_size) == ("CAST(T AS VARCHAR(30))", 2, 30, 30)
+
+
+def test_date_trunc_label_preserves_snowflake_format_tokens(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select \"DATE_TRUNC('DAY', TO_TIMESTAMP('2026/01/01', 'YYYY/MM/DD'))\" "
+        "from (select date_trunc('day', to_timestamp('2026/01/01', 'YYYY/MM/DD')))"
+    ).fetchall() == [(datetime.datetime(2026, 1, 1, 0, 0),)]
+
+
+def test_time_output_format_nested_cast_preserves_projection_name(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_tof_nested (t time(9))")
+    cur.execute("insert into t_tof_nested values (time '12:00:00.123'), (null)")
+    assert cur.execute(
+        "select \"COALESCE(CAST(T AS VARCHAR), 'NONE')\" "
+        "from (select coalesce(cast(t as varchar), 'none') from t_tof_nested)"
+    ).fetchall() == [("12:00:00",), ("none",)]
+
+
+def test_time_output_format_view_evaluated_at_query_time(_fakesnow: None) -> None:
+    with snowflake.connector.connect(database="db1", schema="schema1") as conn1, conn1.cursor() as cur1:
+        cur1.execute("create table t_tof_view (t time(9))")
+        cur1.execute("insert into t_tof_view values (time '12:00:00.123456789')")
+        cur1.execute("create view v_tof_view as select cast(t as varchar) as s from t_tof_view")
+        assert cur1.execute("select s from v_tof_view").fetchall() == [("12:00:00",)]
+        cur1.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+        assert cur1.execute("select s from v_tof_view").fetchall() == [("12:00:00.123456789",)]
+        with snowflake.connector.connect(database="db1", schema="schema1") as conn2, conn2.cursor() as cur2:
+            assert cur2.execute("select s from v_tof_view").fetchall() == [("12:00:00",)]
 
 
 @pytest.mark.parametrize(
@@ -788,6 +920,7 @@ def test_time_nanosecond_precision(cur: snowflake.connector.cursor.SnowflakeCurs
 def test_time_9_dateadd_preserves_nanoseconds(
     cur: snowflake.connector.cursor.SnowflakeCursor, unit: str, expected: str
 ) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
     cur.execute("create table t_time_9_ns (t9 time(9))")
     cur.execute("insert into t_time_9_ns values (time '23:59:59.999999995')")
     assert cur.execute(f"select cast(dateadd('{unit}', 1, t9) as varchar) from t_time_9_ns").fetchall() == [(expected,)]
@@ -991,6 +1124,7 @@ def test_typed_ctas_star_with_lateral_dateadd(cur: snowflake.connector.cursor.Sn
 
 
 def test_typed_ctas_star_preserves_time_ns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
     cur.execute("create table t_ctas_tns_src (t time(9))")
     cur.execute("insert into t_ctas_tns_src values (time '01:00:00.000000001')")
     cur.execute(
@@ -1183,6 +1317,7 @@ def test_scaled_insert_with_qmark_cte_floors() -> None:
 def test_dateadd_nanosecond_rounds_decimal_and_preserves_bigint64(
     cur: snowflake.connector.cursor.SnowflakeCursor,
 ) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
     cur.execute("create table t_ns_dec (n decimal(10, 2), big bigint, t time(9), ts timestamp)")
     cur.execute(
         "insert into t_ns_dec values (1.75, 9007199254740993, time '00:00:00', timestamp '2024-01-01 00:00:00')"
@@ -1332,6 +1467,7 @@ def test_drop_if_exists_missing_database_rejected(cur: snowflake.connector.curso
 
 
 def test_scaled_temporal_create_default_floors(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
     cur.execute(
         "create table t_sdef_create ("
         "id int, "
@@ -1340,7 +1476,7 @@ def test_scaled_temporal_create_default_floors(cur: snowflake.connector.cursor.S
     )
     cur.execute("insert into t_sdef_create(id) values (1)")
     assert cur.execute("select ts, cast(tm as varchar) from t_sdef_create").fetchall() == [
-        (datetime.datetime(2024, 1, 1, 0, 0, 1), "01:02:03.999")
+        (datetime.datetime(2024, 1, 1, 0, 0, 1), "01:02:03.999000000")
     ]
 
 
@@ -1394,6 +1530,7 @@ def test_lateral_alias_mixed_positional_and_non_temporal_binds() -> None:
 
 
 def test_time_from_parts_preserves_nanoseconds(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
     assert cur.execute(
         "select "
         "cast(time_from_parts(12, 30, 45, 123456789) as varchar), "
@@ -1410,8 +1547,8 @@ def test_time_from_parts_preserves_nanoseconds(cur: snowflake.connector.cursor.S
             "12:00:00.000000001",
             datetime.time(12, 0),
             "12:00:00.000000001",
-            "01:00:00",
-            "23:00:00",
+            "01:00:00.000000000",
+            "23:00:00.000000000",
             "23:59:59.999999999",
             None,
         )
@@ -1678,6 +1815,7 @@ def test_temporal_scale_above_nine_rejected(
 
 
 def test_time_nanosecond_dateadd_wraps_large_int64(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
     assert cur.execute(
         "select cast(dateadd('nanosecond', 9223372036854775807, time '01:00:00') as varchar), "
         "time '01:00:00' as t, cast(dateadd('nanosecond', 9223372036854775807, t) as varchar)"

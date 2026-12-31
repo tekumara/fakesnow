@@ -52,6 +52,11 @@ class SetAutocommitPlan:
 
 
 @dataclass(frozen=True)
+class SetTimeOutputFormatPlan:
+    fmt: str | None
+
+
+@dataclass(frozen=True)
 class SetVariablePlan:
     name: str
     value: Expr
@@ -159,6 +164,7 @@ Plan = (
     | UseDatabasePlan
     | UseSchemaPlan
     | SetAutocommitPlan
+    | SetTimeOutputFormatPlan
     | SetVariablePlan
     | UnsetVariablePlan
     | CreateDatabasePlan
@@ -456,6 +462,11 @@ def _plan_alter_session(expression: exp.Alter) -> Plan:
                     return NopPlan(statement_type=StatementType.DDL)
                 if name == "AUTOCOMMIT" and isinstance(rhs, exp.Boolean):
                     return SetAutocommitPlan(enabled=rhs.this)
+                if name == "TIME_OUTPUT_FORMAT":
+                    if alter_session.args.get("unset"):
+                        return SetTimeOutputFormatPlan(fmt=None)
+                    if isinstance(rhs, exp.Literal) and rhs.is_string:
+                        return SetTimeOutputFormatPlan(fmt=rhs.this)
     raise NotImplementedError(expression.sql(dialect="snowflake"))
 
 

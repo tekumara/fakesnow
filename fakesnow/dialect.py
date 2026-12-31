@@ -36,6 +36,7 @@ from fakesnow.temporal import (
     datetrunc_sql,
     floor_spec_for_dtype,
     floor_sql,
+    is_text_cast,
     timefromparts_sql,
 )
 from fakesnow.types import SERVER_VERSION, StatementType
@@ -61,6 +62,24 @@ _STATEMENT_TYPES: dict[type[Expr], StatementType] = {
 }
 
 
+def _dcolon_cast(parser: Snowflake.Parser, this: Expr, to: Expr) -> Expr:
+    cast = parser.build_cast(strict=parser.STRICT_CAST, this=this, to=to)
+    cast.meta["dcolon"] = True
+    return cast
+
+
+class _SnowflakeCastAsWritten(Snowflake.Generator):
+    def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
+        if expression.meta.get("dcolon"):
+            return f"{self.sql(expression, 'this')}::{self.sql(expression, 'to')}"
+        return super().cast_sql(expression, safe_prefix=safe_prefix)
+
+
+def cast_projection_name(expression: Expr) -> str:
+    """Render an unaliased cast projection name matching Snowflake's written cast spelling."""
+    return _SnowflakeCastAsWritten(dialect=Snowflake).sql(expression.copy()).upper()
+
+
 class _Snowflake(Snowflake):
     class Parser(Snowflake.Parser):
         # DuckDB accepts unquoted ROWS as an identifier/alias, whereas Snowflake reserves it.
@@ -73,6 +92,10 @@ class _Snowflake(Snowflake):
         # SQLGlot strips the exp.Table wrapper for NON_TABLE_CREATABLES, dropping
         # schema/database qualifiers and bypassing _resolve_dynamic_identifiers on CREATE TAG.
         NON_TABLE_CREATABLES: ClassVar[set[str]] = Snowflake.Parser.NON_TABLE_CREATABLES - {"TAG"}
+        COLUMN_OPERATORS: ClassVar[dict[TokenType, Any]] = {
+            **Snowflake.Parser.COLUMN_OPERATORS,
+            TokenType.DCOLON: _dcolon_cast,
+        }
 
         def _parse_alter_table_rename(self) -> exp.AlterRename | exp.RenameColumn | None:
             # SQLGlot makes TO optional, which Snowflake requires, so record whether it was there.
@@ -480,6 +503,13 @@ class FakesnowDuckDB(DuckDB):
         timestamptrunc_sql = datetrunc_sql
 
         def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
+            if safe_prefix is None and is_text_cast(expression):
+                if not expression.to.expressions:
+                    return self.func("_fs_global.main._fs_cast_varchar", expression.this)
+                expression = expression.copy()
+                expression.set(
+                    "this", exp.Anonymous(this="_fs_global.main._fs_cast_varchar", expressions=[expression.this])
+                )
             if (
                 expression.to.this in TIMESTAMP_WITH_OFFSET_TYPES
                 and isinstance(expression.this, exp.Literal)

@@ -1844,6 +1844,19 @@ def captured_inserts(mock_log_sql: MagicMock) -> list[str]:
     ]
 
 
+def test_copy_into_transform_honors_time_output_format(
+    cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path
+) -> None:
+    path = tmp_path / "times.parquet"
+    pd.DataFrame({"t": ["12:00:00.123456789"]}).to_parquet(path)
+    cur.execute("CREATE TABLE t_copy_tof (s VARCHAR)")
+    cur.execute(f"PUT 'file://{path}' @%t_copy_tof AUTO_COMPRESS=FALSE")
+    cur.execute(
+        "COPY INTO t_copy_tof FROM (SELECT CAST(CAST($1:t AS TIME) AS VARCHAR) FROM @%t_copy_tof) FILE_FORMAT=(TYPE='PARQUET')"
+    )
+    assert cur.execute("SELECT s FROM t_copy_tof").fetchall() == [("12:00:00",)]
+
+
 def create_table(dcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur.execute("CREATE TABLE schema1.table1 (a INT, b INT)")
 
