@@ -419,17 +419,17 @@ class TableMetadataStore:
         ).fetchall()
         return int(rows[0][0]) if rows else None
 
-    def permanent_relation_exists(self, database: str, schema: str, table: str) -> bool:
+    def permanent_relation_kind(self, database: str, schema: str, table: str) -> RelationKind | None:
         enc = _enc_key(database, schema, table)
         rows = self._duck_conn.execute(
             """
-            SELECT 1 FROM duckdb_tables()
+            SELECT 'TABLE' FROM duckdb_tables()
             WHERE NOT temporary
               AND upper(database_name) = upper(?)
               AND upper(schema_name) = upper(?)
               AND table_name = ?
             UNION ALL
-            SELECT 1 FROM duckdb_views()
+            SELECT 'VIEW' FROM duckdb_views()
             WHERE NOT temporary
               AND upper(database_name) = upper(?)
               AND upper(schema_name) = upper(?)
@@ -438,7 +438,10 @@ class TableMetadataStore:
             """,
             [*enc, *enc],
         ).fetchall()
-        return bool(rows)
+        return rows[0][0] if rows else None
+
+    def permanent_relation_exists(self, database: str, schema: str, table: str) -> bool:
+        return self.permanent_relation_kind(database, schema, table) is not None
 
     def permanent_table_exists_exact(self, logical_db: str, logical_schema: str, logical_table: str) -> bool:
         rows = self._duck_conn.execute(

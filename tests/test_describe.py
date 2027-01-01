@@ -451,6 +451,46 @@ def test_description_create_alter_drop_table(dcur: snowflake.connector.cursor.Di
     assert dcur.description == [ResultMetadata(name='status', type_code=2, display_size=16777216, internal_size=16777216, precision=None, scale=None, is_nullable=True)]  # fmt: skip
 
 
+@pytest.mark.parametrize("table_kind", ["table", "temporary table"])
+def test_create_table_if_not_exists_status(dcur: snowflake.connector.cursor.DictCursor, table_kind: str):
+    dcur.execute(f"create {table_kind} if not exists t (id int)")
+    assert dcur.fetchall() == [{"status": "Table T successfully created."}]
+    dcur.execute(f"create {table_kind} if not exists t (id int)")
+    assert dcur.fetchall() == [{"status": "T already exists, statement succeeded."}]
+
+
+@pytest.mark.parametrize("table_kind", ["table", "temporary table"])
+def test_drop_table_if_exists_status(dcur: snowflake.connector.cursor.DictCursor, table_kind: str):
+    dcur.execute(f"create {table_kind} t (id int)")
+    dcur.execute("drop table if exists t")
+    assert dcur.fetchall() == [{"status": "T successfully dropped."}]
+    dcur.execute("drop table if exists t")
+    assert dcur.fetchall() == [{"status": "Drop statement executed successfully (T already dropped)."}]
+
+
+@pytest.mark.parametrize(
+    ("setup_stmt", "target_stmt", "expected_kind"),
+    [
+        ("create view v as select 1 as id", "create table if not exists v (id int)", "VIEW"),
+        ("create view v as select 1 as id", "create or replace table v (id int)", "VIEW"),
+        ("create table t (id int)", "create view if not exists t as select 1 as id", "TABLE"),
+        ("create table t (id int)", "create or replace view t as select 1 as id", "TABLE"),
+    ],
+)
+def test_create_relation_kind_mismatch_error(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    setup_stmt: str,
+    target_stmt: str,
+    expected_kind: str,
+):
+    cur.execute(setup_stmt)
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(target_stmt)
+    assert excinfo.value.errno == 1998
+    assert excinfo.value.sqlstate == "42710"
+    assert f"already exists as {expected_kind}" in str(excinfo.value)
+
+
 def test_description_create_drop_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("create view example(id) as select 1")
     assert dcur.fetchall() == [{"status": "View EXAMPLE successfully created."}]

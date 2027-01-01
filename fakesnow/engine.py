@@ -697,10 +697,11 @@ class Session:
 
         transformed = lower_ast(step.expression, current_schema=self._schema)
         bound = self.catalog.prepare(transformed, self._database, self._schema, params)
+        status_message = bound.status_message or step.status_message
 
         if bound.no_op:
             bound.commit(in_transaction=self._in_transaction)
-            return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
+            return self._cache(QueryResult.status(status_message, statement_type=statement_type))
 
         def _describe_select_columns(select: Expr) -> list[str]:
             desc_params = params if select.find(exp.Placeholder) else None
@@ -735,7 +736,7 @@ class Session:
                 self._reset_schema()
 
         if step.result_kind == "status":
-            return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
+            return self._cache(QueryResult.status(status_message, statement_type=statement_type))
 
         if step.result_kind == "insert":
             return self._cache(
