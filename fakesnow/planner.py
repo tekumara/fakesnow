@@ -15,7 +15,7 @@ from sqlglot.optimizer.scope import traverse_scope
 
 from fakesnow.backend import ident_logical
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, is_show_statement, parts_from_var
-from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, parse_options, statement_type_of
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, parse_options, scope_tables, statement_type_of
 from fakesnow.lowering import expand_statements
 from fakesnow.params import ParamBinder, Params
 from fakesnow.types import StatementType
@@ -228,12 +228,7 @@ def is_unqualified_table_expression(expression: Expr) -> tuple[bool, bool]:
 
 
 def _relevant_tables(expression: Expr) -> list[exp.Table]:
-    tables = [
-        source
-        for scope in traverse_scope(expression)
-        for source in scope.sources.values()
-        if isinstance(source, exp.Table)
-    ]
+    tables = [table for scope in traverse_scope(expression) for table in scope_tables(scope)]
 
     this = expression.args.get("this")
     if isinstance(this, exp.Table):
@@ -247,19 +242,7 @@ def _relevant_tables(expression: Expr) -> list[exp.Table]:
     if isinstance(scope := expression.args.get("scope"), exp.Table):
         tables.append(scope)
 
-    if isinstance(using := expression.args.get("using"), exp.Table) and using.name.upper() not in _cte_names(
-        expression
-    ):
-        tables.append(using)
-
     return tables
-
-
-def _cte_names(expression: Expr) -> set[str]:
-    with_ = expression.args.get("with_")
-    if not isinstance(with_, exp.With):
-        return set()
-    return {cte.alias_or_name.upper() for cte in with_.expressions}
 
 
 def _missing_qualifiers(node: exp.Table) -> tuple[bool, bool]:
