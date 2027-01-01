@@ -5,15 +5,15 @@ from base64 import b64decode
 
 import pandas as pd
 import pyarrow as pa
+import pytest
 import pytz
 
 from fakesnow.backend import describe_rows_to_columns
 from fakesnow.types import Column, SnowflakeType, TypeKind
 from fakesnow.wire.codec import (
-    timestamp_to_sf_struct,
     to_arrow_ipc,
+    to_json_rows,
     to_sf_arrow,
-    to_sf_schema,
 )
 
 
@@ -24,7 +24,7 @@ def columns(types: list[str]) -> tuple[Column, ...]:
 def test_with_sf_schema() -> None:
     # see https://arrow.apache.org/docs/python/api/datatypes.html
     def f(t: pa.DataType, cols: tuple[Column, ...]) -> dict[bytes, bytes] | None:
-        return to_sf_schema(pa.schema([pa.field(str(t), t)]), cols).field(0).metadata
+        return to_sf_arrow(pa.table({str(t): pa.array([], type=t)}), cols).schema.field(0).metadata
 
     assert f(pa.string(), columns(["VARCHAR"])) == {
         b"logicalType": b"TEXT",
@@ -36,6 +36,12 @@ def test_with_sf_schema() -> None:
         b"logicalType": b"FIXED",
         b"precision": b"10",
         b"scale": b"2",
+        b"charLength": b"0",
+    }
+    assert f(pa.timestamp("us"), columns(["TIMESTAMP"])) == {
+        b"logicalType": b"TIMESTAMP_NTZ",
+        b"precision": b"0",
+        b"scale": b"9",
         b"charLength": b"0",
     }
 
@@ -86,44 +92,6 @@ def test_ipc_multiple_batches() -> None:
 # TODO: cover to_sf
 
 
-def test_timestamp_to_sf_struct():
-    timestamp = datetime.datetime(2013, 4, 5, 1, 2, 3, 123456, tzinfo=pytz.utc)
-    # this is what duckdb returns
-    timestamp_array = pa.array([timestamp], type=pa.timestamp("us", tz="UTC"))
-
-    result = timestamp_to_sf_struct(timestamp_array, include_tz=True)
-
-    assert result == pa.StructArray.from_arrays(
-        arrays=[
-            pa.array([1365123723], type=pa.int64()),
-            pa.array([123456000], type=pa.int32()),
-            pa.array([1440], type=pa.int32()),
-        ],
-        fields=[
-            pa.field("epoch", nullable=False, type=pa.int64()),
-            pa.field("fraction", nullable=False, type=pa.int32()),
-            pa.field("timezone", nullable=False, type=pa.int32()),
-        ],
-    )
-
-    timestamp = datetime.datetime(2013, 4, 5, 1, 2, 3, 123456)
-    # this is what duckdb returns
-    timestamp_array = pa.array([timestamp], type=pa.timestamp("us"))
-
-    result = timestamp_to_sf_struct(timestamp_array, include_tz=False)
-
-    assert result == pa.StructArray.from_arrays(
-        arrays=[
-            pa.array([1365123723], type=pa.int64()),
-            pa.array([123456000], type=pa.int32()),
-        ],
-        fields=[
-            pa.field("epoch", nullable=False, type=pa.int64()),
-            pa.field("fraction", nullable=False, type=pa.int32()),
-        ],
-    )
-
-
 def test_timestamp_to_sf_struct_rounded() -> None:
     # 7843 microseconds = 0.007843 secs = 7843000 nanoseconds
     # but float value 0.007843 x 1_000_000_000 = 7842999.999...
@@ -133,9 +101,62 @@ def test_timestamp_to_sf_struct_rounded() -> None:
     timestamp_array = pa.array([timestamp], type=pa.timestamp("us"))
 
     # This should not raise ArrowInvalid
-    result = timestamp_to_sf_struct(timestamp_array, include_tz=False)
+    sf_table = to_sf_arrow(
+        pa.table({"TS": timestamp_array}),
+        (Column("TS", SnowflakeType(TypeKind.TIMESTAMP_NTZ, precision=0, scale=9)),),
+    )
 
-    assert result[0]["fraction"].as_py() == 7843000
+    row = sf_table.column("TS").to_pylist()[0]
+    assert row is not None
+    assert row["fraction"] == 7843000
+
+
+@pytest.mark.parametrize(
+    ("scale", "expected_fractions"),
+    [
+        (3, [123000000, 123000000]),
+        (0, [0, 0]),
+    ],
+)
+def test_timestamp_to_sf_struct_floors_to_scale(scale: int, expected_fractions: list[int]) -> None:
+    ts_array = pa.array(
+        [
+            datetime.datetime(2024, 1, 1, 0, 0, 0, 123456, tzinfo=pytz.utc),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 123456, tzinfo=pytz.utc),
+            None,
+        ],
+        type=pa.timestamp("us", tz="UTC"),
+    )
+    sf_table = to_sf_arrow(
+        pa.table({"TS": ts_array}),
+        (Column("TS", SnowflakeType(TypeKind.TIMESTAMP_LTZ, precision=0, scale=scale)),),
+    )
+    assert sf_table.column("TS").to_pylist() == [
+        {"epoch": 1704067200, "fraction": expected_fractions[0]},
+        {"epoch": -1, "fraction": expected_fractions[1]},
+        None,
+    ]
+
+
+def test_to_json_rows_floors_unfloored_temporal_values() -> None:
+    table = pa.table(
+        {
+            "TS0": pa.array([datetime.datetime(1969, 12, 31, 23, 59, 59, 987654)], type=pa.timestamp("us")),
+            "TS3": pa.array([datetime.datetime(2024, 1, 1, 0, 0, 0, 123999)], type=pa.timestamp("us")),
+            "TZ3": pa.array(
+                [datetime.datetime(2024, 1, 1, 0, 0, 0, 123999, tzinfo=pytz.utc)],
+                type=pa.timestamp("us", tz="UTC"),
+            ),
+            "T3": pa.array([3_661_123_999_999], type=pa.time64("ns")),
+        }
+    )
+    cols = (
+        Column("TS0", SnowflakeType(TypeKind.TIMESTAMP_NTZ, precision=0, scale=0)),
+        Column("TS3", SnowflakeType(TypeKind.TIMESTAMP_NTZ, precision=0, scale=3)),
+        Column("TZ3", SnowflakeType(TypeKind.TIMESTAMP_TZ, precision=0, scale=3)),
+        Column("T3", SnowflakeType(TypeKind.TIME, precision=0, scale=3)),
+    )
+    assert to_json_rows(table, cols) == [["-1", "1704067200.123", "1704067200.123 1440", "3661.123"]]
 
 
 def test_to_sf_timestamp_ltz_uses_two_field_struct() -> None:
@@ -416,15 +437,27 @@ def test_to_sf_timestamp_units() -> None:
     assert sf["TS_NS"].to_pylist() == [{"epoch": -1191369599, "fraction": 123_456_789}]
 
 
-def test_to_sf_time_ns() -> None:
+def test_to_sf_time_units_and_scale() -> None:
     table = pa.table(
         {
-            "T_US": pa.array([86_399_999_999], type=pa.time64("us")),
-            "T_NS": pa.array([86_399_999_999_995], type=pa.time64("ns")),
+            "T0": pa.array([3_661_123_456], type=pa.time64("us")),
+            "T3": pa.array([3_661_123_456], type=pa.time64("us")),
+            "T6": pa.array([3_661_123_456], type=pa.time64("us")),
+            "T9_US": pa.array([3_661_123_456], type=pa.time64("us")),
+            "T9_NS": pa.array([86_399_999_999_995], type=pa.time64("ns")),
         }
     )
-    cols = columns(["TIME", "TIME_NS"])
+    cols = (
+        Column("T0", SnowflakeType(TypeKind.TIME, precision=0, scale=0)),
+        Column("T3", SnowflakeType(TypeKind.TIME, precision=0, scale=3)),
+        Column("T6", SnowflakeType(TypeKind.TIME, precision=0, scale=6)),
+        Column("T9_US", SnowflakeType(TypeKind.TIME, precision=0, scale=9)),
+        Column("T9_NS", SnowflakeType(TypeKind.TIME, precision=0, scale=9)),
+    )
     sf = to_sf_arrow(table, cols)
 
-    assert sf["T_US"].to_pylist() == [86_399_999_999_000]
-    assert sf["T_NS"].to_pylist() == [86_399_999_999_995]
+    assert sf["T0"].to_pylist() == [3_661]
+    assert sf["T3"].to_pylist() == [3_661_123]
+    assert sf["T6"].to_pylist() == [3_661_123_456]
+    assert sf["T9_US"].to_pylist() == [3_661_123_456_000]
+    assert sf["T9_NS"].to_pylist() == [86_399_999_999_995]

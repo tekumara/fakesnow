@@ -13,12 +13,12 @@ import sqlglot
 from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import traverse_scope
 
+from fakesnow.backend import ident_logical
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, is_show_statement, parts_from_var
-from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical, parse_options, statement_type_of
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, parse_options, statement_type_of
 from fakesnow.lowering import expand_statements
+from fakesnow.params import ParamBinder, Params
 from fakesnow.types import StatementType
-
-Params = Sequence[Any] | dict[Any, Any] | None
 
 MAX_IDENTIFIER_LENGTH = 255
 
@@ -49,6 +49,11 @@ class UseSchemaPlan:
 @dataclass(frozen=True)
 class SetAutocommitPlan:
     enabled: bool
+
+
+@dataclass(frozen=True)
+class SetTimeOutputFormatPlan:
+    fmt: str | None
 
 
 @dataclass(frozen=True)
@@ -159,6 +164,7 @@ Plan = (
     | UseDatabasePlan
     | UseSchemaPlan
     | SetAutocommitPlan
+    | SetTimeOutputFormatPlan
     | SetVariablePlan
     | UnsetVariablePlan
     | CreateDatabasePlan
@@ -172,31 +178,6 @@ Plan = (
     | ShowPlan
     | SqlPlan
 )
-
-
-class ParamBinder:
-    """Immutable positional placeholder resolver (replaces mutating params.pop())."""
-
-    def __init__(self, expression: Expr, params: Params) -> None:
-        self._params = params
-        self._positions: dict[int, int] = {
-            id(ph): idx for idx, ph in enumerate(expression.find_all(exp.Placeholder, bfs=False))
-        }
-        self._consumed: set[int] = set()
-
-    def consume(self, placeholder: exp.Placeholder) -> Any:  # noqa: ANN401
-        if not isinstance(self._params, Sequence) or isinstance(self._params, (str, bytes)):
-            raise AssertionError("params must be provided as a list or tuple to resolve qmarks")
-        idx = self._positions[id(placeholder)]
-        self._consumed.add(idx)
-        return self._params[idx]
-
-    def remaining(self) -> list[Any] | dict[Any, Any] | None:
-        if self._params is None:
-            return None
-        if isinstance(self._params, dict):
-            return dict(self._params)
-        return [v for i, v in enumerate(self._params) if i not in self._consumed]
 
 
 def substitute_variables(expression: Expr, variables: dict[str, Expr]) -> Expr:
@@ -481,6 +462,11 @@ def _plan_alter_session(expression: exp.Alter) -> Plan:
                     return NopPlan(statement_type=StatementType.DDL)
                 if name == "AUTOCOMMIT" and isinstance(rhs, exp.Boolean):
                     return SetAutocommitPlan(enabled=rhs.this)
+                if name == "TIME_OUTPUT_FORMAT":
+                    if alter_session.args.get("unset"):
+                        return SetTimeOutputFormatPlan(fmt=None)
+                    if isinstance(rhs, exp.Literal) and rhs.is_string:
+                        return SetTimeOutputFormatPlan(fmt=rhs.this)
     raise NotImplementedError(expression.sql(dialect="snowflake"))
 
 
@@ -861,6 +847,7 @@ def plan_statement(
     # 4. Resolve IDENTIFIER(...) and capture remaining parameters before checking qualifiers.
     binder = ParamBinder(expression, params)
     expression = _resolve_dynamic_identifiers(expression, binder)
+    remaining_params = binder.remaining()
 
     # 5. Validate unqualified table/schema references and identifier length limits.
     check_db_and_schema(expression, database_set=database_set, schema_set=schema_set)
@@ -915,10 +902,10 @@ def plan_statement(
         return _plan_put_stage(expression, current_database, current_schema, params)
 
     if isinstance(expression, exp.Copy):
-        return CopyIntoPlan(expression=expression, params=binder.remaining())
+        return CopyIntoPlan(expression=expression, params=remaining_params)
 
     if is_show_statement(expression):
-        return ShowPlan(expression=expression, params=binder.remaining())
+        return ShowPlan(expression=expression, params=remaining_params)
 
     if _is_tag_nop(expression):
         return NopPlan(statement_type=StatementType.DDL, commits_tx=True)
@@ -932,4 +919,4 @@ def plan_statement(
 
     stmt_type = statement_type_of(stripped_expr)
     steps = tuple(_build_sql_step(stmt, current_database=current_database) for stmt in expand_statements(stripped_expr))
-    return SqlPlan(statement_type=stmt_type, steps=steps, params=binder.remaining())
+    return SqlPlan(statement_type=stmt_type, steps=steps, params=remaining_params)
