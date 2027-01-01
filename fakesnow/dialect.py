@@ -414,6 +414,14 @@ class FakesnowDuckDB(DuckDB):
                 return "DECIMAL(38, 0)"
             return super().datatype_sql(expression)
 
+        def approxquantile_sql(self, expression: exp.ApproxQuantile) -> str:
+            if isinstance(expression.args.get("quantile"), exp.Placeholder):
+                # DuckDB takes the rank as a REAL only, and binds a Python float as a DOUBLE.
+                expression = expression.copy()
+                real = exp.DataType(this=exp.DataType.Type.USERDEFINED, kind="REAL")
+                expression.set("quantile", exp.cast(expression.args["quantile"], real))
+            return super().approxquantile_sql(expression)
+
         def split_sql(self, expression: exp.Split) -> str:
             return f"TO_JSON({super().split_sql(expression)})"
 

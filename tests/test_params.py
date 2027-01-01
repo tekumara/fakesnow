@@ -1,6 +1,7 @@
 import datetime
 
 import pytest
+import snowflake.connector
 import snowflake.connector.errors
 import sqlglot
 
@@ -105,3 +106,16 @@ def test_mixed_reused_numbered_and_qmark_binds() -> None:
         conn.cursor() as cur,
     ):
         assert cur.execute("select :1 as a, :1 as b, ? as c", [1]).fetchall() == [(1, 1, 1)]
+
+
+def test_param_approx_percentile_rank() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "select approx_percentile(column1, ?), approx_percentile(column1, ?) from values (1), (2), (3), (4), (5)",
+            (0.5, 1),
+        )
+        assert cur.fetchall() == [(3, 5)]
