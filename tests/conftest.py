@@ -8,10 +8,8 @@ from mypy_boto3_s3 import S3Client
 from sqlalchemy.engine import Engine, create_engine
 
 import fakesnow
-import fakesnow.fixtures
-import tests.fixtures.moto
 
-pytest_plugins = fakesnow.fixtures.__name__, tests.fixtures.moto.__name__
+pytest_plugins = ("fakesnow.fixtures", "tests.fixtures.moto")
 
 
 @pytest.fixture
