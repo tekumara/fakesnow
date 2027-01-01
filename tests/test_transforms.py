@@ -104,16 +104,7 @@ def test_fakesnow_duckdb_encodes_quoted_identifiers_at_codegen() -> None:
     assert raw.sql(dialect=FakesnowDuckDB) == 'SELECT "parquet_col"'
 
 
-def test_sha256_passthrough_and_arity() -> None:
-    # values with hash length other than 256 are not transformed to SHA256
-    assert (
-        _gen("insert into table1 (name) select sha2('foo', 224)") == "INSERT INTO table1 (name) SELECT SHA2('foo', 224)"
-    )
-    assert (
-        _gen("insert into table1 (name) select sha2_hex('foo', 224)")
-        == "INSERT INTO table1 (name) SELECT SHA2('foo', 224)"
-    )
-
+def test_sha2_hex_arity() -> None:
     # values with unrecognised args signature fail parsing
     with pytest.raises(snowflake.connector.errors.ProgrammingError):
         parse_one("insert into table1 (name) select sha2_hex()")
@@ -130,12 +121,6 @@ def test_sha256_binary() -> None:
     assert (
         _gen("insert into table1 (name) select sha2_binary('foo', 256)")
         == "INSERT INTO table1 (name) SELECT UNHEX(SHA256('foo'))"
-    )
-
-    # values with hash length other than 256 are not transformed to SHA256
-    assert (
-        _gen("insert into table1 (name) select sha2_binary('foo', 224)")
-        == "INSERT INTO table1 (name) SELECT SHA2_BINARY('foo', 224)"
     )
 
     # values with unrecognised args signature fail parsing

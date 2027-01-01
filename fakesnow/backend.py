@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -271,6 +272,10 @@ def _duck_schema_name(logical_schema: str) -> str:
     return "_FS_INFORMATION_SCHEMA" if logical_schema == "INFORMATION_SCHEMA" else encode_ident(logical_schema)
 
 
+def _sha2_hex(message: str, size: int) -> str:
+    return hashlib.new(f"sha{size}", message.encode()).hexdigest()
+
+
 class DuckDBInstance:
     """Owns the shared root DuckDB connection, global metadata database, and internal macros."""
 
@@ -287,6 +292,7 @@ class DuckDBInstance:
         for sql in init_sql:
             self.conn.execute(sql)
         self.conn.execute(_MACROS_SQL)
+        self.conn.create_function("_fs_sha2_hex", _sha2_hex)
         self.conn.execute("SET GLOBAL TimeZone = 'UTC'")
 
     def open_session(self) -> DuckDBSession:
