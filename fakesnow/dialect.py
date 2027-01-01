@@ -26,8 +26,9 @@ from sqlglot import Expr, TokenType, exp
 from sqlglot.dialects.duckdb import DuckDB
 from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
+from sqlglot.optimizer.scope import Scope
 
-from fakesnow.backend import encode_ident, sql_decode
+from fakesnow.backend import encode_ident, ident_logical, sql_decode
 from fakesnow.temporal import (
     TIMESTAMP_WITH_OFFSET_TYPES,
     TS_FLOOR_TYPES,
@@ -588,6 +589,19 @@ class FakesnowDuckDB(DuckDB):
                     "REGEXP_REPLACE with additional parameters (eg: <position>, <occurrence>, <parameters>)"
                 )
             return super().regexpreplace_sql(expression)
+
+
+def scope_tables(scope: Scope) -> list[exp.Table]:
+    """Return real (non-CTE) table references in a sqlglot Scope using Snowflake identifier rules."""
+    cte_names = {
+        name
+        for cte_scope in scope.cte_sources.values()
+        if (cte := cte_scope.expression.find_ancestor(exp.CTE))
+        and (alias := cte.args.get("alias"))
+        and (name := ident_logical(alias.this))
+    }
+    candidates = [scope.expression, *scope.tables] if isinstance(scope.expression, exp.Table) else scope.tables
+    return [t for t in candidates if t.db or t.catalog or ident_logical(t.this) not in cte_names]
 
 
 def parse_one(command: str) -> Expr:

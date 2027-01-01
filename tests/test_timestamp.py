@@ -1611,3 +1611,19 @@ def test_scaled_temp_table_dml_floors_and_reports_scale(
     cur.execute("select ts from t_tmp_floor")
     assert cur.description is not None
     assert (cur.description[0].type_code, cur.description[0].scale) == (8, 0)
+
+
+def test_pivoted_cte_ignores_same_named_view_metadata(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create view cte_unpivot_view as select current_timestamp()::timestamp_tz as ts, 10 as a, 20 as b")
+    cur.execute(
+        """
+        with cte_unpivot_view as (select current_timestamp()::timestamp_ltz as ts, 10 as a, 20 as b)
+        select ts, metric, val
+        from cte_unpivot_view unpivot (val for metric in (a, b))
+        order by metric
+        """
+    )
+    assert cur.description is not None
+    assert cur.description[0].type_code == 6

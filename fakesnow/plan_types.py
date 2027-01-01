@@ -21,7 +21,7 @@ from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import traverse_scope
 
 from fakesnow.backend import decode_ident, ident_logical
-from fakesnow.dialect import FakesnowDuckDB
+from fakesnow.dialect import FakesnowDuckDB, scope_tables
 from fakesnow.temporal import (
     DATETIME_DATA_TYPES,
     TIMESTAMP_WITH_OFFSET_TYPES,
@@ -242,9 +242,7 @@ def _infer_column_types(
 
     plan_ast = expression.copy().transform(mark_expressions, copy=False)
     for scope in traverse_scope(plan_ast):
-        for source in list(scope.sources.values()):
-            if not isinstance(source, exp.Table):
-                continue
+        for source in scope_tables(scope):
             view_cols = catalog.view_column_meta(source, current_database, current_schema)
             if not view_cols:
                 continue

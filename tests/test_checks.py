@@ -1,6 +1,8 @@
 import pytest
+import snowflake.connector
 import sqlglot
 
+import fakesnow
 from fakesnow.planner import is_unqualified_table_expression
 
 
@@ -88,3 +90,49 @@ def test_check_table_function_does_not_require_current_database() -> None:
 )
 def test_check_unqualified_joins(sql: str, expected: tuple[bool, bool]) -> None:
     assert is_unqualified_table_expression(sqlglot.parse_one(sql)) == expected
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        # pivoted/unpivoted CTE (including alias colliding with CTE name)
+        (
+            "WITH t AS (SELECT 1 AS a, 2 AS b) SELECT * FROM t UNPIVOT (v FOR m IN (a, b)) AS t",
+            (False, False),
+        ),
+        # case-folding and quoting
+        ("WITH T AS (SELECT 1 AS id) SELECT id FROM t", (False, False)),
+        ('WITH "T" AS (SELECT 1 AS id) SELECT id FROM t', (False, False)),
+        ('WITH "t" AS (SELECT 1 AS a, 2 AS b) SELECT * FROM "t" UNPIVOT (v FOR m IN (a, b))', (False, False)),
+        ('WITH "t" AS (SELECT 1 AS a, 2 AS b) SELECT * FROM t UNPIVOT (v FOR m IN (a, b))', (True, True)),
+        ('WITH t AS (SELECT 1 AS id) SELECT id FROM "t"', (True, True)),
+        # qualified or non-CTE table references
+        ("WITH t AS (SELECT 1 AS a, 2 AS b) SELECT * FROM db1..t UNPIVOT (v FOR m IN (a, b))", (False, True)),
+        ("WITH t AS (SELECT * FROM t UNPIVOT (v FOR m IN (a, b))) SELECT * FROM t", (True, True)),
+        ("SELECT * FROM t UNPIVOT (v FOR m IN (a, b))", (True, True)),
+    ],
+)
+def test_check_cte_qualification(sql: str, expected: tuple[bool, bool]) -> None:
+    assert is_unqualified_table_expression(sqlglot.parse_one(sql, read="snowflake")) == expected
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        (
+            "with t as (select 1 as id, 10 as a, 20 as b) "
+            "select id, metric, val from t unpivot (val for metric in (a, b)) order by metric",
+            [(1, "A", 10), (1, "B", 20)],
+        ),
+        (
+            "with t as (select 1 as id, 'a' as metric, 10 as val union all select 1, 'b', 20) "
+            "select * from t pivot (sum(val) for metric in ('a', 'b'))",
+            [(1, 10, 20)],
+        ),
+        ("with T as (select 1 as id) select id from t", [(1,)]),
+    ],
+)
+def test_cte_without_current_schema(sql: str, expected: list[tuple[object, ...]]) -> None:
+    with fakesnow.patch(), snowflake.connector.connect(database="db1") as conn, conn.cursor() as cur:
+        cur.execute(sql)
+        assert cur.fetchall() == expected
