@@ -501,8 +501,9 @@ def write_pandas(
     df = df.copy()
     for col in df.select_dtypes(include=["float16"]).columns:
         df[col] = df[col].map(lambda value: struct.pack("<e", value) if pd.notna(value) else None)
-    for col in df.select_dtypes(include=["object"]).columns:
-        df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
+    for col, dtype in df.dtypes.items():
+        if pd.api.types.is_object_dtype(dtype):
+            df[col] = df[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
 
     escaped_cols = ",".join(_sf_ident(str(col)) for col in df.columns.to_list())
     count = conn.session.insert_dataframe(name, escaped_cols, df)

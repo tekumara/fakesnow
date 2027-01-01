@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import datetime
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from glob import escape as glob_escape
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -13,9 +13,10 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
 import fakesnow.backend as backend
+from fakesnow.backend import ident_logical, raw_identifier
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, LoadHistoryRecord
-from fakesnow.dialect import FakesnowDuckDB, parse_options, raw_identifier
-from fakesnow.planner import ParamBinder, Params
+from fakesnow.dialect import FakesnowDuckDB, parse_options
+from fakesnow.params import ParamBinder, Params
 from fakesnow.storage import StageStorage
 from fakesnow.types import Column, QueryResult, SnowflakeType, StatementType
 
@@ -52,12 +53,22 @@ def copy_into(
     remaining_params = binder.remaining()
 
     from_source = _from_source(expr)
-    source = (
-        catalog.resolve_stage_url_for_copy(from_source[1:], current_database, current_schema, target, storage)
-        if from_source.startswith("@")
-        else from_source
-    )
-    urls = _source_urls(source, cparams.files) if cparams.files else _source_glob(source, duck_conn, storage)
+    if from_source.startswith("@"):
+        stage_root, subpath = catalog.resolve_stage_url_for_copy(
+            from_source[1:], current_database, current_schema, target, storage
+        )
+        source = f"{stage_root.rstrip('/')}/{subpath}" if subpath else stage_root
+    else:
+        stage_root, subpath = from_source, ""
+        source = from_source
+    if cparams.files:
+        urls = (
+            [storage.resolve_internal_path(stage_root, subpath, file) for file in cparams.files]
+            if storage.is_internal(stage_root)
+            else _source_urls(source, cparams.files)
+        )
+    else:
+        urls = _source_glob(source, duck_conn, storage)
     if not cparams.files and not cparams.force:
         # Without an explicit FILES=(...) list, Snowflake silently omits already-loaded files
         # and reports 0 files processed if none remain.
@@ -65,8 +76,22 @@ def copy_into(
     if not urls:
         return QueryResult.status("Copy executed with 0 files processed.", statement_type=StatementType.COPY)
 
+    entries = [
+        (
+            url,
+            key := storage.load_history_key(url),
+            bool(cparams.files) and not cparams.force and catalog.has_loaded_file(target, key),
+        )
+        for url in urls
+    ]
+    urls_to_load = [url for url, _, skip in entries if not skip]
+
+    is_subquery = isinstance(expr.args["files"][0], exp.Subquery)
+    if is_subquery and isinstance(cparams.file_format, ReadCSV):
+        cparams = replace(cparams, file_format=replace(cparams.file_format, all_varchar=True))
+
     parquet_info = None
-    if isinstance(cparams.file_format, ReadParquet) and not isinstance(expr.args["files"][0], exp.Subquery):
+    if isinstance(cparams.file_format, ReadParquet) and not is_subquery:
         columns = catalog.table_columns(target)
         if cparams.match_by_column_name != MatchByColumnName.NONE:
             target_cols: list[str] | None = [col[0] for col in columns]
@@ -79,25 +104,26 @@ def copy_into(
                     sqlstate="0A000",
                 )
             target_cols = None
-        parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls}
+        parquet_columns = {url: _get_parquet_column_names(url, duck_conn, storage) for url in urls_to_load}
         parquet_info = ParquetLoadInfo(parquet_columns, target_columns=target_cols)
 
-    inserts = _inserts(expr, cparams, urls, storage, parquet_info)
+    inserts_to_load = _inserts(expr, cparams, urls_to_load, storage, parquet_info)
+    if inserts_to_load:
+        catalog.enforce_dml_scale(inserts_to_load, target)
+    insert_iter = iter(inserts_to_load)
 
     histories: list[LoadHistoryRecord] = []
     load_time = datetime.datetime.now(datetime.UTC).isoformat()
     try:
-        for i, url in zip(inserts, urls, strict=False):
-            history_key = storage.load_history_key(url)
-            # Check if file has been loaded into this table before
-            if catalog.has_loaded_file(target, history_key) and not cparams.force:
+        for url, history_key, skip in entries:
+            if skip:
                 affected_count = 0
                 status = "LOAD_SKIPPED"
                 error_limit = None
                 error_count = 1
                 first_error_message = "File was loaded before."
             else:
-                sql = i.sql(dialect=FakesnowDuckDB)
+                sql = next(insert_iter).sql(dialect=FakesnowDuckDB)
                 backend.log_sql(sql, remaining_params)
                 duck_conn.execute(sql, remaining_params)
                 (affected_count,) = duck_conn.fetchall()[0]
@@ -149,8 +175,10 @@ def copy_into(
             rows,
             statement_type=StatementType.COPY,
         )
-    except duckdb.HTTPException as e:
-        raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=91016, sqlstate="22000") from None
+    except duckdb.IOException as e:
+        if isinstance(e, duckdb.HTTPException) or "No files found" in str(e):
+            raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=91016, sqlstate="22000") from None
+        raise
     except duckdb.ConversionException as e:
         raise snowflake.connector.errors.ProgrammingError(msg=e.args[0], errno=100038, sqlstate="22018") from None
 
@@ -162,7 +190,7 @@ def _result_file_name(url: str, storage: StageStorage) -> str:
 
 def _params(
     expr: exp.Copy,
-    binder: ParamBinder | None = None,
+    binder: ParamBinder,
     catalog: Catalog | None = None,
     current_database: str | None = None,
     current_schema: str | None = None,
@@ -201,16 +229,15 @@ def _params(
             else:
                 raise NotImplementedError(f"{var_type} FILE_FORMAT")
         elif var == "FORCE":
-            force = True
+            force = _bool_option(param.expression, "FORCE", binder)
         elif var == "FILES":
             files = [lit.name for lit in param.find_all(exp.Literal)]
         elif var == "PURGE":
-            purge = True
+            purge = _bool_option(param.expression, "PURGE", binder)
         elif var == "ON_ERROR":
             if isinstance(param.expression, (exp.Var, exp.Literal)):
                 on_error = param.expression.name.upper()
             elif isinstance(param.expression, exp.Placeholder):
-                assert binder is not None
                 on_error = binder.consume(param.expression)
             else:
                 raise NotImplementedError(f"{param.expression.__class__=}")
@@ -240,6 +267,30 @@ def _params(
         purge=purge,
         on_error=on_error,
         match_by_column_name=match_by_column_name,
+    )
+
+
+def _bool_option(expr: Expr | None, name: str, binder: ParamBinder) -> bool:
+    if isinstance(expr, exp.Boolean):
+        return bool(expr.this)
+    if isinstance(expr, exp.Placeholder):
+        val = binder.consume(expr)
+        if isinstance(val, bool):
+            return val
+        param_type = "fixed" if isinstance(val, int) else "real" if isinstance(val, float) else "text"
+        raise snowflake.connector.errors.ProgrammingError(
+            msg=(
+                f"SQL compilation error:\nCan not convert parameter '{expr.name}' "
+                f"of type [{param_type}] into expected type [boolean]"
+            ),
+            errno=1038,
+            sqlstate="22023",
+        )
+    raw = expr.sql(dialect="snowflake") if expr is not None else None
+    raise snowflake.connector.errors.ProgrammingError(
+        msg=f"SQL compilation error:\ninvalid value [{raw}] for parameter '{name}'",
+        errno=1008,
+        sqlstate="22023",
     )
 
 
@@ -318,17 +369,22 @@ def _inserts(
     urls: list[str],
     storage: StageStorage,
     parquet_info: ParquetLoadInfo | None = None,
-) -> list[Expr]:
+) -> list[exp.Insert]:
     """Generate INSERT statements for COPY INTO."""
     target = expr.this
     from_ = expr.args["files"][0]
-    by_name = bool(parquet_info and parquet_info.target_columns)
+
+    subquery_exprs: list[Expr] | None = None
+    if isinstance(from_, exp.Subquery):
+        select = from_.this
+        assert isinstance(select, exp.Select), f"{select.__class__} is not a Select"
+        alias_node = select.args["from_"].this.args.get("alias")
+        stage_alias = ident_logical(alias_node.this) if isinstance(alias_node, exp.TableAlias) else None
+        subquery_exprs = _strip_json_extract(select, params.file_format, stage_alias).expressions
 
     def _select_exprs(url: str) -> list[Expr]:
-        if isinstance(from_, exp.Subquery):
-            select = from_.this
-            assert isinstance(select, exp.Select), f"{select.__class__} is not a Select"
-            return _strip_json_extract(select).expressions
+        if subquery_exprs is not None:
+            return subquery_exprs
 
         if parquet_info is not None:
             parquet_cols = parquet_info.parquet_columns[url]
@@ -355,9 +411,7 @@ def _inserts(
             ]
             return [exp.Anonymous(this="json_object", expressions=json_args)]
 
-        return [exp.Column(this=exp.Identifier(this=f"column{i}")) for i in range(len(target.expressions))] or [
-            exp.Column(this=exp.Star())
-        ]
+        return [exp.Var(this=f"#{i + 1}") for i in range(len(target.expressions))] or [exp.Column(this=exp.Star())]
 
     return [
         exp.Insert(
@@ -365,7 +419,6 @@ def _inserts(
             expression=exp.Select(expressions=_select_exprs(url)).from_(
                 exp.Table(this=params.file_format.read_expression(url, is_internal=storage.is_internal(url)))
             ),
-            by_name=by_name,
         )
         for url in urls
     ]
@@ -392,15 +445,29 @@ class ParquetLoadInfo:
     target_columns: list[str] | None = None  # set when MATCH_BY_COLUMN_NAME is active
 
 
-def _strip_json_extract(expr: exp.Select) -> exp.Select:
-    """
-    Strip $1 prefix from SELECT statement columns.
-    """
-    dollar1 = exp.Parameter(this=exp.Literal(this="1", is_string=False))
-
-    for p in expr.find_all(exp.Parameter):
-        if p == dollar1 and p.parent and (key := p.parent.expression.find(exp.JSONPathKey)):
-            p.parent.replace(raw_identifier(key.this))
+def _strip_json_extract(expr: exp.Select, file_format: FileTypeHandler, stage_alias: str | None = None) -> exp.Select:
+    """Rewrite stage column references ($1, $2, ...) for DuckDB file readers."""
+    for p in list(expr.find_all(exp.Parameter)):
+        if not (isinstance(p.this, exp.Literal) and p.this.is_int):
+            continue
+        pos = int(p.this.this)
+        if pos < 1:
+            continue
+        owner = p
+        if isinstance(p.parent, exp.Column) and p.parent.table:
+            if stage_alias is None or ident_logical(p.parent.args.get("table")) != stage_alias:
+                continue
+            owner = p.parent
+        if (
+            pos == 1
+            and isinstance(owner.parent, (exp.JSONExtract, exp.JSONExtractScalar))
+            and owner.arg_key == "this"
+            and owner.parent.expression is not None
+            and (key := owner.parent.expression.find(exp.JSONPathKey))
+        ):
+            owner.parent.replace(raw_identifier(key.this))
+        elif isinstance(file_format, ReadCSV):
+            owner.replace(exp.Var(this=f"#{pos}"))
 
     return expr
 
@@ -494,6 +561,7 @@ class ReadCSV(FileTypeHandler):
         default_factory=lambda: ["", "\\N"]  # combines Snowflake's defaults of EMPTY_FIELD_AS_NULL=TRUE + NULL_IF='\N'
     )
     compression: str | None = None  # when unspecified, DuckDB auto-detects based on file extension
+    all_varchar: bool = False
 
     def read_expression(self, url: str, *, is_internal: bool = False) -> Expr:
         # don't parse header and use as column names, keep them as column0, column1, etc
@@ -505,7 +573,7 @@ class ReadCSV(FileTypeHandler):
         if self.quote is not None:
             args.append(self.make_eq("quote", self.quote))
 
-        if self.sep and self.sep != ",":
+        if self.sep:
             args.append(self.make_eq("sep", self.sep))
 
         if self.null_if is not None:
@@ -513,6 +581,9 @@ class ReadCSV(FileTypeHandler):
 
         if self.compression:
             args.append(self.make_eq("compression", self.compression))
+
+        if self.all_varchar:
+            args.append(self.make_eq("all_varchar", True))
 
         return exp.func("read_csv", self.file_literal(url, is_internal=is_internal), *args)
 

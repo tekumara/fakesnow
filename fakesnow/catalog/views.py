@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from fakesnow.backend import encode_ident, sql_decode
+from fakesnow.types import (
+    DEFAULT_BINARY_LENGTH,
+    DEFAULT_TIME_SCALE,
+    DEFAULT_VARCHAR_LENGTH,
+    MAX_VARCHAR_OCTET_LENGTH,
+)
+
+_TEMPORAL_DUCKDB_SQL = (
+    "'TIME', 'TIME_NS', 'TIMESTAMP', 'TIMESTAMP_S', 'TIMESTAMP_MS', 'TIMESTAMP_NS', 'TIMESTAMP WITH TIME ZONE'"
+)
 
 
-def columns_projection_sql(
+def column_catalog_projection_sql(
     *,
     table_catalog: str,
     table_schema: str,
     table_name: str,
-    ext_length: str,
-    ext_data_type: str,
 ) -> str:
-    """Shared Snowflake INFORMATION_SCHEMA.COLUMNS SELECT projection for permanent and temp views."""
+    """Shared internal column catalog projection backing INFORMATION_SCHEMA.COLUMNS, SHOW COLUMNS, and DESCRIBE."""
     return f"""    {sql_decode(table_catalog)} AS TABLE_CATALOG,
     {sql_decode(table_schema)} AS TABLE_SCHEMA,
     {sql_decode(table_name)} AS TABLE_NAME,
@@ -22,7 +32,7 @@ def columns_projection_sql(
     columns.column_default AS COLUMN_DEFAULT,
     columns.is_nullable AS IS_NULLABLE,
     COALESCE(
-        {ext_data_type},
+        ext.data_type,
         CASE
             WHEN starts_with(columns.data_type, 'DECIMAL') OR columns.data_type = 'BIGINT' THEN 'NUMBER'
             WHEN columns.data_type = 'VARCHAR' THEN 'TEXT'
@@ -36,11 +46,11 @@ def columns_projection_sql(
         END
     ) AS DATA_TYPE,
     CASE
-        WHEN columns.data_type = 'VARCHAR' THEN COALESCE({ext_length}, 16777216)
+        WHEN columns.data_type = 'VARCHAR' THEN COALESCE(ext.length, {DEFAULT_VARCHAR_LENGTH})
     END AS CHARACTER_MAXIMUM_LENGTH,
     CASE
-        WHEN columns.data_type = 'VARCHAR'
-        THEN LEAST(COALESCE({ext_length}, 16777216)::BIGINT * 4, 134217728)::INTEGER
+        WHEN columns.data_type = 'VARCHAR' THEN
+            LEAST(COALESCE(ext.length, {DEFAULT_VARCHAR_LENGTH})::BIGINT * 4, {MAX_VARCHAR_OCTET_LENGTH})::INTEGER
     END AS CHARACTER_OCTET_LENGTH,
     CASE
         WHEN columns.data_type = 'BIGINT' THEN 38
@@ -56,6 +66,9 @@ def columns_projection_sql(
         WHEN columns.data_type = 'DOUBLE' THEN NULL
         ELSE columns.numeric_scale
     END AS NUMERIC_SCALE,
+    CASE
+        WHEN columns.data_type IN ({_TEMPORAL_DUCKDB_SQL}) THEN COALESCE(ext.scale, {DEFAULT_TIME_SCALE})
+    END AS DATETIME_PRECISION,
     columns.collation_name AS COLLATION_NAME,
     columns.is_identity AS IS_IDENTITY,
     columns.identity_generation AS IDENTITY_GENERATION,
@@ -64,7 +77,9 @@ def columns_projection_sql(
     NULL::VARCHAR AS IDENTITY_START,
     NULL::VARCHAR AS IDENTITY_INCREMENT,
     NULL::VARCHAR AS IDENTITY_ORDERED,
-    NULL::VARCHAR AS DATA_TYPE_ALIAS"""
+    NULL::VARCHAR AS DATA_TYPE_ALIAS,
+    ext.length AS _FS_LENGTH,
+    ext.is_fixed AS _FS_IS_FIXED"""
 
 
 def tables_projection_sql(
@@ -214,65 +229,90 @@ create table if not exists "{ident_catalog}"._fs_information_schema._fs_load_his
     ERROR_COUNT INTEGER,
     ERROR_LIMIT INTEGER
 );
+
+create table if not exists "{ident_catalog}"._fs_information_schema._fs_columns_ext (
+    table_schema varchar,
+    table_name varchar,
+    column_name varchar,
+    data_type varchar,
+    length integer,
+    scale integer,
+    is_fixed boolean,
+    PRIMARY KEY(table_schema, table_name, column_name)
+);
 """
+
+
+def global_columns_ext_view_sql(encoded_databases: Sequence[str] = ()) -> str:
+    """Build CREATE OR REPLACE VIEW DDL uniting all attached per-database _fs_columns_ext tables."""
+    if not encoded_databases:
+        body = (
+            "SELECT NULL::VARCHAR AS table_catalog, NULL::VARCHAR AS table_schema, NULL::VARCHAR AS table_name, "
+            "NULL::VARCHAR AS column_name, NULL::VARCHAR AS data_type, NULL::INTEGER AS length, "
+            "NULL::INTEGER AS scale, NULL::BOOLEAN AS is_fixed WHERE FALSE"
+        )
+    else:
+        selects = []
+        for enc_db in encoded_databases:
+            ident_db = enc_db.replace('"', '""')
+            lit_db = enc_db.replace("'", "''")
+            selects.append(
+                f"SELECT '{lit_db}' AS table_catalog, table_schema, table_name, column_name, "
+                f"data_type, length, scale, is_fixed "
+                f'FROM "{ident_db}"._fs_information_schema._fs_columns_ext'
+            )
+        body = "\nUNION ALL\n".join(selects)
+    return f"CREATE OR REPLACE VIEW _fs_global._fs_information_schema._fs_columns_ext AS\n{body};"
 
 
 def global_init_sql() -> str:
     """Return DDL creating all global metadata tables and SHOW views."""
-    cols_proj = columns_projection_sql(
+    catalog_proj = column_catalog_projection_sql(
         table_catalog="columns.table_catalog",
         table_schema="columns.table_schema",
         table_name="columns.table_name",
-        ext_length="ext.ext_length",
-        ext_data_type="ext.ext_data_type",
     )
     return f"""
-create schema if not exists _fs_global._fs_information_schema;
+    create schema if not exists _fs_global._fs_information_schema;
 
--- Use ext prefix in columns to disambiguate when joining with information_schema.columns.
-create table if not exists _fs_global._fs_information_schema._fs_columns_ext (
-    ext_table_catalog varchar,
-    ext_table_schema varchar,
-    ext_table_name varchar,
-    ext_column_name varchar,
-    ext_length integer,
-    ext_datetime_precision integer,
-    ext_is_fixed boolean,
-    ext_data_type varchar,
-    PRIMARY KEY(ext_table_catalog, ext_table_schema, ext_table_name, ext_column_name)
-);
+    -- Single-source-of-truth view over attached per-database _fs_columns_ext tables (refreshed on database attach).
+    {global_columns_ext_view_sql()}
 
--- Snowflake records PRIMARY KEY and UNIQUE constraints on standard tables without enforcing them, so
--- fakesnow keeps declared constraints here instead of handing them to duckdb, which would enforce them.
-create table if not exists _fs_global._fs_information_schema._fs_constraints (
+    -- Snowflake records PRIMARY KEY and UNIQUE constraints on standard tables without enforcing them, so
+    -- fakesnow keeps declared constraints here instead of handing them to duckdb, which would enforce them.
+    create table if not exists _fs_global._fs_information_schema._fs_constraints (
     database_name varchar,
     schema_name varchar,
     table_name varchar,
     constraint_type varchar,
     constraint_column_names varchar[],
     constraint_name varchar
-);
+    );
 
--- Snowflake integers are 38 digits, base 10. See https://docs.snowflake.com/en/sql-reference/data-types-numeric
-create view if not exists _fs_global._fs_information_schema._fs_columns AS
-select
-{cols_proj}
-from system.information_schema.columns columns
-left join _fs_global._fs_information_schema._fs_columns_ext ext
-  on ext_table_catalog = columns.table_catalog
- AND ext_table_schema = columns.table_schema
- AND ext_table_name = columns.table_name
- AND ext_column_name = columns.column_name
-LEFT JOIN duckdb_columns ddb_columns
-  ON ddb_columns.database_name = columns.table_catalog
- AND ddb_columns.schema_name = columns.table_schema
- AND ddb_columns.table_name = columns.table_name
- AND ddb_columns.column_name = columns.column_name
-where schema_name != '_fs_information_schema'
-  and columns.table_catalog != 'temp';
+    -- Internal unified column metadata view backing INFORMATION_SCHEMA.COLUMNS, SHOW COLUMNS, and DESCRIBE.
+    -- Snowflake integers are 38 digits, base 10. See https://docs.snowflake.com/en/sql-reference/data-types-numeric
+    create view if not exists _fs_global._fs_information_schema._fs_column_catalog AS
+    select
+    {catalog_proj}
+    from system.information_schema.columns columns
+    left join _fs_global._fs_information_schema._fs_columns_ext ext
+      on ext.table_catalog = columns.table_catalog
+     AND ext.table_schema = columns.table_schema
+     AND ext.table_name = columns.table_name
+     AND ext.column_name = columns.column_name
+    LEFT JOIN duckdb_columns ddb_columns
+      ON ddb_columns.database_name = columns.table_catalog
+     AND ddb_columns.schema_name = columns.table_schema
+     AND ddb_columns.table_name = columns.table_name
+     AND ddb_columns.column_name = columns.column_name
+    where columns.table_schema != '_fs_information_schema'
+      and columns.table_catalog != 'temp';
 
--- Replicates the output structure of https://docs.snowflake.com/en/sql-reference/sql/show-users
-create table if not exists _fs_global._fs_information_schema._fs_users (
+    create view if not exists _fs_global._fs_information_schema._fs_columns AS
+    select * exclude (_fs_length, _fs_is_fixed) from _fs_global._fs_information_schema._fs_column_catalog;
+
+    -- Replicates the output structure of https://docs.snowflake.com/en/sql-reference/sql/show-users
+    create table if not exists _fs_global._fs_information_schema._fs_users (
     name varchar,
     created_on TIMESTAMPTZ,
     login_name varchar,
@@ -299,9 +339,9 @@ create table if not exists _fs_global._fs_information_schema._fs_users (
     locked_until_time TIMESTAMPTZ,
     has_password varchar,
     has_rsa_public_key varchar,
-);
+    );
 
-CREATE TABLE IF NOT EXISTS _fs_global._fs_information_schema._fs_stages (
+    CREATE TABLE IF NOT EXISTS _fs_global._fs_information_schema._fs_stages (
     created_on TIMESTAMPTZ,
     name TEXT,
     database_name TEXT,
@@ -320,9 +360,9 @@ CREATE TABLE IF NOT EXISTS _fs_global._fs_information_schema._fs_stages (
     owner_role_type TEXT,
     directory_enabled TEXT,
     PRIMARY KEY (database_name, schema_name, name)
-);
+    );
 
-CREATE TABLE IF NOT EXISTS _fs_global._fs_information_schema._fs_file_formats (
+    CREATE TABLE IF NOT EXISTS _fs_global._fs_information_schema._fs_file_formats (
     created_on TIMESTAMPTZ,
     name TEXT,
     database_name TEXT,
@@ -331,10 +371,10 @@ CREATE TABLE IF NOT EXISTS _fs_global._fs_information_schema._fs_file_formats (
     options TEXT,
     comment TEXT DEFAULT '',
     PRIMARY KEY (database_name, schema_name, name)
-);
+    );
 
-create view if not exists _fs_global._fs_information_schema._fs_show_objects as
-select
+    create view if not exists _fs_global._fs_information_schema._fs_show_objects as
+    select
     to_timestamp(0)::timestamptz as created_on,
     {sql_decode("tables.table_name")} as name,
     {sql_decode("tables.table_catalog")} as database_name,
@@ -350,16 +390,16 @@ select
     case when ddb_tables.has_primary_key then 'Y' else 'N' end as is_hybrid,
     'N' as is_dynamic,
     'N' as is_iceberg
-from information_schema.tables tables
-left join duckdb_tables ddb_tables
-  on ddb_tables.database_name = tables.table_catalog
- and ddb_tables.schema_name = tables.table_schema
- and ddb_tables.table_name = tables.table_name
-where not (tables.table_schema == '_fs_information_schema')
-  and tables.table_catalog != 'temp';
+    from information_schema.tables tables
+    left join duckdb_tables ddb_tables
+      on ddb_tables.database_name = tables.table_catalog
+     and ddb_tables.schema_name = tables.table_schema
+     and ddb_tables.table_name = tables.table_name
+    where not (tables.table_schema == '_fs_information_schema')
+      and tables.table_catalog != 'temp';
 
-create view if not exists _fs_global._fs_information_schema._fs_show_tables as
-select
+    create view if not exists _fs_global._fs_information_schema._fs_show_tables as
+    select
     to_timestamp(0)::timestamptz as created_on,
     {sql_decode("table_name")} as name,
     'TABLE' as kind,
@@ -386,12 +426,12 @@ select
     'N' as is_iceberg,
     'N' as is_dynamic,
     'N' as is_immutable
-from duckdb_tables
-where not (schema_name == '_fs_information_schema')
-and not temporary;
+    from duckdb_tables
+    where not (schema_name == '_fs_information_schema')
+    and not temporary;
 
-create view if not exists _fs_global._fs_information_schema._fs_show_views as
-select
+    create view if not exists _fs_global._fs_information_schema._fs_show_views as
+    select
     to_timestamp(0)::timestamptz as created_on,
     {sql_decode("table_name")} as name,
     '' as reserved,
@@ -404,12 +444,12 @@ select
     false as is_materialized,
     'ROLE' as owner_role_type,
     'OFF' as change_tracking
-from information_schema.views
-where not table_catalog in ('system')
-  and not table_schema in ('main', '_fs_information_schema');
+    from information_schema.views
+    where not table_catalog in ('system')
+      and not table_schema in ('main', '_fs_information_schema');
 
-create view if not exists _fs_global._fs_information_schema._fs_show_columns as
-SELECT
+    create view if not exists _fs_global._fs_information_schema._fs_show_columns as
+    SELECT
     table_name as "table_name",
     table_schema as "schema_name",
     column_name as "column_name",
@@ -418,16 +458,16 @@ SELECT
             '{{"type":"FIXED","precision":' || numeric_precision || ',"scale":' ||
             numeric_scale || ',"nullable":' || nullable || '}}'
         WHEN data_type = 'TEXT' THEN
-            '{{"type":"TEXT","length":' || coalesce(character_maximum_length,16777216) || ',"byteLength":' ||
-            coalesce(character_octet_length, 67108864) || ',"nullable":' || nullable || ',"fixed":false}}'
+            '{{"type":"TEXT","length":' || character_maximum_length || ',"byteLength":' ||
+            character_octet_length || ',"nullable":' || nullable || ',"fixed":false}}'
         WHEN data_type in ('TIMESTAMP_NTZ','TIMESTAMP_LTZ','TIMESTAMP_TZ','TIME') THEN
             '{{"type":"' || data_type || '","precision":0,"scale":' ||
-            coalesce(datetime_precision, 9) || ',"nullable":' || nullable || '}}'
+            datetime_precision || ',"nullable":' || nullable || '}}'
         WHEN data_type = 'FLOAT' THEN '{{"type":"REAL","nullable":' || nullable || '}}'
         WHEN data_type = 'BINARY' THEN
-            '{{"type":"BINARY","length":' || coalesce(length, 8388608) || ',"byteLength":' ||
-            coalesce(length, 8388608) || ',"nullable":' || nullable || ',"fixed":' ||
-            coalesce(is_fixed, true) || '}}'
+            '{{"type":"BINARY","length":' || coalesce(_fs_length, {DEFAULT_BINARY_LENGTH}) || ',"byteLength":' ||
+            coalesce(_fs_length, {DEFAULT_BINARY_LENGTH}) || ',"nullable":' || nullable || ',"fixed":' ||
+            coalesce(_fs_is_fixed, true) || '}}'
         ELSE '{{"type":"' || data_type || '","nullable":' || nullable || '}}'
     END as "data_type",
     CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'NOT_NULL' END as "null?",
@@ -438,24 +478,16 @@ SELECT
     table_catalog as "database_name",
     '' as "autoincrement",
     NULL as "schema_evolution_record"
-FROM (
+    FROM (
     SELECT
-        cols.*,
-        CASE WHEN cols.is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable,
-        ext.ext_length AS length,
-        ext.ext_datetime_precision AS datetime_precision,
-        ext.ext_is_fixed AS is_fixed
-    FROM _fs_global._fs_information_schema._fs_columns cols
-    LEFT JOIN _fs_global._fs_information_schema._fs_columns_ext ext
-      ON {sql_decode("ext.ext_table_catalog")} = cols.table_catalog
-     AND {sql_decode("ext.ext_table_schema")} = cols.table_schema
-     AND {sql_decode("ext.ext_table_name")} = cols.table_name
-     AND {sql_decode("ext.ext_column_name")} = cols.column_name
-)
-ORDER BY table_catalog, table_schema, table_name, ordinal_position;
+        *,
+        CASE WHEN is_nullable = 'YES' THEN 'true' ELSE 'false' END AS nullable
+    FROM _fs_global._fs_information_schema._fs_column_catalog
+    )
+    ORDER BY table_catalog, table_schema, table_name, ordinal_position;
 
-create view if not exists _fs_global._fs_information_schema._fs_show_databases as
-SELECT
+    create view if not exists _fs_global._fs_information_schema._fs_show_databases as
+    SELECT
     to_timestamp(0)::timestamptz as 'created_on',
     {sql_decode("database_name")} as 'name',
     'N' as 'is_default',
@@ -469,11 +501,11 @@ SELECT
     NULL as 'budget',
     'ROLE' as 'owner_role_type',
     NULL as 'object_visibility'
-FROM duckdb_databases
-WHERE database_name NOT IN ('memory', '_fs_global');
+    FROM duckdb_databases
+    WHERE database_name NOT IN ('memory', '_fs_global');
 
-create view if not exists _fs_global._fs_information_schema._fs_show_file_formats as
-select
+    create view if not exists _fs_global._fs_information_schema._fs_show_file_formats as
+    select
     created_on,
     name,
     database_name,
@@ -483,11 +515,11 @@ select
     comment,
     options as format_options,
     'ROLE' as owner_role_type
-from _fs_global._fs_information_schema._fs_file_formats
-order by database_name, schema_name, name;
+    from _fs_global._fs_information_schema._fs_file_formats
+    order by database_name, schema_name, name;
 
-create view if not exists _fs_global._fs_information_schema._fs_show_functions as
-SELECT
+    create view if not exists _fs_global._fs_information_schema._fs_show_functions as
+    SELECT
     '1970-01-01 00:00:00 UTC'::timestamptz as created_on,
     'SYSTIMESTAMP' as name,
     '' as schema_name,
@@ -508,10 +540,10 @@ SELECT
     'SQL' as language,
     'N' as is_memoizable,
     'N' as is_data_metric
-WHERE 0 = 1;
+    WHERE 0 = 1;
 
-create view if not exists _fs_global._fs_information_schema._fs_show_schemas as
-select
+    create view if not exists _fs_global._fs_information_schema._fs_show_schemas as
+    select
     to_timestamp(0)::timestamptz as 'created_on',
     case
         when schema_name = '_fs_information_schema' then 'INFORMATION_SCHEMA'
@@ -520,13 +552,13 @@ select
     NULL as 'kind',
     {sql_decode("catalog_name")} as 'database_name',
     NULL as 'schema_name'
-from information_schema.schemata
-where not catalog_name in ('memory', 'system', 'temp', '_fs_global')
-  and not schema_name in ('main', 'pg_catalog')
-order by database_name, name;
+    from information_schema.schemata
+    where not catalog_name in ('memory', 'system', 'temp', '_fs_global')
+      and not schema_name in ('main', 'pg_catalog')
+    order by database_name, name;
 
-create view if not exists _fs_global._fs_information_schema._fs_show_procedures as
-SELECT
+    create view if not exists _fs_global._fs_information_schema._fs_show_procedures as
+    SELECT
     '2012-08-01 07:00:00 UTC'::timestamptz as 'created_on',
     'SYSTEM$CLASSIFY' as 'name',
     '' as 'schema_name',
@@ -543,10 +575,10 @@ SELECT
     NULL as 'is_secure',
     '' as 'secrets',
     '' as 'external_access_integrations',
-WHERE 0 = 1;
+    WHERE 0 = 1;
 
-create view if not exists _fs_global._fs_information_schema._fs_show_sequences as
-select
+    create view if not exists _fs_global._fs_information_schema._fs_show_sequences as
+    select
     {sql_decode("sequence_name")} as name,
     {sql_decode("database_name")} as database_name,
     {sql_decode("schema_name")} as schema_name,
@@ -557,7 +589,7 @@ select
     coalesce(comment, '') as comment,
     'ROLE' as owner_role_type,
     'N' as ordered
-from duckdb_sequences()
-where not database_name in ('system', 'temp')
-  and not schema_name in ('main', '_fs_information_schema');
-"""
+    from duckdb_sequences()
+    where not database_name in ('system', 'temp')
+      and not schema_name in ('main', '_fs_information_schema');
+    """

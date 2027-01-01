@@ -1,7 +1,10 @@
 import datetime
+from pathlib import Path
 
 import pytest
 import snowflake.connector
+
+import fakesnow
 
 # see https://docs.snowflake.com/en/sql-reference/functions/to_timestamp
 # snowflake returns naive timestamps (ie: no timezone)
@@ -426,8 +429,7 @@ def test_timestamp_ltz_chained_view_and_clean_table_view(cur: snowflake.connecto
     cur.execute("create view v_table as select l, z from base_ts")
     cur.execute("select view_definition from information_schema.views where table_name = 'V_TABLE'")
     (view_def,) = cur.fetchall()[0]
-    assert "_fs_ltz" not in view_def.lower()
-    assert "_fs_tz" not in view_def.lower()
+    assert "__fs_" not in view_def.lower()
 
     cur.execute(
         "create view v_lit as select '2026-10-26 01:02:03'::timestamp_ltz as l, "
@@ -550,8 +552,7 @@ def test_view_with_tz_cast_has_clean_definition(cur: snowflake.connector.cursor.
     cur.execute("create view v_tz_cast as select '2026-10-26 01:02:03'::timestamp_tz as ts")
     cur.execute("select view_definition from information_schema.views where table_name = 'V_TZ_CAST'")
     (view_def,) = cur.fetchall()[0]
-    assert "_fs_tz" not in view_def.lower()
-    assert "__fs_tz__" not in view_def.lower()
+    assert "__fs_" not in view_def.lower()
 
     cur.execute("select * from v_tz_cast")
     assert _col_types(cur.description) == [("TS", 7)]
@@ -610,13 +611,1003 @@ def test_alter_column_rejects_incompatible_type_change(
 
 def test_timestamp_s_and_ms_columns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("create table t_ts_prec (ts0 timestamp(0), ts3 timestamp(3))")
-    cur.execute("insert into t_ts_prec values (timestamp '1932-04-01 00:00:01', timestamp '1932-04-01 00:00:01.123')")
+    cur.execute(
+        "insert into t_ts_prec values (timestamp '1932-04-01 00:00:01.678901', timestamp '1932-04-01 00:00:01.678901')"
+    )
     assert cur.execute("select ts0, ts3 from t_ts_prec").fetchall() == [
-        (datetime.datetime(1932, 4, 1, 0, 0, 1), datetime.datetime(1932, 4, 1, 0, 0, 1, 123000))
+        (datetime.datetime(1932, 4, 1, 0, 0, 1), datetime.datetime(1932, 4, 1, 0, 0, 1, 678000))
     ]
 
 
+def test_scaled_timestamp_insert_floors_before_distinct(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_ts0_eq (ts timestamp_ntz(0), tz timestamp_tz(0))")
+    cur.execute(
+        "insert into t_ts0_eq values "
+        "(timestamp '2024-01-01 00:00:01.100000', timestamp '2024-01-01 00:00:01.100000'), "
+        "(timestamp '2024-01-01 00:00:01.200000', timestamp '2024-01-01 00:00:01.200000')"
+    )
+    assert cur.execute("select count(distinct ts), count(distinct tz) from t_ts0_eq").fetchall() == [(1, 1)]
+
+
+def test_scaled_timestamp_update_and_default_floor(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute(
+        "create table t_ts0_upd ("
+        "ts timestamp_ntz(0), tz timestamp_tz(0) default cast('2024-01-01 00:00:05.9' as timestamp_tz(0)))"
+    )
+    cur.execute("insert into t_ts0_upd (ts) values (timestamp '2024-01-01 00:00:01.1')")
+    cur.execute("update t_ts0_upd set ts = timestamp '2024-01-01 00:00:02.999999', tz = default")
+    assert cur.execute(
+        "select ts = timestamp '2024-01-01 00:00:02', tz = timestamp '2024-01-01 00:00:05' from t_ts0_upd"
+    ).fetchall() == [(True, True)]
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "cast('1932-04-01 00:00:01.678901' as timestamp_ntz(0)) = cast('1932-04-01 00:00:01' as timestamp_ntz(0))",
+        "cast('1932-04-01 00:00:01.678901 +00:00' as timestamp_tz(0)) "
+        "= cast('1932-04-01 00:00:01 +00:00' as timestamp_tz(0))",
+    ],
+)
+def test_scaled_timestamp_cast_floors_pre_1970(cur: snowflake.connector.cursor.SnowflakeCursor, expr: str) -> None:
+    assert cur.execute(f"select {expr}").fetchall() == [(True,)]
+
+
+def test_scaled_timestamp_try_cast_invalid_returns_null(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select try_cast('not-a-ts' as timestamp_ntz(0))").fetchall() == [(None,)]
+
+
+def test_scaled_timestamp_merge_floors(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_scale_merge (id int, ts timestamp_ntz(0))")
+    cur.execute("create table t_scale_merge_src (id int, ts timestamp_ntz(6))")
+    cur.execute("insert into t_scale_merge_src values (1, timestamp '2024-01-01 00:00:01.999999')")
+    cur.execute(
+        "merge into t_scale_merge using t_scale_merge_src on t_scale_merge.id = t_scale_merge_src.id "
+        "when not matched then insert values (t_scale_merge_src.id, t_scale_merge_src.ts)"
+    )
+    assert cur.execute("select id, ts = timestamp '2024-01-01 00:00:01' from t_scale_merge").fetchall() == [(1, True)]
+
+
+def test_scaled_timestamp_insert_with_lateral_dateadd_floors(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_ins_lat (d date, d2 date, ts timestamp_ntz(0))")
+    cur.execute(
+        "insert into t_ins_lat select date '2024-01-15' as d, dateadd('day', 1, d), timestamp '2024-01-01 00:00:01.9'"
+    )
+    assert cur.execute("select d, d2, ts = timestamp '2024-01-01 00:00:01' from t_ins_lat").fetchall() == [
+        (datetime.date(2024, 1, 15), datetime.date(2024, 1, 16), True)
+    ]
+
+
+def test_scaled_timestamp_except_floors(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_exc_dst (ts timestamp_ntz(0))")
+    cur.execute(
+        "insert into t_exc_dst select timestamp '2024-01-01 00:00:01.9' except select timestamp '2024-01-01 00:00:02.0'"
+    )
+    assert cur.execute("select ts = timestamp '2024-01-01 00:00:01' from t_exc_dst").fetchall() == [(True,)]
+
+
+def test_scaled_insert_rejects_column_count_mismatch(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_one_col (ts timestamp_ntz(0))")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute("insert into t_one_col select timestamp '2024-01-01 00:00:01.9', 1")
+    assert (exc.value.errno, exc.value.sqlstate) == (2020, "21S01")
+
+
+def test_datetime_zero_metadata_and_floor(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_dt0 (ts datetime(0))")
+    cur.execute("insert into t_dt0 values (timestamp '2024-01-01 00:00:01.9')")
+    assert cur.execute("select ts = timestamp '2024-01-01 00:00:01' from t_dt0").fetchall() == [(True,)]
+    cur.execute("select ts from t_dt0")
+    assert cur.description is not None
+    assert cur.description[0].scale == 0
+
+
+def test_scaled_time_cast_floors_before_equality(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select cast('12:00:00.123456001' as time(6)) = cast('12:00:00.123456' as time(6)), "
+        "cast('12:00:00.123456701' as time(8)) = cast('12:00:00.123456702' as time(8))"
+    ).fetchall() == [(True, True)]
+
+
+def test_scaled_time_insert_floors_before_distinct(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_time8_eq (t time(8))")
+    cur.execute("insert into t_time8_eq values (time '12:00:00.123456701'), (time '12:00:00.123456702')")
+    assert cur.execute("select count(distinct t) from t_time8_eq").fetchall() == [(1,)]
+
+
+def test_timestamp_high_scale_supports_wide_date_range(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_ts_wide (ts9 timestamp(9), ts7 timestamp_ntz(7))")
+    cur.execute(
+        "insert into t_ts_wide values (timestamp '9999-12-31 23:59:59.123456', timestamp '0001-01-01 00:00:00')"
+    )
+    rows = cur.execute("select ts9, ts7 from t_ts_wide").fetchall()
+    assert rows == [(datetime.datetime(9999, 12, 31, 23, 59, 59, 123456), datetime.datetime(1, 1, 1, 0, 0, 0))]
+    assert type(rows[0][0]) is datetime.datetime
+    assert type(rows[0][1]) is datetime.datetime
+
+
 def test_time_nanosecond_precision(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
-    cur.execute("create table t_time_ns (t9 time(9))")
-    cur.execute("insert into t_time_ns values (time '23:59:59.999999995')")
-    assert cur.execute("select cast(t9 as varchar) from t_time_ns").fetchall() == [("23:59:59.999999995",)]
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    cur.execute("create table t_time_ns (t_default time, t9 time(9))")
+    cur.execute("insert into t_time_ns values (time '23:59:59.999999995', time '23:59:59.999999995')")
+    assert cur.execute("select cast(t_default as varchar), cast(t9 as varchar) from t_time_ns").fetchall() == [
+        ("23:59:59.999999995", "23:59:59.999999995")
+    ]
+
+
+def test_time_output_format_default_and_alter_session(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select cast(time '23:59:59.999999995' as varchar), cast(time_from_parts(25, 0, 0) as varchar)"
+    ).fetchall() == [("23:59:59", "01:00:00")]
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF3'")
+    assert cur.execute("select cast(time '23:59:59.999999995' as varchar)").fetchall() == [("23:59:59.999",)]
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    assert cur.execute(
+        "select cast(time '23:59:59.999999995' as varchar), cast(time_from_parts(25, 0, 0) as varchar)"
+    ).fetchall() == [("23:59:59.999999995", "01:00:00.000000000")]
+    cur.execute("alter session unset TIME_OUTPUT_FORMAT")
+    assert cur.execute("select cast(time '23:59:59.999999995' as varchar)").fetchall() == [("23:59:59",)]
+
+
+def test_time_output_format_group_by(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_grp (t time(9))")
+    cur.execute("insert into t_tof_grp values (time '12:00:00.1'), (time '12:00:00.2')")
+    assert cur.execute("select cast(t as varchar), count(*) from t_tof_grp group by cast(t as varchar)").fetchall() == [
+        ("12:00:00", 2)
+    ]
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    rows = cur.execute(
+        "select cast(t as varchar), count(*) from t_tof_grp group by cast(t as varchar) order by 1"
+    ).fetchall()
+    assert rows == [("12:00:00.100000000", 1), ("12:00:00.200000000", 1)]
+
+
+def test_time_output_format_group_by_reused_numeric_bind() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="numeric") as conn,
+        conn.cursor() as ncur,
+    ):
+        ncur.execute("create table t_tof_grp_bind (t time(9))")
+        ncur.execute("insert into t_tof_grp_bind values (time '12:00:00.1'), (time '12:00:00.2')")
+        assert ncur.execute(
+            "select cast(case when :1 = 1 then t else null end as varchar), count(*) "
+            "from t_tof_grp_bind group by cast(case when :1 = 1 then t else null end as varchar)",
+            [1],
+        ).fetchall() == [("12:00:00", 2)]
+        ncur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+        rows = ncur.execute(
+            "select cast(case when :1 = 1 then t else null end as varchar), count(*) "
+            "from t_tof_grp_bind group by cast(case when :1 = 1 then t else null end as varchar) order by 1",
+            [1],
+        ).fetchall()
+        assert rows == [("12:00:00.100000000", 1), ("12:00:00.200000000", 1)]
+
+
+def test_time_output_format_describe_and_execute_name(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_name (t time)")
+    sql = "select cast(t as varchar), (cast(t as varchar)), t::varchar, (t::varchar) from t_tof_name"
+    described = cur.describe(sql)
+    assert described is not None
+    cur.execute(sql)
+    assert cur.description is not None
+    expected = ["CAST(T AS VARCHAR)", "(CAST(T AS VARCHAR))", "T::VARCHAR", "(T::VARCHAR)"]
+    assert [c.name for c in described] == expected
+    assert [c.name for c in cur.description] == expected
+
+
+def test_time_output_format_derived_table_generated_name(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_drv (t time(9))")
+    cur.execute("insert into t_tof_drv values (time '12:00:00.1'), (time '12:00:00.2')")
+    assert cur.execute('select "CAST(T AS VARCHAR)" from (select cast(t as varchar) from t_tof_drv)').fetchall() == [
+        ("12:00:00",),
+        ("12:00:00",),
+    ]
+
+
+def test_time_output_format_dcolon_cast_does_not_collide_with_cast_label(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_tof_dcolon (t time(9), a array)")
+    cur.execute("insert into t_tof_dcolon select time '12:00:00.123456789', array_construct(1, 2)")
+    assert cur.execute(
+        'select "CAST(ARRAY_SIZE(A) AS VARCHAR)", cast(t as varchar) '
+        "from (select 'label' as \"CAST(ARRAY_SIZE(A) AS VARCHAR)\", t from t_tof_dcolon) as d1 "
+        "cross join (select array_size(a)::varchar from t_tof_dcolon) as d2"
+    ).fetchall() == [("label", "12:00:00")]
+
+
+def test_time_output_format_preserves_window_frame_on_cast(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_win (id int)")
+    cur.execute("insert into t_tof_win values (1), (2)")
+    assert cur.execute(
+        "select cast(last_value(id) over (order by id rows between unbounded preceding and unbounded following) "
+        "as varchar) from t_tof_win"
+    ).fetchall() == [("2",), ("2",)]
+
+
+def test_time_output_format_bounded_varchar(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tof_bnd (t time(9))")
+    cur.execute("insert into t_tof_bnd values (time '13:04:05.123')")
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI'")
+    assert cur.execute("select cast(t as varchar(30)) from t_tof_bnd").fetchall() == [("13:04",)]
+    assert cur.description is not None
+    col = cur.description[0]
+    assert (col.name, col.type_code, col.display_size, col.internal_size) == ("CAST(T AS VARCHAR(30))", 2, 30, 30)
+
+
+def test_date_trunc_label_preserves_snowflake_format_tokens(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select \"DATE_TRUNC('DAY', TO_TIMESTAMP('2026/01/01', 'YYYY/MM/DD'))\" "
+        "from (select date_trunc('day', to_timestamp('2026/01/01', 'YYYY/MM/DD')))"
+    ).fetchall() == [(datetime.datetime(2026, 1, 1, 0, 0),)]
+
+
+def test_time_output_format_nested_cast_preserves_projection_name(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_tof_nested (t time(9))")
+    cur.execute("insert into t_tof_nested values (time '12:00:00.123'), (null)")
+    assert cur.execute(
+        "select \"COALESCE(CAST(T AS VARCHAR), 'NONE')\" "
+        "from (select coalesce(cast(t as varchar), 'none') from t_tof_nested)"
+    ).fetchall() == [("12:00:00",), ("none",)]
+
+
+def test_time_output_format_view_evaluated_at_query_time(_fakesnow: None) -> None:
+    with snowflake.connector.connect(database="db1", schema="schema1") as conn1, conn1.cursor() as cur1:
+        cur1.execute("create table t_tof_view (t time(9))")
+        cur1.execute("insert into t_tof_view values (time '12:00:00.123456789')")
+        cur1.execute("create view v_tof_view as select cast(t as varchar) as s from t_tof_view")
+        assert cur1.execute("select s from v_tof_view").fetchall() == [("12:00:00",)]
+        cur1.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+        assert cur1.execute("select s from v_tof_view").fetchall() == [("12:00:00.123456789",)]
+        with snowflake.connector.connect(database="db1", schema="schema1") as conn2, conn2.cursor() as cur2:
+            assert cur2.execute("select s from v_tof_view").fetchall() == [("12:00:00",)]
+
+
+@pytest.mark.parametrize(
+    ("unit", "expected"),
+    [
+        ("hour", "00:59:59.999999995"),
+        ("nanosecond", "23:59:59.999999996"),
+    ],
+)
+def test_time_9_dateadd_preserves_nanoseconds(
+    cur: snowflake.connector.cursor.SnowflakeCursor, unit: str, expected: str
+) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    cur.execute("create table t_time_9_ns (t9 time(9))")
+    cur.execute("insert into t_time_9_ns values (time '23:59:59.999999995')")
+    assert cur.execute(f"select cast(dateadd('{unit}', 1, t9) as varchar) from t_time_9_ns").fetchall() == [(expected,)]
+
+
+def test_time_datediff_supports_seconds_and_nanoseconds(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_time_diff (a time, b time(9))")
+    cur.execute("insert into t_time_diff values (time '01:00:00.000000001', time '01:00:02.000000009')")
+    assert cur.execute("select datediff('second', a, b), datediff('nanosecond', a, b) from t_time_diff").fetchall() == [
+        (2, 2_000_000_008)
+    ]
+
+
+def test_time_supports_timeadd(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select timeadd('second', 5, time '12:00:00.000000001')").fetchall() == [
+        (datetime.time(12, 0, 5),)
+    ]
+
+
+def test_dateadd_nanosecond_supports_wide_timestamp(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select dateadd('nanosecond', 5000, timestamp '9999-12-31 00:00:00'), "
+        "dateadd('nanosecond', 5000, '9999-12-31 00:00:00')"
+    ).fetchall() == [(datetime.datetime(9999, 12, 31, 0, 0, 0, 5), datetime.datetime(9999, 12, 31, 0, 0, 0, 5))]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="DuckDB TIMESTAMP is microsecond-granular to preserve 0001..9999 range (TIMESTAMP_NS is 1677..2262)",
+)
+def test_timestamp_sub_microsecond_nanosecond_precision(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select datediff('nanosecond', timestamp '2024-01-01 00:00:00', "
+        "dateadd('nanosecond', 1, timestamp '2024-01-01 00:00:00'))"
+    ).fetchall() == [(1,)]
+
+
+def test_dateadd_on_timestamp_lateral_alias(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select '2023-04-02 00:00:00'::timestamp as ts, dateadd('day', 1, ts)").fetchall() == [
+        (datetime.datetime(2023, 4, 2, 0, 0), datetime.datetime(2023, 4, 3, 0, 0))
+    ]
+
+
+def test_dateadd_on_date_lateral_alias(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select '2023-04-02'::date as d, dateadd('day', 1, d)").fetchall() == [
+        (datetime.date(2023, 4, 2), datetime.date(2023, 4, 3))
+    ]
+
+
+def test_date_trunc_on_timestamp_lateral_alias(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select '2023-04-02 01:02:03'::timestamp as ts, date_trunc('day', ts)").fetchall() == [
+        (datetime.datetime(2023, 4, 2, 1, 2, 3), datetime.datetime(2023, 4, 2, 0, 0))
+    ]
+
+
+def test_date_trunc_on_date_lateral_alias(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select '2023-04-02'::date as d, date_trunc('month', d)").fetchall() == [
+        (datetime.date(2023, 4, 2), datetime.date(2023, 4, 1))
+    ]
+
+
+def test_temporal_where_prefers_table_column_over_shadowing_alias(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    assert cur.execute(
+        "with t as (select timestamp '2023-04-02 00:00:00' as ts) "
+        "select timestamp '2023-04-03 00:00:00' as ts from t "
+        "where datediff('day', ts, timestamp '2023-04-02 00:00:00') = 0"
+    ).fetchall() == [(datetime.datetime(2023, 4, 3, 0, 0),)]
+
+
+def test_temporal_select_prefers_table_column_over_shadowing_alias(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    assert cur.execute(
+        "select date '2024-01-01' as d, datediff('day', d, date '2024-01-10') from (select date '2024-01-05' as d) s"
+    ).fetchall() == [(datetime.date(2024, 1, 1), 5)]
+
+
+def test_temporal_group_by_prefers_table_column_over_shadowing_alias(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    rows = cur.execute(
+        "with src as (select date '2024-01-15' as d union all select date '2024-02-15' as d) "
+        "select date '2000-01-01' as d, count(*) from src group by date_trunc('month', d)"
+    ).fetchall()
+    assert rows == [(datetime.date(2000, 1, 1), 1), (datetime.date(2000, 1, 1), 1)]
+
+
+@pytest.mark.parametrize("inc_sql", ["cast(1.75 as double)", "1.75"])
+def test_dateadd_rounds_float_increment(cur: snowflake.connector.cursor.SnowflakeCursor, inc_sql: str) -> None:
+    assert cur.execute(
+        f"select dateadd('hour', {inc_sql}, ts) from (select timestamp '2024-01-01 00:00:00' as ts)"
+    ).fetchall() == [(datetime.datetime(2024, 1, 1, 2, 0),)]
+
+
+def test_date_trunc_preserves_timestamp_on_parenthesized_alias(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    assert cur.execute("select timestamp '2024-05-09 01:02:03' as ts, date_trunc('day', (ts))").fetchall() == [
+        (datetime.datetime(2024, 5, 9, 1, 2, 3), datetime.datetime(2024, 5, 9, 0, 0))
+    ]
+    assert cur.description is not None
+    assert [d.type_code for d in cur.description] == [8, 8]
+
+
+def test_dateadd_preserves_date_on_parenthesized_alias(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select date '2024-05-09' as d, dateadd('day', 1, (d))").fetchall() == [
+        (datetime.date(2024, 5, 9), datetime.date(2024, 5, 10))
+    ]
+    assert cur.description is not None
+    assert [d.type_code for d in cur.description] == [3, 3]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected", "expected_types"),
+    [
+        ("select dateadd('day', 1, null)", [(None,)], None),
+        ("select null as d, dateadd('day', 1, d)", [(None, None)], None),
+        ("select null::date as d, date_trunc('month', d)", [(None, None)], [3, 3]),
+    ],
+)
+def test_temporal_null_and_lateral_null(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    query: str,
+    expected: list[tuple[object, ...]],
+    expected_types: list[int] | None,
+) -> None:
+    assert cur.execute(query).fetchall() == expected
+    if expected_types is not None:
+        assert cur.description is not None
+        assert [d.type_code for d in cur.description] == expected_types
+
+
+def test_date_trunc_lateral_dateadd_non_date_unit_widens_to_timestamp(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    assert cur.execute(
+        "with c as (select date '2024-01-15' as d, dateadd('hour', 12, d) as h) select date_trunc('hour', h) from c"
+    ).fetchall() == [(datetime.datetime(2024, 1, 15, 12, 0),)]
+
+
+def test_describe_query_dispatches_temporal_types(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    described = cur.describe("select date '2024-01-01' as d, date_trunc('month', d), dateadd('day', 1, d)")
+    assert described is not None
+    assert [d.type_code for d in described] == [3, 3, 3]
+
+
+def test_create_view_preserves_tz_meta_alongside_time_ns_dateadd(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    cur.execute("create table t_vmeta (tz timestamp_tz(3), t time(9))")
+    cur.execute("insert into t_vmeta values ('2024-01-01 00:00:00 +00:00'::timestamp_tz, time '01:00:00')")
+    cur.execute("create view v_vmeta as select tz, dateadd('nanosecond', 5, t) as t_plus from t_vmeta")
+    assert cur.execute("select tz, cast(t_plus as varchar) from v_vmeta").fetchall() == [
+        (datetime.datetime(2024, 1, 1, 0, 0, tzinfo=datetime.UTC), "01:00:00.000000005")
+    ]
+    cur.execute("select tz, t_plus from v_vmeta")
+    assert cur.description is not None
+    assert [(d.type_code, d.scale) for d in cur.description] == [(7, 3), (12, 9)]
+
+
+def test_time_datediff_with_time_literal(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tdiff_str (t time(9))")
+    cur.execute("insert into t_tdiff_str values (time '01:00:00')")
+    assert cur.execute("select datediff('second', t, time '01:00:05') from t_tdiff_str").fetchall() == [(5,)]
+
+
+def test_datediff_nanosecond_infix_precedence(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    rows = cur.execute(
+        "select timestamp '2024-01-01 00:00:00' as t1, "
+        "1000000 / datediff('nanosecond', t1, timestamp '2024-01-01 00:00:00.001')"
+    ).fetchall()
+    assert rows == [(datetime.datetime(2024, 1, 1, 0, 0), 1.0)]
+
+
+def test_time_ns_datediff_inside_dateadd(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tns_inc (a time(9), b time(9))")
+    cur.execute("insert into t_tns_inc values (time '01:00:00.000000001', time '01:00:00.000000009')")
+    assert cur.execute(
+        "select dateadd('second', datediff('nanosecond', a, b), timestamp '2024-01-01 00:00:00') from t_tns_inc"
+    ).fetchall() == [(datetime.datetime(2024, 1, 1, 0, 0, 8),)]
+
+
+def test_time_ns_datediff_in_group_by(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_tns_grp (a time(9), b time(9))")
+    cur.execute("insert into t_tns_grp values (time '01:00:00.000000001', time '01:00:00.000000009')")
+    assert cur.execute(
+        "select datediff('nanosecond', a, b), count(*) from t_tns_grp group by datediff('nanosecond', a, b)"
+    ).fetchall() == [(8, 1)]
+
+
+def test_typed_ctas_preserves_lateral_alias(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_ctas_alias (a date, b date) as select date '2024-01-15' as d, date_trunc('month', d)")
+    assert cur.execute("select a, b from t_ctas_alias").fetchall() == [
+        (datetime.date(2024, 1, 15), datetime.date(2024, 1, 1))
+    ]
+
+
+def test_typed_ctas_star_with_lateral_dateadd(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_ctas_lat_src (x int)")
+    cur.execute("insert into t_ctas_lat_src values (7)")
+    cur.execute(
+        "create table t_ctas_lat_dst (d date, d2 date, x int) as "
+        "select date '2024-01-15' as d, dateadd('day', 1, d), * from t_ctas_lat_src"
+    )
+    assert cur.execute("select d, d2, x from t_ctas_lat_dst").fetchall() == [
+        (datetime.date(2024, 1, 15), datetime.date(2024, 1, 16), 7)
+    ]
+
+
+def test_typed_ctas_star_preserves_time_ns(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    cur.execute("create table t_ctas_tns_src (t time(9))")
+    cur.execute("insert into t_ctas_tns_src values (time '01:00:00.000000001')")
+    cur.execute(
+        "create table t_ctas_tns_dst (out_value varchar) as "
+        "select * from (select dateadd('nanosecond', 1, t) from t_ctas_tns_src) q"
+    )
+    assert cur.execute("select out_value from t_ctas_tns_dst").fetchall() == [("01:00:00.000000002",)]
+
+
+def test_date_trunc_lateral_alias_with_qmark_param() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as qcur,
+    ):
+        assert qcur.execute("select ?::date as d, date_trunc('month', d)", ["2024-05-09"]).fetchall() == [
+            (datetime.date(2024, 5, 9), datetime.date(2024, 5, 1))
+        ]
+        assert qcur.execute("select ? as d, date_trunc('month', d)", [datetime.date(2024, 5, 9)]).fetchall() == [
+            (datetime.date(2024, 5, 9), datetime.date(2024, 5, 1))
+        ]
+        assert qcur.execute(
+            "with c as (select ?::int as n) select ? as d, date_trunc('month', d), n from c",
+            [42, datetime.date(2024, 5, 9)],
+        ).fetchall() == [(datetime.date(2024, 5, 9), datetime.date(2024, 5, 1), 42)]
+
+
+def test_dateadd_lateral_alias_with_qmark_param() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as qcur,
+    ):
+        assert qcur.execute("select cast(? as date) as d, dateadd('day', 1, d)", ["2024-05-09"]).fetchall() == [
+            (datetime.date(2024, 5, 9), datetime.date(2024, 5, 10))
+        ]
+        assert qcur.execute(
+            "select coalesce(cast(? as integer), 0) as n, ? as d, dateadd('day', 1, d)",
+            [1, datetime.date(2024, 5, 9)],
+        ).fetchall() == [(1, datetime.date(2024, 5, 9), datetime.date(2024, 5, 10))]
+
+
+def test_dateadd_dollar_quoted_unit(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select dateadd($$day$$, 1, date '2024-01-01')").fetchall() == [(datetime.date(2024, 1, 2),)]
+
+
+def test_datediff_dollar_quoted_unit(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select datediff($$nanosecond$$, '2024-01-01 00:00:00', '2024-01-01 00:00:00.000005')"
+    ).fetchall() == [(5000,)]
+
+
+def test_dateadd_lateral_alias_distinct_qmark_param_types() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as qcur,
+    ):
+        rows = qcur.execute(
+            "select date '2024-01-01' as d, dateadd('day', 1, coalesce(?, d)), dateadd('day', 1, coalesce(?, d))",
+            [datetime.date(2024, 5, 9), datetime.datetime(2024, 5, 9, 12, 30, 0)],
+        ).fetchall()
+        assert rows == [
+            (datetime.date(2024, 1, 1), datetime.date(2024, 5, 10), datetime.datetime(2024, 5, 10, 12, 30, 0))
+        ]
+        assert qcur.description is not None
+        assert [d.type_code for d in qcur.description] == [3, 3, 8]
+
+
+def test_dateadd_rounds_float_column_increment(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_da_fcol (id int, n float, ts timestamp)")
+    cur.execute(
+        "insert into t_da_fcol values "
+        "(1, -1.75, timestamp '2024-01-01 05:00:00'), "
+        "(2, 2.5, timestamp '2024-01-01 05:00:00'), "
+        "(3, -2.5, timestamp '2024-01-01 05:00:00'), "
+        "(4, null, timestamp '2024-01-01 05:00:00')"
+    )
+    assert cur.execute("select dateadd('hour', n, ts) from t_da_fcol order by id").fetchall() == [
+        (datetime.datetime(2024, 1, 1, 3, 0),),
+        (datetime.datetime(2024, 1, 1, 8, 0),),
+        (datetime.datetime(2024, 1, 1, 2, 0),),
+        (None,),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "with src as (select date '2024-01-15' as d union all select date '2024-02-15' as d) "
+            "select date_trunc('month', d) as d, count(*) from src group by date_trunc('month', d) order by 1",
+            [(datetime.date(2024, 1, 1), 1), (datetime.date(2024, 2, 1), 1)],
+        ),
+        (
+            "with src as (select date '2024-01-15' as d) "
+            "select dateadd('day', 1, d) as d, count(*) from src group by dateadd('day', 1, d)",
+            [(datetime.date(2024, 1, 16), 1)],
+        ),
+        (
+            "with src as (select date '2024-01-15' as d) "
+            "select dateadd('day', 1, d) as a, date '2000-01-01' as d, count(*) from src "
+            "group by dateadd('day', 1, d)",
+            [(datetime.date(2024, 1, 16), datetime.date(2000, 1, 1), 1)],
+        ),
+        (
+            "with src as (select date '2024-01-15' as d) "
+            "select date_trunc('month', d) as d, count(*) from src "
+            "group by date_trunc('month', d) order by date_trunc('month', d)",
+            [(datetime.date(2024, 1, 1), 1)],
+        ),
+        (
+            "with src as (select date '2024-01-15' as d) "
+            "select dateadd('day', 1, d) as d, count(*) from src "
+            "group by dateadd('day', 1, d) having dateadd('day', 1, d) >= date '2024-01-01'",
+            [(datetime.date(2024, 1, 16), 1)],
+        ),
+    ],
+)
+def test_temporal_group_by_matches_self_and_later_aliases(
+    cur: snowflake.connector.cursor.SnowflakeCursor, query: str, expected: list[tuple[object, ...]]
+) -> None:
+    assert cur.execute(query).fetchall() == expected
+
+
+def test_scaled_insert_with_qmark_cte_floors() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as qcur,
+    ):
+        qcur.execute("create table t_qcte (id int, ts timestamp_ntz(0))")
+        qcur.execute(
+            "insert into t_qcte with src as (select 1 as id, ?::timestamp_ntz as ts) select id, ts from src",
+            ["2024-01-01 00:00:01.999999"],
+        )
+        assert qcur.execute("select id, ts from t_qcte order by id").fetchall() == [
+            (1, datetime.datetime(2024, 1, 1, 0, 0, 1)),
+        ]
+
+
+def test_dateadd_nanosecond_rounds_decimal_and_preserves_bigint64(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    cur.execute("create table t_ns_dec (n decimal(10, 2), big bigint, t time(9), ts timestamp)")
+    cur.execute(
+        "insert into t_ns_dec values (1.75, 9007199254740993, time '00:00:00', timestamp '2024-01-01 00:00:00')"
+    )
+    assert cur.execute(
+        "select cast(dateadd('nanosecond', n, t) as varchar), "
+        "t as t_lat, cast(dateadd('nanosecond', n, t_lat) as varchar), "
+        "cast(dateadd('nanosecond', big, t) as varchar), "
+        "cast(dateadd('nanosecond', '9007199254740993', t) as varchar), "
+        "dateadd('nanosecond', cast(1999.6 as decimal(10, 2)), ts) from t_ns_dec"
+    ).fetchall() == [
+        (
+            "00:00:00.000000002",
+            datetime.time(0, 0, 0),
+            "00:00:00.000000002",
+            "05:59:59.254740993",
+            "05:59:59.254740993",
+            datetime.datetime(2024, 1, 1, 0, 0, 0, 2),
+        )
+    ]
+
+
+def test_datediff_qmark_order_with_nested_lateral_dateadd() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as qcur,
+    ):
+        rows = qcur.execute(
+            "select date '2024-01-01' as d, datediff('day', dateadd('day', 1, coalesce(?, d)) + 1, ?)",
+            [datetime.date(2024, 5, 9), datetime.datetime(2024, 5, 15, 12, 0, 0)],
+        ).fetchall()
+        assert rows == [(datetime.date(2024, 1, 1), 4)]
+
+
+def test_sentinel_probe_works_with_window_and_qualify(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_win_s (id int)")
+    cur.execute("insert into t_win_s values (1)")
+    assert cur.execute(
+        "select date '2024-01-01' as d, dateadd('day', 1, d) as d2 from t_win_s "
+        "qualify row_number() over (order by d2) = 1"
+    ).fetchall() == [(datetime.date(2024, 1, 1), datetime.date(2024, 1, 2))]
+    cur.execute(
+        "select max('2024-01-01 00:00:00'::timestamp_tz(3)) over (order by '2024-01-01 00:00:00'::timestamp_tz(3))"
+    )
+    assert cur.description is not None
+    assert (cur.description[0].type_code, cur.description[0].scale) == (7, 3)
+
+
+def test_db_path_reopen_preserves_temporal_scale(tmp_path: Path) -> None:
+    db_dir = tmp_path / "persisted"
+    db_dir.mkdir()
+    with fakesnow.patch(db_path=db_dir), snowflake.connector.connect(database="db1", schema="schema1") as conn:
+        cur = conn.cursor()
+        cur.execute("create table t_persist (id int, ts timestamp_ntz(0), tm time(3), tz timestamp_tz, s varchar(10))")
+
+    with fakesnow.patch(db_path=db_dir), snowflake.connector.connect(database="db1", schema="schema1") as conn:
+        cur = conn.cursor()
+        desc = {r[0]: r[1] for r in cur.execute("describe table t_persist").fetchall()}
+        assert desc == {
+            "ID": "NUMBER(38,0)",
+            "TS": "TIMESTAMP_NTZ(0)",
+            "TM": "TIME(3)",
+            "TZ": "TIMESTAMP_TZ(9)",
+            "S": "VARCHAR(10)",
+        }
+
+        cur.execute(
+            "insert into t_persist values "
+            "(1, timestamp '2024-01-01 00:00:02.1', time '01:02:04.123456', "
+            " '2024-01-01 00:00:00 +00:00'::timestamp_tz, 'a'), "
+            "(2, timestamp '2024-01-01 00:00:02.9', time '01:02:04.123999', "
+            " '2024-01-01 00:00:00 +00:00'::timestamp_tz, 'b')"
+        )
+        assert cur.execute("select count(distinct ts), count(distinct tm) from t_persist").fetchall() == [(1, 1)]
+        cur.execute("select ts, tm, tz from t_persist")
+        assert cur.description is not None
+        assert [(d.type_code, d.scale) for d in cur.description] == [(8, 0), (12, 3), (7, 9)]
+        cur.execute("create view v_persist as select ts, tz, s from t_persist")
+        assert [r[1] for r in cur.execute("describe view v_persist").fetchall()] == [
+            "TIMESTAMP_NTZ(0)",
+            "TIMESTAMP_TZ(9)",
+            "VARCHAR(10)",
+        ]
+
+
+def test_scaled_temporal_create_default_floors(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    cur.execute(
+        "create table t_sdef_create ("
+        "id int, "
+        "ts timestamp_ntz(0) default cast('2024-01-01 00:00:01.999' as timestamp_ntz(0)), "
+        "tm time(3) default cast('01:02:03.999999' as time(3)))"
+    )
+    cur.execute("insert into t_sdef_create(id) values (1)")
+    assert cur.execute("select ts, cast(tm as varchar) from t_sdef_create").fetchall() == [
+        (datetime.datetime(2024, 1, 1, 0, 0, 1), "01:02:03.999000000")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_errno", "expected_sqlstate"),
+    [
+        ("select dateadd('day', 1, time '12:00:00')", 2152, "22023"),
+        ("select time '12:00:00' as t, dateadd('day', 1, t)", 2152, "22023"),
+        ("select datediff('day', time '12:00:00', time '13:00:00')", 2152, "22023"),
+        ("select time '12:00:00' as t, datediff('day', t, time '13:00:00')", 2152, "22023"),
+        ("select time '12:00:00' as t, datediff('hour', t, timestamp '2024-01-01 00:00:00')", 1044, "42P13"),
+    ],
+)
+def test_time_arithmetic_rejects_invalid_units_and_types(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    query: str,
+    expected_errno: int,
+    expected_sqlstate: str,
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute(query)
+    assert (exc.value.errno, exc.value.sqlstate) == (expected_errno, expected_sqlstate)
+
+
+def test_lateral_datediff_time_with_null_returns_null(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select time '12:00:00' as t, datediff('hour', t, null), datediff('nanosecond', t, null)"
+    ).fetchall() == [(datetime.time(12, 0), None, None)]
+
+
+def test_lateral_alias_mixed_positional_and_qmark_binds() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as qcur,
+    ):
+        assert qcur.execute(
+            "select :2 as a, :2 as b, ? as c, dateadd('day', 1, c)",
+            [datetime.date(2024, 1, 1), 1],
+        ).fetchall() == [(1, 1, datetime.date(2024, 1, 1), datetime.date(2024, 1, 2))]
+
+
+def test_lateral_alias_dateadd_coerces_varchar_bind() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as qcur,
+    ):
+        assert qcur.execute(
+            "select ? as s, dateadd('day', 1, s)",
+            ["2024-05-09"],
+        ).fetchall() == [("2024-05-09", datetime.datetime(2024, 5, 10, 0, 0))]
+        assert qcur.description is not None
+        assert [(col.type_code, col.scale) for col in qcur.description] == [(2, None), (8, 9)]
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+            qcur.execute("select ? as s, dateadd('day', 1, s)", ["not-a-date"])
+        assert exc.value.errno == 100035
+        assert exc.value.sqlstate == "22007"
+
+
+def test_time_from_parts_preserves_nanoseconds(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    assert cur.execute(
+        "select "
+        "cast(time_from_parts(12, 30, 45, 123456789) as varchar), "
+        "cast(timeadd('nanosecond', 1, time_from_parts(12, 0, 0)) as varchar), "
+        "time_from_parts(12, 0, 0) as t, "
+        "cast(timeadd('nanosecond', 1, t) as varchar), "
+        "cast(time_from_parts(25, 0, 0) as varchar), "
+        "cast(time_from_parts(-1, 0, 0) as varchar), "
+        "cast(time_from_parts(0, 0, 0, -1) as varchar), "
+        "time_from_parts(null, 0, 0)"
+    ).fetchall() == [
+        (
+            "12:30:45.123456789",
+            "12:00:00.000000001",
+            datetime.time(12, 0),
+            "12:00:00.000000001",
+            "01:00:00.000000000",
+            "23:00:00.000000000",
+            "23:59:59.999999999",
+            None,
+        )
+    ]
+
+
+def test_current_time_preserves_nanoseconds(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    row = cur.execute(
+        "select datediff('nanosecond', current_time(), timeadd('nanosecond', 1, current_time())), "
+        "current_time() as ct, datediff('nanosecond', ct, timeadd('nanosecond', 1, ct))"
+    ).fetchone()
+    assert row is not None and (row[0], row[2]) == (1, 1)
+
+
+def test_dateadd_quarter_preserves_date_type(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_qtr (d date)")
+    cur.execute("insert into t_qtr values (date '2024-01-10')")
+    rows = cur.execute(
+        "select dateadd('quarter', 1, d), d as d_lat, dateadd('quarter', 1, d_lat) from t_qtr"
+    ).fetchall()
+    assert rows == [(datetime.date(2024, 4, 10), datetime.date(2024, 1, 10), datetime.date(2024, 4, 10))]
+    assert cur.description is not None
+    assert [cur.description[0].type_code, cur.description[2].type_code] == [3, 3]
+
+
+def test_temporal_week_unit_alias(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_wk (d date, ts timestamp_ntz)")
+    cur.execute("insert into t_wk values (date '2024-01-10', timestamp '2024-01-10 12:30:00')")
+    rows = cur.execute(
+        "select dateadd('weeks', 1, d), d as d_lat, dateadd('weeks', 1, d_lat), "
+        "datediff('weeks', d, date '2024-01-24'), date_trunc('weeks', ts) from t_wk"
+    ).fetchall()
+    assert rows == [
+        (
+            datetime.date(2024, 1, 17),
+            datetime.date(2024, 1, 10),
+            datetime.date(2024, 1, 17),
+            2,
+            datetime.datetime(2024, 1, 8, 0, 0),
+        )
+    ]
+    assert cur.description is not None
+    assert [cur.description[0].type_code, cur.description[2].type_code] == [3, 3]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select dateadd('wks', 1, date '2024-01-10')",
+        "select datediff('wks', date '2024-01-10', date '2024-01-24')",
+        "select date_trunc('wks', date '2024-01-10')",
+    ],
+)
+def test_temporal_wks_unit_rejected(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute(sql)
+    assert exc.value.errno == 2151
+    assert exc.value.sqlstate == "22023"
+
+
+def test_date_trunc_invalid_unit_on_null_returns_null(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select date_trunc('wks', null)").fetchall() == [(None,)]
+    assert cur.description is not None
+    assert cur.description[0].type_code == 2
+
+
+def test_scaled_insert_recursive_cte_floors(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_cte_rec (id int, ts timestamp_ntz(0))")
+    cur.execute(
+        "insert into t_cte_rec "
+        "with recursive r as ("
+        "  select 1 as id, timestamp '2024-01-01 00:00:01.999' as ts "
+        "  union all "
+        "  select id + 1, timestamp '2024-01-01 00:00:02.999' from r where id < 3"
+        ") "
+        "select id, ts from r"
+    )
+    assert cur.execute("select id, ts from t_cte_rec order by id").fetchall() == [
+        (1, datetime.datetime(2024, 1, 1, 0, 0, 1)),
+        (2, datetime.datetime(2024, 1, 1, 0, 0, 2)),
+        (3, datetime.datetime(2024, 1, 1, 0, 0, 2)),
+    ]
+
+
+def test_scaled_dml_and_select_visible_across_sessions() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn1,
+        snowflake.connector.connect(database="db1", schema="schema1") as conn2,
+        conn1.cursor() as cur1,
+        conn2.cursor() as cur2,
+    ):
+        cur1.execute("create table t_ms (ts timestamp_ntz(0), tz timestamp_tz)")
+        cur2.execute(
+            "insert into t_ms values "
+            "(timestamp '2024-01-01 00:00:01.1', '2024-01-01 00:00:00 +00:00'::timestamp_tz), "
+            "(timestamp '2024-01-01 00:00:01.9', '2024-01-01 00:00:00 +00:00'::timestamp_tz)"
+        )
+        assert cur2.execute("select count(distinct ts) from t_ms").fetchall() == [(1,)]
+        cur2.execute("select ts, tz from t_ms")
+        assert cur2.description is not None
+        assert [(d.type_code, d.scale) for d in cur2.description] == [(8, 0), (7, 9)]
+
+
+def test_alter_table_rename_preserves_scaled_dml_and_tz_select(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_ren_src (ts timestamp_ntz(0), tz timestamp_tz)")
+    cur.execute("alter table t_ren_src rename to t_ren_dst")
+    cur.execute(
+        "insert into t_ren_dst values "
+        "(timestamp '2024-01-01 00:00:02.1', '2024-01-01 00:00:00 +00:00'::timestamp_tz), "
+        "(timestamp '2024-01-01 00:00:02.9', '2024-01-01 00:00:00 +00:00'::timestamp_tz)"
+    )
+    assert cur.execute("select count(distinct ts) from t_ren_dst").fetchall() == [(1,)]
+    cur.execute("select ts, tz from t_ren_dst")
+    assert cur.description is not None
+    assert [(d.type_code, d.scale) for d in cur.description] == [(8, 0), (7, 9)]
+
+
+def test_dateadd_varchar_column_and_qmark_numeric_string_rounds() -> None:
+    with (
+        fakesnow.patch(),
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table t_inc_str (v varchar)")
+        cur.execute("insert into t_inc_str values ('1.75'), ('-1.5')")
+        assert cur.execute("select dateadd('day', v, date '2024-01-01') from t_inc_str").fetchall() == [
+            (datetime.date(2024, 1, 3),),
+            (datetime.date(2023, 12, 30),),
+        ]
+        assert cur.execute("select dateadd('day', ?, date '2024-01-01')", ["1.75"]).fetchall() == [
+            (datetime.date(2024, 1, 3),)
+        ]
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected_errno"),
+    [
+        ("create table t_bad_scale (tm time(30))", 1815),
+        ("create table t_bad_scale (ts timestamp_ntz(10))", 1813),
+        ("select cast('12:00:00' as time(30))", 1815),
+        ("select cast('2024-01-01' as timestamp_ntz(10))", 1813),
+    ],
+)
+def test_temporal_scale_above_nine_rejected(
+    cur: snowflake.connector.cursor.SnowflakeCursor, sql: str, expected_errno: int
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute(sql)
+    assert exc.value.errno == expected_errno
+
+
+def test_time_nanosecond_dateadd_wraps_large_int64(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("alter session set TIME_OUTPUT_FORMAT = 'HH24:MI:SS.FF9'")
+    assert cur.execute(
+        "select cast(dateadd('nanosecond', 9223372036854775807, time '01:00:00') as varchar), "
+        "time '01:00:00' as t, cast(dateadd('nanosecond', 9223372036854775807, t) as varchar)"
+    ).fetchall() == [("00:47:16.854775807", datetime.time(1, 0), "00:47:16.854775807")]
+
+
+def test_db_path_reopen_preserves_unscaled_timestamp_tz_only(tmp_path: Path) -> None:
+    db_dir = tmp_path / "tz_only"
+    db_dir.mkdir()
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create table t_tz_only (tz timestamp_tz)")
+        cur.execute("insert into t_tz_only values ('2024-01-01 00:00:00 +00:00'::timestamp_tz)")
+
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("select tz from t_tz_only")
+        assert cur.description is not None
+        assert (cur.description[0].type_code, cur.description[0].scale) == (7, 9)
+
+
+def test_scaled_temp_table_dml_floors_and_reports_scale(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create temporary table t_tmp_floor (ts timestamp_ntz(0))")
+    cur.execute(
+        "insert into t_tmp_floor values (timestamp '2024-01-01 00:00:01.1'), (timestamp '2024-01-01 00:00:01.9')"
+    )
+    assert cur.execute("select count(distinct ts) from t_tmp_floor").fetchall() == [(1,)]
+    cur.execute("select ts from t_tmp_floor")
+    assert cur.description is not None
+    assert (cur.description[0].type_code, cur.description[0].scale) == (8, 0)

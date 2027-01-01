@@ -29,8 +29,42 @@ def information_schema_fs(expression: Expr, current_schema: str | None = None) -
         and (expression.db == "INFORMATION_SCHEMA" or (not expression.db and current_schema == "INFORMATION_SCHEMA"))
         and expression.name in _INFO_SCHEMA_VIEWS
     ):
+        if not expression.alias and isinstance(expression.parent, (exp.From, exp.Join)):
+            # Keep the view's own name in scope, so columns can still be qualified with it.
+            expression.set("alias", exp.TableAlias(this=exp.to_identifier(expression.name)))
         expression.set("this", exp.Identifier(this=f"_FS_{expression.name}", quoted=False))
         expression.set("db", exp.Identifier(this="_FS_INFORMATION_SCHEMA", quoted=False))
+    return expression
+
+
+def information_schema_column(expression: Expr, current_database: str | None = None) -> Expr:
+    """Strip catalog/schema from INFORMATION_SCHEMA.<view>.<column> when the view is in scope."""
+    if (
+        isinstance(expression, exp.Column)
+        and expression.db == "INFORMATION_SCHEMA"
+        and (view := expression.table) in _INFO_SCHEMA_VIEWS
+    ):
+        fs_view = f"_FS_{view}"
+        node: Expr | None = expression.parent
+        while node is not None:
+            if isinstance(node, exp.Select):
+                from_ = node.args.get("from_")
+                sources = (
+                    *([from_.this] if from_ else ()),
+                    *(join.this for join in node.args.get("joins") or ()),
+                )
+                if any(
+                    isinstance(source, exp.Table)
+                    and source.db == "_FS_INFORMATION_SCHEMA"
+                    and source.name == fs_view
+                    and source.alias == view
+                    and (not expression.catalog or (source.catalog or current_database) == expression.catalog)
+                    for source in sources
+                ):
+                    expression.set("catalog", None)
+                    expression.set("db", None)
+                    break
+            node = node.parent
     return expression
 
 
@@ -48,5 +82,8 @@ def alias_in_join(expression: Expr) -> Expr:
                 and (alias := aliases.get(col.this))
                 and not col.table
             ):
-                col.set("this", alias.this.copy())
+                replacement = alias.this.copy()
+                if isinstance(replacement, (exp.Binary, exp.Unary, exp.Between, exp.In)):
+                    replacement = exp.paren(replacement, copy=False)
+                col.replace(replacement)
     return expression

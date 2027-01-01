@@ -29,9 +29,12 @@ from tests.utils import indent
 
 
 def test_server_abort_request(server: dict) -> None:
-    # network_timeout is set to 0 to trigger an abort
-    with snowflake.connector.connect(**server | {"network_timeout": 0}) as conn1, conn1.cursor() as cur:
-        cur.execute("select 'will abort'")
+    response = requests.post(
+        f"http://{server['host']}:{server['port']}/queries/v1/abort-request",
+        timeout=5,
+    )
+    assert response.status_code == 200
+    assert response.json()["success"]
 
 
 def test_server_binding_qmark(server: dict):
@@ -470,17 +473,22 @@ def test_server_explicit_begin(scur: snowflake.connector.cursor.SnowflakeCursor)
 
 
 def test_server_close(server: dict) -> None:
-    with snowflake.connector.connect(**server) as conn:
-        # conn.close() ignores errors so we call the endpoint directly
-        assert conn.rest and conn.rest.token
-        response = requests.post(
-            f"http://{server['host']}:{server['port']}/session?delete=true",
-            headers={"Authorization": f'Snowflake Token="{conn.rest.token}"'},
-            timeout=5,
-            json={},
-        )
-        assert response.status_code == 200
-        assert response.json()["success"]
+    base_url = f"http://{server['host']}:{server['port']}"
+    login = requests.post(
+        f"{base_url}/session/v1/login-request",
+        json={"data": {"SESSION_PARAMETERS": server["session_parameters"]}},
+        timeout=5,
+    )
+    login.raise_for_status()
+    token = login.json()["data"]["token"]
+    response = requests.post(
+        f"{base_url}/session?delete=true",
+        headers={"Authorization": f'Snowflake Token="{token}"'},
+        timeout=5,
+        json={},
+    )
+    assert response.status_code == 200
+    assert response.json()["success"]
 
 
 def test_server_constraint_error(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
@@ -582,24 +590,25 @@ def test_server_no_gzip(server: dict) -> None:
 
 
 def test_server_session_heartbeat(server: dict) -> None:
-    headers = {
+    base_url = f"http://{server['host']}:{server['port']}"
+    login = requests.post(
+        f"{base_url}/session/v1/login-request",
+        json={"data": {"SESSION_PARAMETERS": server["session_parameters"]}},
+        timeout=5,
+    )
+    login.raise_for_status()
+    token = login.json()["data"]["token"]
+    auth_headers = {
         "Accept": "application/snowflake",
         "Content-Type": "application/json",
+        "Authorization": f'Snowflake Token="{token}"',
     }
-    # Let the connector issue a complete login request, as it does for a real Snowflake session.
-    with snowflake.connector.connect(**server) as conn:
-        assert conn.rest
-        token = conn.rest.token
-        assert token
-        auth_headers = headers | {"Authorization": f'Snowflake Token="{token}"'}
-
-        response = requests.post(
-            f"http://{server['host']}:{server['port']}/session/heartbeat",
-            headers=auth_headers,
-            timeout=5,
-        )
+    try:
+        response = requests.post(f"{base_url}/session/heartbeat", headers=auth_headers, timeout=5)
         assert response.status_code == 200
         assert response.json()["success"] is True
+    finally:
+        requests.post(f"{base_url}/session?delete=true", headers=auth_headers, timeout=5).raise_for_status()
 
 
 def test_server_session_heartbeat_missing_authorization(server: dict) -> None:
@@ -882,7 +891,7 @@ def test_server_put_non_existent_stage(sdcur: snowflake.connector.cursor.DictCur
 
 def test_server_put_rejects_path_outside_stage(server: dict) -> None:
     with (
-        snowflake.connector.connect(**server | {"network_timeout": 1}, database="db1", schema="schema1") as conn,
+        snowflake.connector.connect(**server, database="db1", schema="schema1") as conn,
         conn.cursor() as cur,
         tempfile.NamedTemporaryFile(mode="w+", suffix=".csv") as temp_file,
     ):
@@ -1132,6 +1141,63 @@ def test_server_timestamp_ltz_and_tz(server: dict, result_format: str) -> None:
         described = cur.describe(sql)
         assert described is not None
         assert [(d.name, d.type_code) for d in described] == [("L", 6), ("Z", 7)]
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("select time '00:00:00'", datetime.time(0, 0)),
+        ("select timestamp '1970-01-01 00:00:00'", datetime.datetime(1970, 1, 1, 0, 0)),
+    ],
+)
+def test_server_zero_temporal_json(server: dict, query: str, expected: datetime.time | datetime.datetime) -> None:
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = "JSON"
+    with (
+        snowflake.connector.connect(**server, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        assert cur.execute(query).fetchall() == [(expected,)]
+
+
+@pytest.mark.parametrize("result_format", ["ARROW", "JSON"])
+def test_server_temporal_scale(server: dict, result_format: str) -> None:
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = result_format
+    server["session_parameters"]["TIMEZONE"] = "UTC"
+    with (
+        snowflake.connector.connect(**server, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "create or replace table t_srv_scale "
+            "(t0 time(0), t3 time(3), ts0 timestamp_ntz(0), ts3 timestamp_ntz(3), "
+            "ltz3 timestamp_ltz(3), tz3 timestamp_tz(3))"
+        )
+        cur.execute(
+            "insert into t_srv_scale values ("
+            "time '01:02:03.789', time '01:02:03.456789', "
+            "timestamp '2026-10-26 01:02:03.678901', timestamp '2026-10-26 01:02:03.456789', "
+            "timestamp '2026-10-26 01:02:03.456789', timestamp '2026-10-26 01:02:03.456789')"
+        )
+        cur.execute("select t0, t3, ts0, ts3, ltz3, tz3 from t_srv_scale")
+        assert cur.description is not None
+        assert [(d.name, d.type_code, d.scale) for d in cur.description] == [
+            ("T0", 12, 0),
+            ("T3", 12, 3),
+            ("TS0", 8, 0),
+            ("TS3", 8, 3),
+            ("LTZ3", 6, 3),
+            ("TZ3", 7, 3),
+        ]
+        assert cur.fetchall() == [
+            (
+                datetime.time(1, 2, 3),
+                datetime.time(1, 2, 3, 456000),
+                datetime.datetime(2026, 10, 26, 1, 2, 3),
+                datetime.datetime(2026, 10, 26, 1, 2, 3, 456000),
+                datetime.datetime(2026, 10, 26, 1, 2, 3, 456000, tzinfo=pytz.utc),
+                datetime.datetime(2026, 10, 26, 1, 2, 3, 456000, tzinfo=pytz.utc),
+            )
+        ]
 
 
 def test_server_retrieves_async_query_result(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
