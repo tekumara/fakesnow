@@ -1049,6 +1049,19 @@ def test_copy_parquet_match_by_column_name(dcur: snowflake.connector.cursor.Dict
     assert dcur.fetchall() == [{"A": 1, "B": 10}, {"A": 2, "B": 20}]
 
 
+@pytest.mark.parametrize("file_format", ["TYPE = CSV", "TYPE = CSV FIELD_DELIMITER = ','"])
+def test_copy_csv_splits_on_comma_only(
+    cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path, file_format: str
+) -> None:
+    cur.execute("CREATE TABLE csv_target (a VARCHAR, b VARCHAR)")
+    cur.execute("CREATE STAGE my_stage")
+    path = tmp_path / "data.csv"
+    path.write_text("a|b,1;2\nc|d,3;4\n")
+    cur.execute(f"PUT 'file://{path}' @my_stage")
+    cur.execute(f"COPY INTO csv_target FROM @my_stage FILE_FORMAT = ({file_format})")
+    assert cur.execute("SELECT * FROM csv_target").fetchall() == [("a|b", "1;2"), ("c|d", "3;4")]
+
+
 def test_copy_parquet_schema_uses_literal_stage_path(dcur: snowflake.connector.cursor.DictCursor) -> None:
     dcur.execute("CREATE TABLE literal_parquet_target (a INT)")
     dcur.execute("CREATE STAGE literal_parquet_stage")

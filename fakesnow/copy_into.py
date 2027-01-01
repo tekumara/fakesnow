@@ -573,7 +573,7 @@ class ReadCSV(FileTypeHandler):
         if self.quote is not None:
             args.append(self.make_eq("quote", self.quote))
 
-        if self.sep and self.sep != ",":
+        if self.sep:
             args.append(self.make_eq("sep", self.sep))
 
         if self.null_if is not None:
