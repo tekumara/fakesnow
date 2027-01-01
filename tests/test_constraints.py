@@ -272,3 +272,14 @@ def test_hybrid_unique_index_names_do_not_collide_across_tables(cur: snowflake.c
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("insert into a values (2, 'dup')")
     assert excinfo.value.errno == 200006
+
+
+def test_hybrid_add_unique_with_duplicates_raises_programming_error(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create hybrid table example (id int primary key, code varchar)")
+    dcur.execute("insert into example values (1, 'a'), (2, 'a')")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        dcur.execute("alter table example add constraint u_code unique (code)")
+
+    dcur.execute("show indexes in table example")
+    assert [row["name"] for row in dcur.fetchall()] == ["SYS_INDEX_EXAMPLE_PRIMARY"]

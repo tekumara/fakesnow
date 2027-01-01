@@ -15,7 +15,7 @@ import snowflake.connector.errors
 from duckdb import DuckDBPyConnection
 from sqlglot import exp
 
-from fakesnow.backend import decode_ident, encode_ident, ident_logical, sql_decode
+from fakesnow.backend import decode_ident, encode_ident, ident_logical, sql_decode, translate_errors
 from fakesnow.catalog.views import column_catalog_projection_sql, global_columns_ext_view_sql, tables_projection_sql
 from fakesnow.dialect import FakesnowDuckDB
 from fakesnow.storage import StageStorage, is_table_stage
@@ -681,7 +681,8 @@ class TableMetadataStore:
         """Enforce a hybrid table's unique key with a DuckDB unique index, which unlike a constraint can be dropped."""
         index = _unique_index_ident(target, constraint).sql(dialect=FakesnowDuckDB)
         columns = ", ".join(exp.Identifier(this=c, quoted=True).sql(dialect=FakesnowDuckDB) for c in constraint.columns)
-        self._duck_conn.execute(f"CREATE UNIQUE INDEX {index} ON {target.duckdb_table_sql()} ({columns})")
+        with translate_errors():
+            self._duck_conn.execute(f"CREATE UNIQUE INDEX {index} ON {target.duckdb_table_sql()} ({columns})")
 
     def drop_unique_index(self, target: PermanentTable, constraint: DeclaredConstraint) -> None:
         index = exp.Table(
