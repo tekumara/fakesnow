@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import tempfile
+from pathlib import Path
 
 import pytest
 import snowflake.connector
@@ -393,3 +394,58 @@ def test_current_database_and_schema_when_unset(_fakesnow: None) -> None:
 
     with snowflake.connector.connect(database="marts") as conn, conn.cursor() as cur:
         assert cur.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA()").fetchall() == [("MARTS", None)]
+
+
+@pytest.mark.parametrize(
+    ("schema", "drop_sql"),
+    [("s_drop1", "drop schema s_drop1"), ("s_drop2", "drop schema db1.s_drop2")],
+)
+def test_drop_schema_clears_column_meta_and_constraints(
+    cur: snowflake.connector.cursor.SnowflakeCursor, schema: str, drop_sql: str
+) -> None:
+    cur.execute(f"create schema {schema}")
+    cur.execute(f"create table {schema}.t_gone (id int primary key, ts timestamp_ntz(0))")
+    cur.execute(drop_sql)
+    cur.execute(f"create schema {schema}")
+    assert cur.execute(f"show primary keys in schema db1.{schema}").fetchall() == []
+    cur.execute(f"create table {schema}.t_gone (ts timestamp_ntz)")
+    cur.execute(f"select ts from {schema}.t_gone")
+    assert cur.description is not None
+    assert cur.description[0].scale == 9
+
+
+def test_drop_schema_clears_persisted_column_meta_on_reopen(tmp_path: Path) -> None:
+    db_dir = tmp_path / "drop_schema_meta"
+    db_dir.mkdir()
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create schema s_gone")
+        cur.execute("create table s_gone.t_gone (ts timestamp_ntz(0))")
+        cur.execute("drop schema s_gone")
+
+    with (
+        fakesnow.patch(db_path=db_dir),
+        snowflake.connector.connect(database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("create schema s_gone")
+        cur.execute("create table s_gone.t_gone (ts timestamp_ntz)")
+        cur.execute("select ts from s_gone.t_gone")
+        assert cur.description is not None
+        assert cur.description[0].scale == 9
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "drop schema if exists missing_db.s_none",
+        "drop table if exists missing_db.s_none.t_none",
+    ],
+)
+def test_drop_if_exists_missing_database_rejected(cur: snowflake.connector.cursor.SnowflakeCursor, sql: str) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute(sql)
+    assert exc.value.errno == 2003

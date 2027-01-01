@@ -1134,6 +1134,63 @@ def test_server_timestamp_ltz_and_tz(server: dict, result_format: str) -> None:
         assert [(d.name, d.type_code) for d in described] == [("L", 6), ("Z", 7)]
 
 
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("select time '00:00:00'", datetime.time(0, 0)),
+        ("select timestamp '1970-01-01 00:00:00'", datetime.datetime(1970, 1, 1, 0, 0)),
+    ],
+)
+def test_server_zero_temporal_json(server: dict, query: str, expected: datetime.time | datetime.datetime) -> None:
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = "JSON"
+    with (
+        snowflake.connector.connect(**server, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        assert cur.execute(query).fetchall() == [(expected,)]
+
+
+@pytest.mark.parametrize("result_format", ["ARROW", "JSON"])
+def test_server_temporal_scale(server: dict, result_format: str) -> None:
+    server["session_parameters"]["PYTHON_CONNECTOR_QUERY_RESULT_FORMAT"] = result_format
+    server["session_parameters"]["TIMEZONE"] = "UTC"
+    with (
+        snowflake.connector.connect(**server, database="db1", schema="schema1") as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute(
+            "create or replace table t_srv_scale "
+            "(t0 time(0), t3 time(3), ts0 timestamp_ntz(0), ts3 timestamp_ntz(3), "
+            "ltz3 timestamp_ltz(3), tz3 timestamp_tz(3))"
+        )
+        cur.execute(
+            "insert into t_srv_scale values ("
+            "time '01:02:03.789', time '01:02:03.456789', "
+            "timestamp '2026-10-26 01:02:03.678901', timestamp '2026-10-26 01:02:03.456789', "
+            "timestamp '2026-10-26 01:02:03.456789', timestamp '2026-10-26 01:02:03.456789')"
+        )
+        cur.execute("select t0, t3, ts0, ts3, ltz3, tz3 from t_srv_scale")
+        assert cur.description is not None
+        assert [(d.name, d.type_code, d.scale) for d in cur.description] == [
+            ("T0", 12, 0),
+            ("T3", 12, 3),
+            ("TS0", 8, 0),
+            ("TS3", 8, 3),
+            ("LTZ3", 6, 3),
+            ("TZ3", 7, 3),
+        ]
+        assert cur.fetchall() == [
+            (
+                datetime.time(1, 2, 3),
+                datetime.time(1, 2, 3, 456000),
+                datetime.datetime(2026, 10, 26, 1, 2, 3),
+                datetime.datetime(2026, 10, 26, 1, 2, 3, 456000),
+                datetime.datetime(2026, 10, 26, 1, 2, 3, 456000, tzinfo=pytz.utc),
+                datetime.datetime(2026, 10, 26, 1, 2, 3, 456000, tzinfo=pytz.utc),
+            )
+        ]
+
+
 def test_server_retrieves_async_query_result(scur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     scur.execute_async("select 42 as answer, 'hello world' as message")
     sfqid = scur.sfqid

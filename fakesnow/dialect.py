@@ -28,6 +28,17 @@ from sqlglot.dialects.snowflake import Snowflake
 from sqlglot.errors import ParseError
 
 from fakesnow.backend import encode_ident, sql_decode
+from fakesnow.temporal import (
+    TIMESTAMP_WITH_OFFSET_TYPES,
+    TS_FLOOR_TYPES,
+    dateadd_sql,
+    datediff_sql,
+    datetrunc_sql,
+    floor_spec_for_dtype,
+    floor_sql,
+    is_text_cast,
+    timefromparts_sql,
+)
 from fakesnow.types import SERVER_VERSION, StatementType
 
 _STATEMENT_TYPES: dict[type[Expr], StatementType] = {
@@ -51,6 +62,24 @@ _STATEMENT_TYPES: dict[type[Expr], StatementType] = {
 }
 
 
+def _dcolon_cast(parser: Snowflake.Parser, this: Expr, to: Expr) -> Expr:
+    cast = parser.build_cast(strict=parser.STRICT_CAST, this=this, to=to)
+    cast.meta["dcolon"] = True
+    return cast
+
+
+class _SnowflakeCastAsWritten(Snowflake.Generator):
+    def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
+        if expression.meta.get("dcolon"):
+            return f"{self.sql(expression, 'this')}::{self.sql(expression, 'to')}"
+        return super().cast_sql(expression, safe_prefix=safe_prefix)
+
+
+def cast_projection_name(expression: Expr) -> str:
+    """Render an unaliased cast projection name matching Snowflake's written cast spelling."""
+    return _SnowflakeCastAsWritten(dialect=Snowflake).sql(expression.copy()).upper()
+
+
 class _Snowflake(Snowflake):
     class Parser(Snowflake.Parser):
         # DuckDB accepts unquoted ROWS as an identifier/alias, whereas Snowflake reserves it.
@@ -63,6 +92,10 @@ class _Snowflake(Snowflake):
         # SQLGlot strips the exp.Table wrapper for NON_TABLE_CREATABLES, dropping
         # schema/database qualifiers and bypassing _resolve_dynamic_identifiers on CREATE TAG.
         NON_TABLE_CREATABLES: ClassVar[set[str]] = Snowflake.Parser.NON_TABLE_CREATABLES - {"TAG"}
+        COLUMN_OPERATORS: ClassVar[dict[TokenType, Any]] = {
+            **Snowflake.Parser.COLUMN_OPERATORS,
+            TokenType.DCOLON: _dcolon_cast,
+        }
 
         def _parse_alter_table_rename(self) -> exp.AlterRename | exp.RenameColumn | None:
             # SQLGlot makes TO optional, which Snowflake requires, so record whether it was there.
@@ -115,19 +148,13 @@ _SEMI_STRUCTURED_TYPES = frozenset({exp.DataType.Type.ARRAY, exp.DataType.Type.O
 _INTEGER_TYPES = frozenset(
     {exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.SMALLINT, exp.DataType.Type.TINYINT}
 )
-_TIMESTAMP_WITH_OFFSET_TYPES = (exp.DataType.Type.TIMESTAMPTZ, exp.DataType.Type.TIMESTAMPLTZ)
-_DATEADD_DATE_UNITS = frozenset({"DAY", "WEEK", "MONTH", "YEAR"})
 _STAR_FILTERS = ("ilike", "except_", "replace", "rename")
 
 # A UTC offset in a strftime format, as sqlglot maps Snowflake's TZH:TZM (%:z) and TZHTZM (%z).
 _STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
 # A numeric UTC offset at the end of a timestamp literal, e.g. " +09:00", " -0700", " Z".
 _TIMESTAMP_OFFSET = re.compile(r"(\d)\s+([+-]\d{2}:?(?:\d{2})?|Z)$")
-# A fractional second with 7+ digits (nanosecond precision) in a TIME literal.
-_SUBMICROSECOND_TIME_RE = re.compile(r"\.\d{7,}")
 
-_DUCKDB_DATEADD = DuckDB.Generator.TRANSFORMS[exp.DateAdd]
-_DUCKDB_DATEDIFF = DuckDB.Generator.TRANSFORMS[exp.DateDiff]
 _DUCKDB_LATERAL = DuckDB.Generator.TRANSFORMS[exp.Lateral]
 _DUCKDB_JSON_EXTRACT = DuckDB.Generator.TRANSFORMS[exp.JSONExtract]
 
@@ -232,34 +259,6 @@ def _time_to_str_sql(gen: DuckDB.Generator, expression: exp.TimeToStr) -> str:
     return gen.func("STRFTIME", expression.this, gen.format_time(expression))
 
 
-def _dateadd_sql(gen: DuckDB.Generator, expression: exp.DateAdd) -> str:
-    if isinstance(expression.this, exp.Literal) and expression.this.is_string:
-        expression = expression.copy()
-        expression.set("this", exp.cast(expression.this, exp.DataType.Type.TIMESTAMP))
-        return _DUCKDB_DATEADD(gen, expression)
-    sql = _DUCKDB_DATEADD(gen, expression)
-    if (
-        expression.unit is not None
-        and isinstance(expression.unit.this, str)
-        and expression.unit.this.upper() in _DATEADD_DATE_UNITS
-        and isinstance(expression.this, exp.Cast)
-        and expression.this.to.this == exp.DataType.Type.DATE
-    ):
-        return f"CAST({sql} AS DATE)"
-    return sql
-
-
-def _datediff_sql(gen: DuckDB.Generator, expression: exp.DateDiff) -> str:
-    this, expr = expression.this, expression.expression
-    if (isinstance(this, exp.Literal) and this.is_string) or (isinstance(expr, exp.Literal) and expr.is_string):
-        expression = expression.copy()
-        if isinstance(this, exp.Literal) and this.is_string:
-            expression.set("this", exp.cast(this.copy(), exp.DataType.Type.TIMESTAMP))
-        if isinstance(expr, exp.Literal) and expr.is_string:
-            expression.set("expression", exp.cast(expr.copy(), exp.DataType.Type.TIMESTAMP))
-    return _DUCKDB_DATEDIFF(gen, expression)
-
-
 def _flatten_sql(gen: DuckDB.Generator, expression: exp.Lateral | exp.TableFromRows) -> str | None:
     if not isinstance(expression.this, exp.Explode):
         return None
@@ -345,13 +344,15 @@ class FakesnowDuckDB(DuckDB):
         TRANSFORMS: ClassVar[dict[type[Expr], Callable[..., str]]] = {
             **DuckDB.Generator.TRANSFORMS,
             exp.CurrentVersion: lambda self, _: self.sql(exp.Literal.string(SERVER_VERSION)),
+            exp.Localtime: lambda self, _: "CAST(LOCALTIME AS TIME_NS)",
             exp.ToVariant: lambda self, e: self.func("TO_JSON", e.this),
             exp.SHA2: _sha2_sql,
             exp.SHA2Digest: _sha2_sql,
             exp.ConvertTimezone: _convert_timezone_sql,
             exp.TimeToStr: _time_to_str_sql,
-            exp.DateAdd: _dateadd_sql,
-            exp.DateDiff: _datediff_sql,
+            exp.DateAdd: dateadd_sql,
+            exp.TimeAdd: dateadd_sql,
+            exp.DateDiff: datediff_sql,
             exp.Struct: _struct_sql,
             exp.JSONObject: _json_object_sql,
             exp.Lateral: lambda self, e: _flatten_sql(self, e) or _DUCKDB_LATERAL(self, e),
@@ -403,25 +404,10 @@ class FakesnowDuckDB(DuckDB):
             if kind in (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY):
                 # DuckDB's BLOB type does not accept a length parameter.
                 return "BLOB"
-            if kind == exp.DataType.Type.TIMESTAMPNTZ:
-                params = expression.expressions
-                if (
-                    len(params) == 1
-                    and isinstance(params[0], exp.DataTypeParam)
-                    and isinstance(params[0].this, exp.Literal)
-                    and params[0].this.this != "9"
-                ):
-                    return super().datatype_sql(exp.DataType(this=exp.DataType.Type.TIMESTAMP, expressions=params))
+            if kind in TS_FLOOR_TYPES:
                 return "TIMESTAMP"
-            if kind == exp.DataType.Type.TIME and expression.expressions:
-                param = expression.expressions[0]
-                if (
-                    isinstance(param, exp.DataTypeParam)
-                    and isinstance(param.this, exp.Literal)
-                    and isinstance(param.this.this, str)
-                    and int(param.this.this) > 6
-                ):
-                    return "TIME_NS"
+            if kind == exp.DataType.Type.TIME:
+                return "TIME_NS"
             if kind == exp.DataType.Type.FLOAT:
                 return "DOUBLE"
             if kind in _INTEGER_TYPES or (kind == exp.DataType.Type.DECIMAL and not expression.expressions):
@@ -520,24 +506,30 @@ class FakesnowDuckDB(DuckDB):
         def rand_sql(self, expression: exp.Rand) -> str:
             return "CAST(((RANDOM() - 0.5) * 9223372036854775807) AS BIGINT)"
 
+        timefromparts_sql = timefromparts_sql
+        datetrunc_sql = datetrunc_sql
+        timestamptrunc_sql = datetrunc_sql
+
         def cast_sql(self, expression: exp.Cast, safe_prefix: str | None = None) -> str:
+            if safe_prefix is None and is_text_cast(expression):
+                if not expression.to.expressions:
+                    return self.func("_fs_global.main._fs_cast_varchar", expression.this)
+                expression = expression.copy()
+                expression.set(
+                    "this", exp.Anonymous(this="_fs_global.main._fs_cast_varchar", expressions=[expression.this])
+                )
             if (
-                expression.to.this == exp.DataType.Type.TIME
-                and not expression.to.expressions
-                and isinstance(expression.this, exp.Literal)
-                and expression.this.is_string
-                and _SUBMICROSECOND_TIME_RE.search(expression.this.this)
-            ):
-                return f"CAST({self.sql(expression, 'this')} AS TIME_NS)"
-            if (
-                expression.to.this in _TIMESTAMP_WITH_OFFSET_TYPES
+                expression.to.this in TIMESTAMP_WITH_OFFSET_TYPES
                 and isinstance(expression.this, exp.Literal)
                 and expression.this.is_string
                 and (collapsed := _TIMESTAMP_OFFSET.sub(r"\1\2", expression.this.this)) != expression.this.this
             ):
                 expression = expression.copy()
                 expression.set("this", exp.Literal.string(collapsed))
-            return super().cast_sql(expression, safe_prefix=safe_prefix)
+            # Compute floor spec before super().cast_sql(), which mutates TIMESTAMPTZ(scale) in place.
+            spec = floor_spec_for_dtype(expression.to)
+            sql = super().cast_sql(expression, safe_prefix=safe_prefix)
+            return floor_sql(sql, spec)
 
         def values_sql(self, expression: exp.Values, values_as_table: bool = True) -> str:
             if not expression.alias and expression.find_ancestor(exp.Select) and (row := expression.find(exp.Tuple)):
@@ -566,20 +558,6 @@ class FakesnowDuckDB(DuckDB):
                     "REGEXP_REPLACE with additional parameters (eg: <position>, <occurrence>, <parameters>)"
                 )
             return super().regexpreplace_sql(expression)
-
-
-def ident_logical(node: Expr | None) -> str | None:
-    """Return the logical Snowflake name of an Identifier node (case-folded if unquoted)."""
-    if not isinstance(node, exp.Identifier):
-        return None
-    return node.name if node.quoted else node.name.upper()
-
-
-def raw_identifier(name: str, *, quoted: bool | None = None) -> exp.Identifier:
-    """Build a DuckDB Identifier emitted without PUA encoding (e.g. external Parquet columns)."""
-    ident = exp.to_identifier(name, quoted=quoted)
-    ident.meta["raw"] = True
-    return ident
 
 
 def parse_one(command: str) -> Expr:

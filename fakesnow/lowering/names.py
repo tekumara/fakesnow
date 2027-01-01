@@ -48,5 +48,8 @@ def alias_in_join(expression: Expr) -> Expr:
                 and (alias := aliases.get(col.this))
                 and not col.table
             ):
-                col.set("this", alias.this.copy())
+                replacement = alias.this.copy()
+                if isinstance(replacement, (exp.Binary, exp.Unary, exp.Between, exp.In)):
+                    replacement = exp.paren(replacement, copy=False)
+                col.replace(replacement)
     return expression
