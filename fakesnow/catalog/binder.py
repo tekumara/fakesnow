@@ -38,7 +38,7 @@ from fakesnow.catalog.store import (
     stage_not_found_error,
 )
 from fakesnow.catalog.views import per_db_init_sql
-from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, FakesnowDuckDB
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, FakesnowDuckDB, scope_tables
 from fakesnow.lateral_temporal import dispatch_temporal_calls
 from fakesnow.plan_types import column_meta_from_dtype, infer_column_types
 from fakesnow.storage import StageStorage, is_table_stage
@@ -851,11 +851,11 @@ class Catalog(TableMetadataStore):
         live: dict[LogicalName, TempTable],
         skip_ids: set[int],
     ) -> None:
-        # 1. Scope-based query sources (SELECT, JOIN, subqueries, CTE bodies).
+        # 1. Scope-based query sources (SELECT, JOIN, subqueries, CTE bodies, UPDATE FROM, DELETE/MERGE USING).
         for scope in traverse_scope(expression):
             self._rewrite_scope_sources(scope, expression, current_database, current_schema, live, skip_ids)
 
-        # 2. Non-SELECT table sources not exposed by traverse_scope (DELETE USING, MERGE USING, LIKE, CLONE).
+        # 2. Non-SELECT table sources not exposed by traverse_scope (LIKE, CLONE).
         for table in list(expression.find_all(exp.Table)):
             if id(table) in skip_ids or not isinstance(table.this, exp.Identifier):
                 continue
@@ -864,10 +864,6 @@ class Catalog(TableMetadataStore):
                 skip_ids.add(id(table))
                 if resolved := self._resolve_table(table, current_database, current_schema, live):
                     _rewrite_table_ref(table, resolved)
-            elif isinstance(parent, (exp.Delete, exp.Merge)) and table.arg_key == "using":
-                skip_ids.add(id(table))
-                if resolved := self._resolve_table(table, current_database, current_schema, live):
-                    _rewrite_table_ref(table, resolved, parent, allow_alias=True)
 
     def _rewrite_scope_sources(
         self,
@@ -879,9 +875,9 @@ class Catalog(TableMetadataStore):
         skip_ids: set[int],
     ) -> None:
         tables = [
-            source
-            for source in scope.sources.values()
-            if isinstance(source, exp.Table) and id(source) not in skip_ids and isinstance(source.this, exp.Identifier)
+            table
+            for table in scope_tables(scope)
+            if id(table) not in skip_ids and isinstance(table.this, exp.Identifier)
         ]
         if not tables:
             return

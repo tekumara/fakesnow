@@ -642,3 +642,23 @@ def test_temporary_view_isolated_between_sessions(_fakesnow: None) -> None:
         cur2.execute("SELECT v FROM sess_v")
         assert cur1.fetchall() == [(1,)]
         assert cur2.fetchall() == [(2,)]
+
+
+@pytest.mark.parametrize(
+    ("qual", "temp"),
+    [
+        ("cte_unpivot_tmp", True),
+        ("db1.public.cte_unpivot_pub", False),
+    ],
+)
+def test_pivoted_cte_shadows_catalog_table(
+    cur: snowflake.connector.cursor.SnowflakeCursor, qual: str, temp: bool
+) -> None:
+    cte = qual.rsplit(".", 1)[-1]
+    cur.execute(f"CREATE {'TEMPORARY ' if temp else ''}TABLE {qual} (id INT, a INT, b INT)")
+    cur.execute(f"INSERT INTO {qual} VALUES (999, 999, 999)")
+    cur.execute(
+        f"WITH {cte} AS (SELECT 1 AS id, 10 AS a, 20 AS b) "
+        f"SELECT id, metric, val FROM {cte} UNPIVOT (val FOR metric IN (a, b)) ORDER BY metric"
+    )
+    assert cur.fetchall() == [(1, "A", 10), (1, "B", 20)]
