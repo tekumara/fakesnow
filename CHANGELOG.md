@@ -2,6 +2,51 @@
 
 # Changelog
 
+## [0.15.2](https://github.com/tekumara/fakesnow/compare/v0.15.1...v0.15.2) (2027-01-01)
+
+
+### Features
+
+* honor session TIME_OUTPUT_FORMAT on CAST(TIME AS VARCHAR) ([f05feea](https://github.com/tekumara/fakesnow/commit/f05feea84e326654b23648f987ad213d8751f2ac))
+* list hybrid table keys in SHOW INDEXES and report is_hybrid ([#573](https://github.com/tekumara/fakesnow/issues/573)) ([7eb1619](https://github.com/tekumara/fakesnow/commit/7eb161995e55cf4b5aa34c4c9a3d5a1e39b4c955))
+* lower TIME uniformly to TIME_NS with temporal arithmetic and lateral-alias dispatch ([0ee79d0](https://github.com/tekumara/fakesnow/commit/0ee79d0cba2b94c3c6a194edab2839f5385f3896))
+* persist ColumnMeta per database and propagate temporal scale and column lengths ([7d1cbc3](https://github.com/tekumara/fakesnow/commit/7d1cbc3eac01fe071433173016f5900884500ac9))
+* propagate VARCHAR and BINARY lengths in SELECT result metadata ([5ec2b4b](https://github.com/tekumara/fakesnow/commit/5ec2b4b1d22e444d2c7ab91907425a94d8b7cfb9))
+* support DROP STAGE [IF EXISTS] ([#589](https://github.com/tekumara/fakesnow/issues/589)) ([1522ad1](https://github.com/tekumara/fakesnow/commit/1522ad17874f068862582ce0a5de59a840ce7ba4))
+* support length parameter on BINARY and VARBINARY types ([#550](https://github.com/tekumara/fakesnow/issues/550)) ([59cc752](https://github.com/tekumara/fakesnow/commit/59cc75239dc01dbe635ed88534093925bb337bc6))
+* support positional $1, $2 references in COPY INTO CSV transformations ([42fca61](https://github.com/tekumara/fakesnow/commit/42fca61d7c9c223f02c3c8848df992fe61c348bc))
+* support qualified INFORMATION_SCHEMA column references ([#580](https://github.com/tekumara/fakesnow/issues/580)) ([6f2740f](https://github.com/tekumara/fakesnow/commit/6f2740f5ae5d31b6c149d0cfbf8d45f2ce5033f2))
+
+
+### Bug Fixes
+
+* accept a bound float rank in APPROX_PERCENTILE ([#579](https://github.com/tekumara/fakesnow/issues/579)) ([ae27417](https://github.com/tekumara/fakesnow/commit/ae274177ca72a545ee3886017b5b07c3a2dad99d))
+* accept non-text operands in LIKE and ILIKE ([#582](https://github.com/tekumara/fakesnow/issues/582)) ([f12eb17](https://github.com/tekumara/fakesnow/commit/f12eb17aaea41d0ef5990aaee8075f0cc28fb1c0))
+* accept NUMBER and FLOAT arguments in LEFT, RIGHT, SUBSTRING and bitwise functions ([#581](https://github.com/tekumara/fakesnow/issues/581)) ([fdd7c55](https://github.com/tekumara/fakesnow/commit/fdd7c5595ebc842cf0e6b354c5683b75c2d9d3d1))
+* align temporal, bind, and COPY INTO behavior with live Snowflake ([92c160e](https://github.com/tekumara/fakesnow/commit/92c160ec7ee4ba935f77403eca5755e90f9a8f82))
+* don't mistake pivoted or case-folded CTEs for tables ([#583](https://github.com/tekumara/fakesnow/issues/583)) ([78b8328](https://github.com/tekumara/fakesnow/commit/78b832840c5b9729c8501fd168de4c30844744b8))
+* enforce temporal scale on casts, defaults, and DML via time_bucket ([49e31f8](https://github.com/tekumara/fakesnow/commit/49e31f8880605a2882f57a3faf2125f40a87adc6))
+* report IF [NOT] EXISTS table status and raise 001998 on table/view mismatch ([#567](https://github.com/tekumara/fakesnow/issues/567)) ([ea4cbe6](https://github.com/tekumara/fakesnow/commit/ea4cbe65e35a417ec922d990248f84f66a8c4571))
+* resolve qualified sequences in NEXTVAL ([#584](https://github.com/tekumara/fakesnow/issues/584)) ([31c8a9a](https://github.com/tekumara/fakesnow/commit/31c8a9a38ccaf54af37820e0eb011c2ef293df87))
+* split CSV files on the comma delimiter in COPY INTO ([#588](https://github.com/tekumara/fakesnow/issues/588)) ([c33b909](https://github.com/tekumara/fakesnow/commit/c33b909c08fc15e09335115f28e63624cef164f7))
+
+
+### Performance Improvements
+
+* fast-path DML scale checks and plan inference via ColumnMetaIndex ([6ebde9b](https://github.com/tekumara/fakesnow/commit/6ebde9b2ddf86d3e119ec26b103ff3cfc19b96ae))
+
+
+### Chores
+
+* resolve pytest, connector 5.x, and pandas warnings ([57a16b1](https://github.com/tekumara/fakesnow/commit/57a16b10f60a35850ca4746f3e7bfcc31b5e88d6))
+
+
+### Code Refactoring
+
+* audit branch tests and align Snowflake error codes ([d4ba573](https://github.com/tekumara/fakesnow/commit/d4ba5731bbdaf3c6f9b8c15dc86671e2a41a8af6))
+* replace pre-existing helper and SQL-snapshot tests with boundary proof ([46123ee](https://github.com/tekumara/fakesnow/commit/46123ee17fbaafa6aface12c5aff09971f15aaca))
+* unify column-extension length metadata and CTAS cast extraction ([1579970](https://github.com/tekumara/fakesnow/commit/157997051ed8cb8a1fe2279c5e5daa959367dcf4))
+
 ## [0.15.1](https://github.com/tekumara/fakesnow/compare/v0.15.0...v0.15.1) (2026-12-28)
 
 
