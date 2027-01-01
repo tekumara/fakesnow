@@ -27,6 +27,7 @@ from fakesnow.lowering.expand import (
 )
 from fakesnow.lowering.names import (
     alias_in_join,
+    information_schema_column,
     information_schema_fs,
     upper_case_unquoted_identifiers,
 )
@@ -102,15 +103,24 @@ _PASS2_CORE: DispatchTable = {
 }
 
 
-def lower_ast(expression: Expr, *, current_schema: str | None = None) -> Expr:
+def lower_ast(
+    expression: Expr,
+    *,
+    current_database: str | None = None,
+    current_schema: str | None = None,
+) -> Expr:
     """Lower a parsed Snowflake AST into a DuckDB-executable AST across 3 type-dispatched passes."""
     pass1: DispatchTable = {
         **_PASS1_BASE,
         exp.Table: lambda node: information_schema_fs(node, current_schema=current_schema),
     }
+    pass2: DispatchTable = {
+        **_PASS2_CORE,
+        exp.Column: lambda node: information_schema_column(node, current_database=current_database),
+    }
     expr = _walk_bottom_up(expression, _PASS0_IDENTIFIERS)
     expr = _walk_bottom_up(expr, pass1)
-    return _walk_bottom_up(expr, _PASS2_CORE)
+    return _walk_bottom_up(expr, pass2)
 
 
 __all__ = [

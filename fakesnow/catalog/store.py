@@ -6,7 +6,7 @@ import contextlib
 import datetime
 import json
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, cast
 
@@ -424,17 +424,17 @@ class TableMetadataStore:
         ).fetchall()
         return int(rows[0][0]) if rows else None
 
-    def permanent_relation_exists(self, database: str, schema: str, table: str) -> bool:
+    def permanent_relation_kind(self, database: str, schema: str, table: str) -> RelationKind | None:
         enc = _enc_key(database, schema, table)
         rows = self._duck_conn.execute(
             """
-            SELECT 1 FROM duckdb_tables()
+            SELECT 'TABLE' FROM duckdb_tables()
             WHERE NOT temporary
               AND upper(database_name) = upper(?)
               AND upper(schema_name) = upper(?)
               AND table_name = ?
             UNION ALL
-            SELECT 1 FROM duckdb_views()
+            SELECT 'VIEW' FROM duckdb_views()
             WHERE NOT temporary
               AND upper(database_name) = upper(?)
               AND upper(schema_name) = upper(?)
@@ -443,7 +443,10 @@ class TableMetadataStore:
             """,
             [*enc, *enc],
         ).fetchall()
-        return bool(rows)
+        return rows[0][0] if rows else None
+
+    def permanent_relation_exists(self, database: str, schema: str, table: str) -> bool:
+        return self.permanent_relation_kind(database, schema, table) is not None
 
     def permanent_table_exists_exact(self, logical_db: str, logical_schema: str, logical_table: str) -> bool:
         rows = self._duck_conn.execute(
@@ -992,6 +995,51 @@ class TableMetadataStore:
             [now, name, database, schema, url, stage_type, cloud],
         )
         return f"Stage area {name} successfully created."
+
+    def drop_stage(
+        self,
+        *,
+        database: str,
+        schema: str,
+        name: str,
+        if_exists: bool,
+        storage: StageStorage,
+        commit_tx: Callable[[], None],
+    ) -> str:
+        """Remove a named stage and its local internal files, returning the Snowflake status message."""
+        if not self.show_database_exists(database):
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nDatabase '{database}' does not exist or not authorized.",
+                errno=2003,
+                sqlstate="02000",
+            )
+        if not self.show_schema_exists(database, schema):
+            raise snowflake.connector.errors.ProgrammingError(
+                msg=f"SQL compilation error:\nSchema '{database}.{schema}' does not exist or not authorized.",
+                errno=2003,
+                sqlstate="02000",
+            )
+
+        fqname = f"{database}.{schema}.{name}"
+        existing_url = self.lookup_named_stage_url(database, schema, name)
+        if existing_url is None:
+            if not if_exists:
+                raise stage_not_found_error(fqname)
+            commit_tx()
+            return f"Drop statement executed successfully ({name} already dropped)."
+
+        # Commit any active transaction before writing to _fs_global (DuckDB only allows one DB write per tx).
+        commit_tx()
+        self._duck_conn.execute(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_stages
+            WHERE database_name = ? AND schema_name = ? AND name = ?
+            """,
+            [database, schema, name],
+        )
+        if not existing_url:
+            storage.delete_stage(fqname)
+        return f"{name} successfully dropped."
 
     def lookup_named_stage_url(self, database: str, schema: str, name: str) -> str | None:
         """Return the URL ('' for internal) of a named stage, or None if not found."""

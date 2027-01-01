@@ -175,6 +175,8 @@ _INTEGER_TYPES = frozenset(
     {exp.DataType.Type.INT, exp.DataType.Type.BIGINT, exp.DataType.Type.SMALLINT, exp.DataType.Type.TINYINT}
 )
 _STAR_FILTERS = ("ilike", "except_", "replace", "rename")
+# A type name DuckDB gets as is, because datatype_sql renders Snowflake's BIGINT as DECIMAL(38, 0).
+_DUCKDB_BIGINT = exp.DataType(this=exp.DataType.Type.USERDEFINED, kind="BIGINT")
 
 # A UTC offset in a strftime format, as sqlglot maps Snowflake's TZH:TZM (%:z) and TZHTZM (%z).
 _STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
@@ -183,6 +185,19 @@ _TIMESTAMP_OFFSET = re.compile(r"(\d)\s+([+-]\d{2}:?(?:\d{2})?|Z)$")
 
 _DUCKDB_LATERAL = DuckDB.Generator.TRANSFORMS[exp.Lateral]
 _DUCKDB_JSON_EXTRACT = DuckDB.Generator.TRANSFORMS[exp.JSONExtract]
+
+_ROUND_ARG_KEYS: dict[type[Expr], tuple[str, ...]] = {
+    exp.Left: ("expression",),
+    exp.Right: ("expression",),
+    exp.Substring: ("start", "length"),
+    exp.BitwiseAnd: ("this", "expression"),
+    exp.BitwiseOr: ("this", "expression"),
+    exp.BitwiseXor: ("this", "expression"),
+    exp.BitwiseNot: ("this",),
+}
+_DUCKDB_ROUND_ARG_FNS: dict[type[Expr], Callable[..., str]] = {
+    cls: DuckDB.Generator.TRANSFORMS.get(cls) or getattr(DuckDB.Generator, f"{cls.key}_sql") for cls in _ROUND_ARG_KEYS
+}
 
 # Numeric-only aggregate functions that fail on VARCHAR in DuckDB -> Snowflake SQL name.
 _NUMERIC_ONLY_AGGS: dict[type[Expr], str] = {
@@ -327,6 +342,16 @@ def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str
     return sql
 
 
+def _round_args_sql(gen: DuckDB.Generator, expression: Expr) -> str:
+    """Round arguments to integers, as Snowflake does. DuckDB has no DECIMAL or DOUBLE overloads."""
+    expression = expression.copy()
+    for key in _ROUND_ARG_KEYS[type(expression)]:
+        if (arg := expression.args.get(key)) and not arg.is_int and not arg.is_type("BINARY", "VARBINARY", "BLOB"):
+            # DuckDB rounds a DOUBLE half to even, but a DECIMAL half away from zero like Snowflake.
+            expression.set(key, exp.cast(exp.cast(arg, "DECIMAL(38, 18)"), _DUCKDB_BIGINT.copy()))
+    return _DUCKDB_ROUND_ARG_FNS[type(expression)](gen, expression)
+
+
 def _wrap_to_numeric(arg: Expr) -> Expr:
     if isinstance(arg, (exp.Cast, exp.TryCast, exp.ToNumber)):
         return arg
@@ -384,6 +409,7 @@ class FakesnowDuckDB(DuckDB):
             exp.Lateral: lambda self, e: _flatten_sql(self, e) or _DUCKDB_LATERAL(self, e),
             exp.JSONExtract: _json_extract_sql,
             **dict.fromkeys(_NUMERIC_ONLY_AGGS, _numeric_agg_sql),
+            **dict.fromkeys(_ROUND_ARG_KEYS, _round_args_sql),
         }
 
         def identifier_sql(self, expression: exp.Identifier) -> str:
@@ -440,6 +466,23 @@ class FakesnowDuckDB(DuckDB):
                 return "DECIMAL(38, 0)"
             return super().datatype_sql(expression)
 
+        def approxquantile_sql(self, expression: exp.ApproxQuantile) -> str:
+            if isinstance(expression.args.get("quantile"), exp.Placeholder):
+                # DuckDB takes the rank as a REAL only, and binds a Python float as a DOUBLE.
+                expression = expression.copy()
+                real = exp.DataType(this=exp.DataType.Type.USERDEFINED, kind="REAL")
+                expression.set("quantile", exp.cast(expression.args["quantile"], real))
+            return super().approxquantile_sql(expression)
+
+        def _like_sql(self, expression: exp.Like | exp.ILike, escape: exp.Escape | None = None) -> str:
+            if not isinstance(expression.expression, (exp.Any, exp.All)):
+                expression = expression.copy()
+                for key in ("this", "expression"):
+                    operand = expression.args[key]
+                    if not operand.is_string:
+                        expression.set(key, exp.cast(operand, exp.DataType.Type.VARCHAR))
+            return super()._like_sql(expression, escape=escape)
+
         def split_sql(self, expression: exp.Split) -> str:
             return f"TO_JSON({super().split_sql(expression)})"
 
@@ -494,12 +537,7 @@ class FakesnowDuckDB(DuckDB):
                 and expression.this.this.upper() == "NEXTVAL"
                 and expression.table
             ):
-                table_ident = expression.args.get("table")
-                seq_name = (
-                    encode_ident(expression.table)
-                    if isinstance(table_ident, exp.Identifier) and table_ident.quoted
-                    else expression.table
-                )
+                seq_name = ".".join(self.sql(part) for part in expression.parts[:-1])
                 sql = self.func("NEXTVAL", exp.Literal.string(seq_name))
                 return f"{sql} AS NEXTVAL" if isinstance(expression.parent, exp.Select) else sql
             return super().column_sql(expression)

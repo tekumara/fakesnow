@@ -31,6 +31,7 @@ from fakesnow.planner import (
     CreateFileFormatPlan,
     CreateStagePlan,
     CreateUserPlan,
+    DropStagePlan,
     ListStagePlan,
     NopPlan,
     Plan,
@@ -277,7 +278,11 @@ class Session:
             if not (isinstance(plan, SqlPlan) and plan.steps):
                 raise NotImplementedError(expression.sql(dialect="snowflake"))
 
-            transformed = lower_ast(plan.steps[-1].expression, current_schema=self._schema)
+            transformed = lower_ast(
+                plan.steps[-1].expression,
+                current_database=self._database,
+                current_schema=self._schema,
+            )
             bound = self.catalog.prepare(transformed, self._database, self._schema, plan.params)
             sql = bound.expression.sql(dialect=FakesnowDuckDB)
             if not sql:
@@ -577,6 +582,17 @@ class Session:
                 )
                 return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 
+            case DropStagePlan():
+                msg = self.catalog.drop_stage(
+                    database=plan.database,
+                    schema=plan.schema,
+                    name=plan.name,
+                    if_exists=plan.if_exists,
+                    storage=self.storage,
+                    commit_tx=self._commit_if_active,
+                )
+                return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
+
             case CreateFileFormatPlan():
                 msg = self.catalog.create_file_format(
                     database=plan.database,
@@ -665,7 +681,7 @@ class Session:
         return self._cache_table(mat, StatementType.SHOW)
 
     def _execute_copy_into(self, expression: exp.Copy, params: list[Any] | dict[Any, Any] | None) -> QueryResult:
-        transformed = lower_ast(expression, current_schema=self._schema)
+        transformed = lower_ast(expression, current_database=self._database, current_schema=self._schema)
         assert isinstance(transformed, exp.Copy)
         bound = self.catalog.prepare(transformed, self._database, self._schema)
         assert isinstance(bound.expression, exp.Copy) and bound.target is not None
@@ -695,12 +711,13 @@ class Session:
         if step.is_ddl:
             self._commit_if_active()
 
-        transformed = lower_ast(step.expression, current_schema=self._schema)
+        transformed = lower_ast(step.expression, current_database=self._database, current_schema=self._schema)
         bound = self.catalog.prepare(transformed, self._database, self._schema, params)
+        status_message = bound.status_message or step.status_message
 
         if bound.no_op:
             bound.commit(in_transaction=self._in_transaction)
-            return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
+            return self._cache(QueryResult.status(status_message, statement_type=statement_type))
 
         def _describe_select_columns(select: Expr) -> list[str]:
             desc_params = params if select.find(exp.Placeholder) else None
@@ -735,7 +752,7 @@ class Session:
                 self._reset_schema()
 
         if step.result_kind == "status":
-            return self._cache(QueryResult.status(step.status_message, statement_type=statement_type))
+            return self._cache(QueryResult.status(status_message, statement_type=statement_type))
 
         if step.result_kind == "insert":
             return self._cache(

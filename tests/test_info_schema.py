@@ -607,3 +607,54 @@ def test_create_database_refreshes_columns_ext_view() -> None:
         cur.execute("select t, ts from t_ext")
         assert cur.description is not None
         assert [(d.type_code, d.scale) for d in cur.description] == [(12, 3), (7, 0)]
+
+
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        ("db1.information_schema.columns", "columns.table_name"),
+        ("db1.information_schema.columns", "information_schema.columns.table_name"),
+        ("db1.information_schema.columns", "db1.information_schema.columns.table_name"),
+        ("information_schema.columns", "db1.information_schema.columns.table_name"),
+    ],
+)
+def test_info_schema_qualified_column(cur: snowflake.connector.cursor.SnowflakeCursor, table: str, column: str):
+    cur.execute("create table example (id int)")
+    cur.execute(f"select {column} from {table} where {column} = 'EXAMPLE'")
+    assert cur.fetchall() == [("EXAMPLE",)]
+
+
+def test_info_schema_qualified_columns_in_join(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table example (id int)")
+    cur.execute(
+        """
+        select information_schema.tables.table_type, information_schema.columns.column_name
+        from information_schema.tables
+        join information_schema.columns
+            on information_schema.tables.table_name = information_schema.columns.table_name
+        where information_schema.tables.table_name = 'EXAMPLE'
+        """
+    )
+    assert cur.fetchall() == [("BASE TABLE", "ID")]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select other_db.information_schema.columns.table_name "
+        "from db1.information_schema.columns where table_name = 'EXAMPLE'",
+        "select information_schema.columns.table_name "
+        "from (select table_name from db1.information_schema.columns where table_name = 'EXAMPLE') as columns",
+        "with columns as (select 'EXAMPLE' as table_name) select information_schema.columns.table_name from columns",
+        "select information_schema.columns.table_name "
+        "from db1.information_schema.columns c where c.table_name = 'EXAMPLE'",
+    ],
+)
+def test_info_schema_qualified_column_out_of_scope_fails(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    sql: str,
+):
+    cur.execute("create table example (id int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_info:
+        cur.execute(sql)
+    assert exc_info.value.errno == 904

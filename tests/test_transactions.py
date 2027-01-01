@@ -174,6 +174,40 @@ def test_autocommit_create_stage(conn: snowflake.connector.SnowflakeConnection):
         cur.execute("INSERT INTO table1 VALUES (1)")
 
 
+def test_autocommit_drop_stage(conn: snowflake.connector.SnowflakeConnection):
+    conn.autocommit(False)
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE drop_stage_tx (id int)")
+        cur.execute("CREATE STAGE drop_stage_tx_stage")
+        cur.execute("INSERT INTO drop_stage_tx VALUES (1)")
+        # drop stage should implicitly commit the active transaction
+        cur.execute("DROP STAGE drop_stage_tx_stage")
+        conn.rollback()
+        assert cur.execute("SELECT count(*) FROM drop_stage_tx").fetchone() == (1,)
+
+
+def test_autocommit_drop_stage_if_exists_missing_commits(conn: snowflake.connector.SnowflakeConnection):
+    conn.autocommit(False)
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE drop_stage_if_exists_tx (id int)")
+        cur.execute("INSERT INTO drop_stage_if_exists_tx VALUES (1)")
+        cur.execute("DROP STAGE IF EXISTS drop_stage_if_exists_missing")
+        conn.rollback()
+        assert cur.execute("SELECT count(*) FROM drop_stage_if_exists_tx").fetchone() == (1,)
+
+
+def test_autocommit_failing_drop_stage_does_not_commit(conn: snowflake.connector.SnowflakeConnection):
+    conn.autocommit(False)
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE drop_stage_fail_tx (id int)")
+        cur.execute("INSERT INTO drop_stage_fail_tx VALUES (1)")
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            cur.execute("DROP STAGE drop_stage_fail_missing")
+        assert excinfo.value.errno == 2003
+        conn.rollback()
+        assert cur.execute("SELECT count(*) FROM drop_stage_fail_tx").fetchone() == (0,)
+
+
 def test_autocommit_create_file_format_does_not_commit_active_transaction(
     conn: snowflake.connector.SnowflakeConnection,
 ):

@@ -125,7 +125,7 @@ class StageStorage:
         return target
 
     def delete_stage(self, fqname: str) -> None:
-        """Remove a stage directory if it exists (used when replacing a stage)."""
+        """Remove a stage directory if it exists."""
         with suppress(FileNotFoundError):
             shutil.rmtree(self.internal_dir(fqname))
 

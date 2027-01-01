@@ -7,7 +7,7 @@ import re
 import tempfile
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import NamedTuple
 
@@ -751,6 +751,19 @@ def test_copy_csv_single_quote_delimiter(dcur: snowflake.connector.cursor.DictCu
     assert dcur.fetchall() == [{"A": "x", "B": "y"}]
 
 
+@pytest.mark.parametrize("file_format", ["TYPE = CSV", "TYPE = CSV FIELD_DELIMITER = ','"])
+def test_copy_csv_splits_on_comma_only(
+    cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path, file_format: str
+) -> None:
+    cur.execute("CREATE TABLE csv_target (a VARCHAR, b VARCHAR)")
+    cur.execute("CREATE STAGE my_stage")
+    path = tmp_path / "data.csv"
+    path.write_text("a|b,1;2\nc|d,3;4\n")
+    cur.execute(f"PUT 'file://{path}' @my_stage")
+    cur.execute(f"COPY INTO csv_target FROM @my_stage FILE_FORMAT = ({file_format})")
+    assert cur.execute("SELECT * FROM csv_target ORDER BY a").fetchall() == [("a|b", "1;2"), ("c|d", "3;4")]
+
+
 def test_copy_csv_enclosed_by_single_quote(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
     dcur.execute("CREATE TABLE quote_enclosed_target (value VARCHAR, id INTEGER)")
     path = tmp_path / "data.csv"
@@ -770,6 +783,9 @@ def test_copy_csv_enclosed_by_single_quote(dcur: snowflake.connector.cursor.Dict
         pytest.param("VARIANT", '"{""a"": 1}"', '{\n  "a": 1\n}', id="variant-object"),
         pytest.param("VARIANT", "", None, id="variant-null"),
         pytest.param("TIMESTAMP", "2024-01-01 00:00:00", datetime(2024, 1, 1), id="timestamp"),
+        pytest.param("DATE", "12/31/2024", date(2024, 12, 31), id="date-slash"),
+        pytest.param("VARCHAR", "12/31/2024", "12/31/2024", id="varchar-date-slash"),
+        pytest.param("VARCHAR", "1.2300", "1.2300", id="varchar-trailing-zeros"),
     ],
 )
 def test_copy_csv_column_types(
@@ -777,7 +793,7 @@ def test_copy_csv_column_types(
     tmp_path: Path,
     column_type: str,
     csv_field: str,
-    expected: str | datetime | None,
+    expected: str | date | datetime | None,
 ) -> None:
     dcur = sdcur
     dcur.execute(f"CREATE TABLE csv_typed_target (value {column_type}, id INT)")
@@ -1061,6 +1077,72 @@ def test_copy_parquet_schema_uses_literal_stage_path(dcur: snowflake.connector.c
         """)
         dcur.execute("SELECT * FROM literal_parquet_target")
         assert dcur.fetchall() == [{"A": 3}]
+
+
+@pytest.mark.parametrize(
+    ("csv_data", "target_cols", "select_sql", "stage_ref", "expected"),
+    [
+        pytest.param("2,b\n", "id, name", "$1, $2", '@"POS_STAGE"', [{"ID": 2, "NAME": "b"}], id="quoted-stage"),
+        pytest.param("2,b\n", "name, id", "$2, $1", "@reorder_stage", [{"ID": 2, "NAME": "b"}], id="reordered"),
+        pytest.param(
+            "2,456\n",
+            "id, name",
+            "$1::INT, SUBSTR($2, 1, 1)",
+            "@expr_stage",
+            [{"ID": 2, "NAME": "4"}],
+            id="nested-expr",
+        ),
+        pytest.param("2,b\n", "id, name", "s.$1, s.$2", "@alias_stage s", [{"ID": 2, "NAME": "b"}], id="stage-alias"),
+        pytest.param(
+            ",".join(str(i) for i in range(1, 13)) + "\n",
+            "name, id",
+            "$12, $1",
+            "@wide_stage",
+            [{"ID": 1, "NAME": "12"}],
+            id="wide-12-cols",
+        ),
+    ],
+)
+def test_copy_csv_transform_positional(
+    dcur: snowflake.connector.cursor.DictCursor,
+    tmp_path: Path,
+    csv_data: str,
+    target_cols: str,
+    select_sql: str,
+    stage_ref: str,
+    expected: list[dict[str, object]],
+) -> None:
+    dcur.execute("CREATE TABLE pos_target (id INT, name VARCHAR)")
+    path = tmp_path / "data.csv"
+    path.write_text(csv_data)
+    stage = stage_ref.split()[0]
+    dcur.execute(f"CREATE TEMPORARY STAGE {stage[1:]}")
+    dcur.execute(f"PUT 'file://{path}' {stage}")
+
+    dcur.execute(
+        f"COPY INTO pos_target ({target_cols}) FROM (SELECT {select_sql} FROM {stage_ref}) FILE_FORMAT = (TYPE = CSV) FORCE = TRUE"
+    )
+    row = dcur.fetchone()
+    assert row is not None
+    assert (row["status"], row["rows_parsed"], row["rows_loaded"]) == ("LOADED", 1, 1)
+
+    dcur.execute("SELECT id, name FROM pos_target")
+    assert dcur.fetchall() == expected
+
+
+def test_copy_parquet_transform_stage_alias(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    dcur.execute("CREATE TABLE pq_alias_target (a INT)")
+    dcur.execute("CREATE TEMPORARY STAGE pq_alias_stage")
+    path = tmp_path / "data.parquet"
+    # Field named nextval must not trigger qualified NEXTVAL sequence lowering.
+    pd.DataFrame({"nextval": [7]}).to_parquet(path)
+    dcur.execute(f"PUT 'file://{path}' @pq_alias_stage AUTO_COMPRESS=FALSE")
+
+    dcur.execute(
+        'COPY INTO pq_alias_target (a) FROM (SELECT s.$1:"nextval"::INT FROM @pq_alias_stage s) FILE_FORMAT = (TYPE = PARQUET)'
+    )
+    dcur.execute("SELECT a FROM pq_alias_target")
+    assert dcur.fetchall() == [{"A": 7}]
 
 
 @pytest.mark.parametrize("stage_ref", ["'@literal_ref_stage'", """'@"LITERAL_REF_STAGE"'"""])

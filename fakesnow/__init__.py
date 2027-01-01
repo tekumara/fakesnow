@@ -133,18 +133,29 @@ def server(
         raise RuntimeError("Failed to start server")
 
     try:
-        yield dict(
-            user="fake",
-            password="snow",
-            account="fakesnow",
-            host="127.0.0.1",
-            port=port,
-            protocol="http",
-            # disable telemetry
-            session_parameters={"CLIENT_OUT_OF_BAND_TELEMETRY_ENABLED": False} | (session_parameters or {}),
+        timeout_kwargs = (
+            {
+                # disable retries on error
+                "query_timeout": 1,
+                "request_timeout": 1,
+                # silence FutureWarning about default changing from True to None
+                "enable_server_session_keep_alive_auto_detection": False,
+            }
+            if int(snowflake.connector.__version__.split(".", 1)[0]) >= 5
             # disable retries on error
-            network_timeout=1,
+            else {"network_timeout": 1}
         )
+        yield {
+            "user": "fake",
+            "password": "snow",
+            "account": "fakesnow",
+            "host": "127.0.0.1",
+            "port": port,
+            "protocol": "http",
+            # disable telemetry
+            "session_parameters": {"CLIENT_OUT_OF_BAND_TELEMETRY_ENABLED": False} | (session_parameters or {}),
+            **timeout_kwargs,
+        }
     finally:
         server.should_exit = True
         # wait for server thread to end
