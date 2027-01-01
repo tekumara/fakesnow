@@ -43,7 +43,6 @@ from fakesnow.lowering.semi_structured import (
 )
 from fakesnow.lowering.temporal import (
     alias_date_trunc_projections,
-    date_trunc_date,
     to_date,
     to_timestamp,
 )
@@ -101,8 +100,6 @@ _PASS2_CORE: DispatchTable = {
     exp.ArrayDistinct: array_list_operation,
     exp.ArraySort: array_list_operation,
     exp.ArrayToString: array_list_operation,
-    exp.DateTrunc: date_trunc_date,
-    exp.TimestampTrunc: date_trunc_date,
     exp.Select: alias_in_join,
 }
 
@@ -123,7 +120,6 @@ __all__ = [
     "alter_table_add_multiple_columns",
     "create_clone",
     "create_table_autoincrement",
-    "date_trunc_date",
     "expand_create_table_as",
     "expand_statements",
     "indices_to_json_extract",
