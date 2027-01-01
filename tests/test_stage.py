@@ -471,3 +471,133 @@ def test_put_gzipped_src_not_recompressed(dcur: snowflake.connector.cursor.DictC
                 "message": "",
             }
         ]
+
+
+def test_drop_stage(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("CREATE DATABASE db2")
+    dcur.execute("CREATE SCHEMA db2.schema2")
+    dcur.execute("USE SCHEMA db1.schema1")
+    dcur.execute("CREATE SCHEMA schema3")
+    dcur.execute("USE SCHEMA db1.schema1")
+
+    dcur.execute("CREATE STAGE stage1")
+    dcur.execute("CREATE TEMP STAGE stage2")
+    dcur.execute("CREATE STAGE stage3 URL='s3://bucket/path/'")
+    dcur.execute("CREATE STAGE schema3.stage4")
+    dcur.execute("CREATE STAGE db2.schema2.stage5")
+
+    dcur.execute("DROP STAGE stage1")
+    assert dcur.fetchall() == [{"status": "STAGE1 successfully dropped."}]
+    dcur.execute("DROP STAGE stage2")
+    assert dcur.fetchall() == [{"status": "STAGE2 successfully dropped."}]
+    dcur.execute("DROP STAGE stage3")
+    assert dcur.fetchall() == [{"status": "STAGE3 successfully dropped."}]
+    dcur.execute("DROP STAGE schema3.stage4")
+    assert dcur.fetchall() == [{"status": "STAGE4 successfully dropped."}]
+    dcur.execute("DROP STAGE db2.schema2.stage5")
+    assert dcur.fetchall() == [{"status": "STAGE5 successfully dropped."}]
+
+    dcur.execute("SHOW STAGES IN ACCOUNT")
+    assert dcur.fetchall() == []
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("LIST @stage1")
+    assert excinfo.value.errno == 2003
+
+
+def test_drop_stage_if_exists(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("CREATE STAGE stg")
+    dcur.execute("DROP STAGE IF EXISTS stg")
+    assert dcur.fetchall() == [{"status": "STG successfully dropped."}]
+
+    dcur.execute("DROP STAGE IF EXISTS stg")
+    assert dcur.fetchall() == [{"status": "Drop statement executed successfully (STG already dropped)."}]
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute("DROP STAGE missing")
+    assert excinfo.value.errno == 2003
+    assert excinfo.value.sqlstate == "02000"
+    assert "Stage 'DB1.SCHEMA1.MISSING' does not exist or not authorized." in str(excinfo.value)
+
+
+@pytest.mark.parametrize("if_exists", ["IF EXISTS ", ""])
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("no_such_db.no_such_schema.stg", "Database 'NO_SUCH_DB' does not exist or not authorized."),
+        ("db1.no_such_schema.stg", "Schema 'DB1.NO_SUCH_SCHEMA' does not exist or not authorized."),
+    ],
+)
+def test_drop_stage_missing_database_or_schema(
+    dcur: snowflake.connector.cursor.DictCursor, if_exists: str, target: str, expected: str
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute(f"DROP STAGE {if_exists}{target}")
+    assert excinfo.value.errno == 2003
+    assert excinfo.value.sqlstate == "02000"
+    assert expected in str(excinfo.value)
+
+
+def test_drop_stage_quoted_and_identifier(_fakesnow: None) -> None:
+    with (
+        snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
+        conn.cursor(snowflake.connector.cursor.DictCursor) as dcur,
+    ):
+        dcur.execute('CREATE STAGE "my_stage"')
+        dcur.execute("DROP STAGE IF EXISTS my_stage")
+        assert dcur.fetchall() == [{"status": "Drop statement executed successfully (MY_STAGE already dropped)."}]
+        dcur.execute('DROP STAGE "my_stage"')
+        assert dcur.fetchall() == [{"status": "my_stage successfully dropped."}]
+
+        dcur.execute("""CREATE STAGE "o'brien stage" """)
+        dcur.execute("""DROP STAGE "o'brien stage" """)
+        assert dcur.fetchall() == [{"status": "o'brien stage successfully dropped."}]
+
+        dcur.execute("CREATE STAGE identifier(?)", ('"bound_stage"',))
+        dcur.execute("DROP STAGE identifier(?)", ('"bound_stage"',))
+        assert dcur.fetchall() == [{"status": "bound_stage successfully dropped."}]
+
+
+def test_drop_stage_clears_staged_files(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
+    source = tmp_path / "data.csv"
+    source.write_text("1,2\n")
+    dcur.execute("CREATE STAGE staged_cleanup")
+    dcur.execute(f"PUT '{source.as_uri()}' @staged_cleanup AUTO_COMPRESS=FALSE")
+    dcur.execute("DROP STAGE staged_cleanup")
+
+    dcur.execute("CREATE STAGE staged_cleanup")
+    dcur.execute("LIST @staged_cleanup")
+    assert dcur.fetchall() == []
+
+
+def test_server_drop_stage(sdcur: snowflake.connector.cursor.DictCursor) -> None:
+    sdcur.execute("CREATE TEMPORARY STAGE stg")
+    sdcur.execute("DROP STAGE stg")
+    assert sdcur.fetchall() == [{"status": "STG successfully dropped."}]
+
+    sdcur.execute("DROP STAGE IF EXISTS stg")
+    assert sdcur.fetchall() == [{"status": "Drop statement executed successfully (STG already dropped)."}]
+
+
+def test_drop_stage_requires_database_and_schema(_fakesnow_no_auto_create: None) -> None:
+    with (
+        snowflake.connector.connect() as conn,
+        conn.cursor(snowflake.connector.cursor.DictCursor) as dcur,
+    ):
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            dcur.execute("DROP STAGE stg")
+        assert excinfo.value.errno == 90105
+
+        dcur.execute("CREATE DATABASE db1")
+        dcur.execute("CREATE SCHEMA db1.schema1")
+        dcur.execute("CREATE STAGE db1.schema1.stg")
+        # dropping PUBLIC then calling USE DATABASE leaves no current schema
+        dcur.execute("DROP SCHEMA db1.PUBLIC")
+        dcur.execute("USE DATABASE db1")
+
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+            dcur.execute("DROP STAGE stg")
+        assert excinfo.value.errno == 90106
+
+        dcur.execute("DROP STAGE db1.schema1.stg")
+        assert dcur.fetchall() == [{"status": "STG successfully dropped."}]

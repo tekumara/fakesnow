@@ -31,6 +31,7 @@ from fakesnow.planner import (
     CreateFileFormatPlan,
     CreateStagePlan,
     CreateUserPlan,
+    DropStagePlan,
     ListStagePlan,
     NopPlan,
     Plan,
@@ -578,6 +579,17 @@ class Session:
                     replace=plan.replace,
                     if_not_exists=plan.if_not_exists,
                     storage=self.storage,
+                )
+                return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
+
+            case DropStagePlan():
+                msg = self.catalog.drop_stage(
+                    database=plan.database,
+                    schema=plan.schema,
+                    name=plan.name,
+                    if_exists=plan.if_exists,
+                    storage=self.storage,
+                    commit_tx=self._commit_if_active,
                 )
                 return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 
