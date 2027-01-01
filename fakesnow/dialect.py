@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from typing import Any, ClassVar, TypeVar
+from typing import Any, ClassVar
 
 import snowflake.connector.errors
 import sqlglot
@@ -156,8 +156,6 @@ _DUCKDB_BIGINT = exp.DataType(this=exp.DataType.Type.USERDEFINED, kind="BIGINT")
 _STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
 # A numeric UTC offset at the end of a timestamp literal, e.g. " +09:00", " -0700", " Z".
 _TIMESTAMP_OFFSET = re.compile(r"(\d)\s+([+-]\d{2}:?(?:\d{2})?|Z)$")
-
-_LikeT = TypeVar("_LikeT", exp.Like, exp.ILike)
 
 _DUCKDB_LATERAL = DuckDB.Generator.TRANSFORMS[exp.Lateral]
 _DUCKDB_JSON_EXTRACT = DuckDB.Generator.TRANSFORMS[exp.JSONExtract]
@@ -328,16 +326,6 @@ def _round_args_sql(gen: DuckDB.Generator, expression: Expr) -> str:
     return _DUCKDB_ROUND_ARG_FNS[type(expression)](gen, expression)
 
 
-def _like_operands_as_text(expression: _LikeT) -> _LikeT:
-    """Cast LIKE and ILIKE operands to VARCHAR, as Snowflake does implicitly."""
-    expression = expression.copy()
-    for key in ("this", "expression"):
-        operand = expression.args[key]
-        if not (operand.is_string or isinstance(operand, (exp.Any, exp.All))):
-            expression.set(key, exp.cast(operand, exp.DataType.Type.VARCHAR))
-    return expression
-
-
 def _wrap_to_numeric(arg: Expr) -> Expr:
     if isinstance(arg, (exp.Cast, exp.TryCast, exp.ToNumber)):
         return arg
@@ -460,11 +448,14 @@ class FakesnowDuckDB(DuckDB):
                 expression.set("quantile", exp.cast(expression.args["quantile"], real))
             return super().approxquantile_sql(expression)
 
-        def like_sql(self, expression: exp.Like) -> str:
-            return super().like_sql(_like_operands_as_text(expression))
-
-        def ilike_sql(self, expression: exp.ILike) -> str:
-            return super().ilike_sql(_like_operands_as_text(expression))
+        def _like_sql(self, expression: exp.Like | exp.ILike, escape: exp.Escape | None = None) -> str:
+            if not isinstance(expression.expression, (exp.Any, exp.All)):
+                expression = expression.copy()
+                for key in ("this", "expression"):
+                    operand = expression.args[key]
+                    if not operand.is_string:
+                        expression.set(key, exp.cast(operand, exp.DataType.Type.VARCHAR))
+            return super()._like_sql(expression, escape=escape)
 
         def split_sql(self, expression: exp.Split) -> str:
             return f"TO_JSON({super().split_sql(expression)})"
