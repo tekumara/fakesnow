@@ -751,6 +751,19 @@ def test_copy_csv_single_quote_delimiter(dcur: snowflake.connector.cursor.DictCu
     assert dcur.fetchall() == [{"A": "x", "B": "y"}]
 
 
+@pytest.mark.parametrize("file_format", ["TYPE = CSV", "TYPE = CSV FIELD_DELIMITER = ','"])
+def test_copy_csv_splits_on_comma_only(
+    cur: snowflake.connector.cursor.SnowflakeCursor, tmp_path: Path, file_format: str
+) -> None:
+    cur.execute("CREATE TABLE csv_target (a VARCHAR, b VARCHAR)")
+    cur.execute("CREATE STAGE my_stage")
+    path = tmp_path / "data.csv"
+    path.write_text("a|b,1;2\nc|d,3;4\n")
+    cur.execute(f"PUT 'file://{path}' @my_stage")
+    cur.execute(f"COPY INTO csv_target FROM @my_stage FILE_FORMAT = ({file_format})")
+    assert cur.execute("SELECT * FROM csv_target ORDER BY a").fetchall() == [("a|b", "1;2"), ("c|d", "3;4")]
+
+
 def test_copy_csv_enclosed_by_single_quote(dcur: snowflake.connector.cursor.DictCursor, tmp_path: Path) -> None:
     dcur.execute("CREATE TABLE quote_enclosed_target (value VARCHAR, id INTEGER)")
     path = tmp_path / "data.csv"
