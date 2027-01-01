@@ -373,15 +373,20 @@ def test_semi_structured_types(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select notes[0] from semis")
     assert cur.fetchall() == [('"foo"',), (None,)]
 
+    # TODO: live Snowflake also accepts uppercase PARSE_JSON('NULL').
     cur.execute(
         """
-            SELECT OBJECT_CONSTRUCT('key_1', 'one', 'key_2', NULL) AS WITHOUT_KEEP_NULL,
-                   OBJECT_CONSTRUCT_KEEP_NULL('key_1', 'one', 'key_2', NULL) AS KEEP_NULL_1,
+            SELECT OBJECT_CONSTRUCT('key_1', 'one', 'key_2', NULL, 'key_3', PARSE_JSON('null')) AS WITHOUT_KEEP_NULL,
+                   OBJECT_CONSTRUCT_KEEP_NULL('key_1', 'one', 'key_2', NULL, 'key_3', PARSE_JSON('null')) AS KEEP_NULL_1,
                    OBJECT_CONSTRUCT_KEEP_NULL('key_1', 'one', NULL, 'two') AS KEEP_NULL_2
         """
     )
     assert indent(cur.fetchall()) == [
-        ('{\n  "key_1": "one"\n}', '{\n  "key_1": "one",\n  "key_2": null\n}', '{\n  "key_1": "one"\n}')
+        (
+            '{\n  "key_1": "one",\n  "key_3": null\n}',
+            '{\n  "key_1": "one",\n  "key_2": null,\n  "key_3": null\n}',
+            '{\n  "key_1": "one"\n}',
+        )
     ]
 
 

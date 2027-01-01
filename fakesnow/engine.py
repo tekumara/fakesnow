@@ -20,7 +20,7 @@ from sqlglot import Expr, exp
 from sqlglot.errors import ParseError, TokenError
 
 from fakesnow.backend import DuckDBInstance, DuckDBSession, describe_rows_to_columns, translate_errors
-from fakesnow.catalog import Catalog, global_init_sql
+from fakesnow.catalog import Catalog, ColumnMetaIndex, global_init_sql
 from fakesnow.copy_into import copy_into
 from fakesnow.dialect import FakesnowDuckDB, parse_one, statement_type_of, syntax_error
 from fakesnow.lowering import expand_create_table_as, lower_ast
@@ -37,6 +37,7 @@ from fakesnow.planner import (
     PutStagePlan,
     ResultScanPlan,
     SetAutocommitPlan,
+    SetTimeOutputFormatPlan,
     SetVariablePlan,
     ShowPlan,
     SqlPlan,
@@ -49,6 +50,7 @@ from fakesnow.planner import (
     plan_statement,
 )
 from fakesnow.storage import StageStorage
+from fakesnow.temporal import TEMPORAL_MACROS_SQL, time_output_strftime
 from fakesnow.types import (
     Column,
     DescribeResult,
@@ -107,7 +109,8 @@ class FakeSnow:
 
         self.results_cache: dict[str, QueryResult] = {}
         self.storage = StageStorage()
-        self._backend = DuckDBInstance(init_sql=(global_init_sql(),))
+        self._meta_index = ColumnMetaIndex()
+        self._backend = DuckDBInstance(init_sql=(global_init_sql(), TEMPORAL_MACROS_SQL))
 
     def open_session(
         self,
@@ -123,6 +126,7 @@ class FakeSnow:
                 self._backend.open_session(),
                 self.results_cache,
                 self.storage,
+                self._meta_index,
                 database=database,
                 schema=schema,
                 create_database=self.create_database_on_connect,
@@ -147,6 +151,7 @@ class Session:
         duck: DuckDBSession,
         results_cache: dict[str, QueryResult],
         storage: StageStorage,
+        meta_index: ColumnMetaIndex,
         *,
         database: str | None = None,
         schema: str | None = None,
@@ -167,7 +172,7 @@ class Session:
         self.db_path = Path(db_path) if db_path else None
         self.nop_regexes = nop_regexes
         self.variables: dict[str, Expr] = {}
-        self.catalog = Catalog(duck.raw)
+        self.catalog = Catalog(duck.raw, meta_index)
         self.results_cache = results_cache
         self.storage = storage
         self._autocommit = autocommit
@@ -273,7 +278,7 @@ class Session:
                 raise NotImplementedError(expression.sql(dialect="snowflake"))
 
             transformed = lower_ast(plan.steps[-1].expression, current_schema=self._schema)
-            bound = self.catalog.prepare(transformed, self._database, self._schema)
+            bound = self.catalog.prepare(transformed, self._database, self._schema, plan.params)
             sql = bound.expression.sql(dialect=FakesnowDuckDB)
             if not sql:
                 raise NotImplementedError(bound.expression.sql(dialect="snowflake"))
@@ -527,6 +532,13 @@ class Session:
                 self.set_autocommit(enabled)
                 return self._cache(QueryResult.status(statement_type=StatementType.DDL))
 
+            case SetTimeOutputFormatPlan(fmt=fmt):
+                if fmt is None:
+                    self._duck.raw.execute("RESET VARIABLE _fs_time_output_format")
+                else:
+                    self._duck.raw.execute("SET VARIABLE _fs_time_output_format = ?", [time_output_strftime(fmt)])
+                return self._cache(QueryResult.status(statement_type=StatementType.DDL))
+
             case UseDatabasePlan(database=db):
                 self._duck.set_schema(db, None)
                 self._database = db
@@ -639,7 +651,7 @@ class Session:
         self._commit_if_active()
         if not (if_not_exists and self._duck.has_database(logical_db)):
             self._duck.attach_database(logical_db, db_path=self.db_path)
-        self.catalog.init_database(self._duck, logical_db)
+            self.catalog.init_database(self._duck, logical_db)
         return self._cache(QueryResult.status(f"Database {logical_db} successfully created."))
 
     def _execute_show(self, show_expr: Expr, params: list[Any] | dict[Any, Any] | None = None) -> QueryResult:
@@ -684,7 +696,7 @@ class Session:
             self._commit_if_active()
 
         transformed = lower_ast(step.expression, current_schema=self._schema)
-        bound = self.catalog.prepare(transformed, self._database, self._schema)
+        bound = self.catalog.prepare(transformed, self._database, self._schema, params)
         status_message = bound.status_message or step.status_message
 
         if bound.no_op:

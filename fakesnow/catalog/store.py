@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
-from collections.abc import Sequence
+import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, cast
 
@@ -13,11 +15,11 @@ import snowflake.connector.errors
 from duckdb import DuckDBPyConnection
 from sqlglot import exp
 
-from fakesnow.backend import decode_ident, encode_ident, sql_decode
-from fakesnow.catalog.views import columns_projection_sql, tables_projection_sql
-from fakesnow.dialect import FakesnowDuckDB, ident_logical
+from fakesnow.backend import decode_ident, encode_ident, ident_logical, sql_decode
+from fakesnow.catalog.views import column_catalog_projection_sql, global_columns_ext_view_sql, tables_projection_sql
+from fakesnow.dialect import FakesnowDuckDB
 from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.types import TypeKind, normalize_ident
+from fakesnow.types import EMPTY_COLUMN_META, ERASABLE_DUCKDB_TYPES, ColumnMeta, TypeKind, normalize_ident
 
 TEMP_CATALOG = "temp"
 TEMP_SCHEMA = "main"
@@ -27,6 +29,7 @@ TEMP_COLUMNS_EXT_TABLE = "_fs_temp_columns_ext"
 TEMP_CONSTRAINTS_TABLE = "_fs_temp_constraints"
 TEMP_LOAD_HISTORY_TABLE = "_fs_temp_load_history"
 TEMP_INFO_TABLES_VIEW = "_fs_temp_info_tables"
+TEMP_COLUMN_CATALOG_VIEW = "_fs_temp_column_catalog"
 TEMP_INFO_COLUMNS_VIEW = "_fs_temp_info_columns"
 TEMP_INFO_LOAD_HISTORY_VIEW = "_fs_temp_info_load_history"
 
@@ -78,10 +81,10 @@ CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_
 CREATE TEMPORARY TABLE IF NOT EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} (
     temp_id VARCHAR NOT NULL,
     column_name VARCHAR NOT NULL,
-    length INTEGER,
-    datetime_precision INTEGER,
-    is_fixed BOOLEAN,
     data_type VARCHAR,
+    length INTEGER,
+    scale INTEGER,
+    is_fixed BOOLEAN,
     PRIMARY KEY (temp_id, column_name)
 );
 
@@ -128,15 +131,13 @@ JOIN duckdb_tables() t
 JOIN duckdb_schemas() s
   ON s.oid = r.owner_schema_oid;
 
-CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW} AS
+CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMN_CATALOG_VIEW} AS
 SELECT
 {
-    columns_projection_sql(
+    column_catalog_projection_sql(
         table_catalog="r.database_name",
         table_schema="r.schema_name",
         table_name="r.table_name",
-        ext_length="ext.length",
-        ext_data_type="ext.data_type",
     )
 }
 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
@@ -154,6 +155,9 @@ LEFT JOIN duckdb_columns() ddb_columns
  AND ddb_columns.schema_name = '{TEMP_SCHEMA}'
  AND ddb_columns.table_name = r.physical_name
  AND ddb_columns.column_name = columns.column_name;
+
+CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW} AS
+SELECT * EXCLUDE (_FS_LENGTH, _FS_IS_FIXED) FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMN_CATALOG_VIEW};
 
 CREATE OR REPLACE TEMPORARY VIEW {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_LOAD_HISTORY_VIEW} AS
 SELECT
@@ -179,17 +183,6 @@ JOIN duckdb_tables() t
 JOIN duckdb_schemas() s
   ON s.oid = r.owner_schema_oid;
 """
-
-
-@dataclass(frozen=True)
-class ColumnMeta:
-    """DuckDB-erased Snowflake column metadata stored in _fs_columns_ext / _fs_temp_columns_ext."""
-
-    column: str
-    length: int | None = None
-    datetime_precision: int | None = None
-    is_fixed: bool | None = None
-    data_type: TypeKind | None = None
 
 
 class DeclaredConstraint(NamedTuple):
@@ -260,6 +253,14 @@ def _load_history_table_sql(database: str) -> str:
     ).sql(dialect=FakesnowDuckDB)
 
 
+def _per_db_columns_ext_sql(database: str) -> str:
+    return exp.Table(
+        catalog=exp.Identifier(this=database, quoted=True),
+        db=exp.Identifier(this="_fs_information_schema", quoted=False),
+        this=exp.Identifier(this="_fs_columns_ext", quoted=False),
+    ).sql(dialect=FakesnowDuckDB)
+
+
 @dataclass(frozen=True)
 class TempTable:
     """Resolved session-local temporary table or view with logical and physical storage identity."""
@@ -278,10 +279,7 @@ class TempTable:
 
 ResolvedTable = PermanentTable | TempTable
 
-_PERM_META_TABLES = (
-    ("_fs_global._fs_information_schema._fs_columns_ext", "ext_table_catalog", "ext_table_schema", "ext_table_name"),
-    ("_fs_global._fs_information_schema._fs_constraints", "database_name", "schema_name", "table_name"),
-)
+_PERM_CONSTRAINTS_TABLE = "_fs_global._fs_information_schema._fs_constraints"
 
 
 def stage_not_found_error(fqname: str) -> snowflake.connector.errors.ProgrammingError:
@@ -315,12 +313,70 @@ def parts_from_var(var: str, current_database: str | None, current_schema: str |
     raise ValueError(f"Invalid stage name: {var}")
 
 
+def _norm_enc_key(enc_db: str, enc_schema: str, enc_table: str) -> LogicalName:
+    """Normalize an encoded DuckDB relation key to match upper(catalog)/upper(schema)/exact(table)."""
+    return (enc_db.upper(), enc_schema.upper(), enc_table)
+
+
+_META_ANY = 1
+_META_SCALE = 2
+_META_TZ = 4
+_META_LENGTH = 8
+
+
+class ColumnMetaIndex:
+    """Shared conservative bitmask index of permanent relations with erased ColumnMeta overrides.
+
+    Monotonic superset across sessions (entries are OR'd on write/rename/reopen and never dropped),
+    so misses guarantee no _fs_columns_ext rows exist while hits fall back to querying DuckDB.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._flags: dict[LogicalName, int] = {}
+        self.all_flags = 0
+
+    def record(self, norm_key: LogicalName, flags: int) -> None:
+        with self._lock:
+            self._flags[norm_key] = self._flags.get(norm_key, 0) | flags
+            self.all_flags |= flags
+
+    def rename(self, old_key: LogicalName, new_key: LogicalName) -> None:
+        with self._lock:
+            if flags := self._flags.get(old_key, 0):
+                self._flags[new_key] = self._flags.get(new_key, 0) | flags
+
+    def flags_for(self, norm_key: LogicalName) -> int:
+        return self._flags.get(norm_key, 0)
+
+
 class TableMetadataStore:
     """Owns DuckDB metadata tables, overlay views, comments, text lengths, load history, stages, formats, and users."""
 
-    def __init__(self, duck_conn: DuckDBPyConnection) -> None:
+    def __init__(self, duck_conn: DuckDBPyConnection, meta_index: ColumnMetaIndex) -> None:
         self._duck_conn = duck_conn
         self._initialized = False
+        self._meta_index = meta_index
+        self._temp_flags: dict[str, int] = {}
+
+    def may_have_column_meta(self) -> bool:
+        return bool(self._meta_index.all_flags or self._temp_flags)
+
+    def may_have_refinable_meta(self, *, include_scale: bool, include_tz: bool, include_length: bool) -> bool:
+        mask = (
+            (_META_SCALE if include_scale else 0)
+            | (_META_TZ if include_tz else 0)
+            | (_META_LENGTH if include_length else 0)
+        )
+        return bool((self._meta_index.all_flags & mask) or any(f & mask for f in self._temp_flags.values()))
+
+    def may_have_scaled_columns(self, target: ResolvedTable) -> bool:
+        if isinstance(target, TempTable):
+            return bool(self._temp_flags.get(target.temp_id, 0) & _META_SCALE)
+        return bool(
+            self._meta_index.flags_for(_norm_enc_key(*_enc_key(target.database, target.schema, target.table)))
+            & _META_SCALE
+        )
 
     @property
     def initialized(self) -> bool:
@@ -458,6 +514,7 @@ class TableMetadataStore:
                 f"DELETE FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{meta_table} WHERE temp_id = ?",
                 [table.temp_id],
             )
+        self._temp_flags.pop(table.temp_id, None)
         if drop_physical:
             self._duck_conn.execute(f"DROP {table.kind} IF EXISTS {TEMP_CATALOG}.{TEMP_SCHEMA}.{table.physical_name}")
 
@@ -482,29 +539,72 @@ class TableMetadataStore:
             [temp_id],
         )
 
-    def delete_permanent_table_meta(self, target: PermanentTable) -> None:
-        enc_key = [*_enc_key(target.database, target.schema, target.table)]
-        for table, db_col, schema_col, tbl_col in _PERM_META_TABLES:
+    def refresh_columns_ext_view(self) -> None:
+        """Rebuild _fs_global._fs_columns_ext as a UNION ALL view over attached per-database tables."""
+        rows = self._duck_conn.execute(
+            "SELECT database_name FROM duckdb_tables() "
+            "WHERE schema_name = '_fs_information_schema' AND table_name = '_fs_columns_ext' "
+            "ORDER BY database_name"
+        ).fetchall()
+        self._duck_conn.execute(global_columns_ext_view_sql([str(r[0]) for r in rows]))
+
+    def seed_database_column_meta(self, logical_db: str) -> None:
+        """Seed shared ColumnMetaIndex from an existing persistent database's _fs_columns_ext table."""
+        rows = self._duck_conn.execute(
+            f"SELECT table_schema, table_name, bool_or(scale IS NOT NULL), bool_or(data_type IS NOT NULL), "
+            f"bool_or(length IS NOT NULL) "
+            f"FROM {_per_db_columns_ext_sql(logical_db)} GROUP BY 1, 2"
+        ).fetchall()
+        enc_db = encode_ident(logical_db)
+        for enc_schema, enc_table, has_scale, has_tz, has_length in rows:
+            flags = (
+                _META_ANY
+                | (_META_SCALE if has_scale else 0)
+                | (_META_TZ if has_tz else 0)
+                | (_META_LENGTH if has_length else 0)
+            )
+            self._meta_index.record(_norm_enc_key(enc_db, str(enc_schema), str(enc_table)), flags)
+
+    def delete_schema_meta(self, database: str, schema: str) -> None:
+        """Delete permanent table metadata for all tables in a dropped schema."""
+        enc_db, enc_schema = encode_ident(database), encode_ident(schema)
+        self._duck_conn.execute(
+            f"DELETE FROM {_PERM_CONSTRAINTS_TABLE} WHERE database_name = ? AND schema_name = ?",
+            [enc_db, enc_schema],
+        )
+        with contextlib.suppress(duckdb.CatalogException):
             self._duck_conn.execute(
-                f"DELETE FROM {table} WHERE {db_col} = ? AND {schema_col} = ? AND {tbl_col} = ?",
-                enc_key,
+                f"DELETE FROM {_per_db_columns_ext_sql(database)} WHERE table_schema = ?",
+                [enc_schema],
             )
 
-    def _column_ext_target(self, target: ResolvedTable) -> tuple[str, str, str, list[str], str]:
+    def delete_permanent_table_meta(self, target: PermanentTable) -> None:
+        enc_key = [*_enc_key(target.database, target.schema, target.table)]
+        self._duck_conn.execute(
+            f"DELETE FROM {_PERM_CONSTRAINTS_TABLE} WHERE database_name = ? AND schema_name = ? AND table_name = ?",
+            enc_key,
+        )
+        with contextlib.suppress(duckdb.CatalogException):
+            self._duck_conn.execute(
+                f"DELETE FROM {_per_db_columns_ext_sql(target.database)} WHERE table_schema = ? AND table_name = ?",
+                enc_key[1:],
+            )
+
+    def _column_ext_target(self, target: ResolvedTable) -> tuple[str, str, str, list[str]]:
+        """Return the single authoritative _fs_columns_ext table and key predicate for target."""
         if isinstance(target, TempTable):
             return (
                 f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}",
                 "temp_id",
                 "temp_id = ?",
                 [target.temp_id],
-                "",
             )
+        _, enc_schema, enc_tbl = _enc_key(target.database, target.schema, target.table)
         return (
-            "_fs_global._fs_information_schema._fs_columns_ext",
-            "ext_table_catalog, ext_table_schema, ext_table_name",
-            "ext_table_catalog = ? AND ext_table_schema = ? AND ext_table_name = ?",
-            [*_enc_key(target.database, target.schema, target.table)],
-            "ext_",
+            _per_db_columns_ext_sql(target.database),
+            "table_schema, table_name",
+            "table_schema = ? AND table_name = ?",
+            [enc_schema, enc_tbl],
         )
 
     def relation_columns(self, target: ResolvedTable) -> set[str]:
@@ -522,13 +622,19 @@ class TableMetadataStore:
 
     def rename_permanent_table_meta(self, old: PermanentTable, new: PermanentTable) -> None:
         self.delete_permanent_table_meta(new)
-        params = [*_enc_key(new.database, new.schema, new.table), *_enc_key(old.database, old.schema, old.table)]
-        for table, db_col, schema_col, tbl_col in _PERM_META_TABLES:
-            self._duck_conn.execute(
-                f"UPDATE {table} SET {db_col} = ?, {schema_col} = ?, {tbl_col} = ? "
-                f"WHERE {db_col} = ? AND {schema_col} = ? AND {tbl_col} = ?",
-                params,
-            )
+        old_key = _enc_key(old.database, old.schema, old.table)
+        new_key = _enc_key(new.database, new.schema, new.table)
+        self._duck_conn.execute(
+            f"UPDATE {_PERM_CONSTRAINTS_TABLE} SET database_name = ?, schema_name = ?, table_name = ? "
+            "WHERE database_name = ? AND schema_name = ? AND table_name = ?",
+            [*new_key, *old_key],
+        )
+        self._meta_index.rename(_norm_enc_key(*old_key), _norm_enc_key(*new_key))
+        self._duck_conn.execute(
+            f"UPDATE {_per_db_columns_ext_sql(old.database)} SET table_schema = ?, table_name = ? "
+            "WHERE table_schema = ? AND table_name = ?",
+            [new_key[1], new_key[2], old_key[1], old_key[2]],
+        )
 
     def _constraint_target(self, target: ResolvedTable) -> tuple[str, str, list[str]]:
         if isinstance(target, TempTable):
@@ -616,98 +722,102 @@ class TableMetadataStore:
         if touch_last_altered and isinstance(target, TempTable):
             self.touch_temp_last_altered(target.temp_id)
 
-    def write_column_meta(self, target: ResolvedTable, metas: Sequence[ColumnMeta]) -> None:
+    def write_column_meta(self, target: ResolvedTable, metas: Mapping[str, ColumnMeta]) -> None:
         """Upsert erased Snowflake column metadata, deleting rows whose attributes all clear to None."""
         if not metas:
             return
-        to_delete = [m.column for m in metas if m == ColumnMeta(m.column)]
+        to_delete = [col for col, m in metas.items() if not m]
         if to_delete:
             self.delete_column_meta(target, to_delete)
-        to_upsert = [m for m in metas if m != ColumnMeta(m.column)]
+        to_upsert = [(col, m) for col, m in metas.items() if m]
         if not to_upsert:
             return
         if isinstance(target, TempTable):
             self.ensure_initialized()
-        table_sql, key_cols, _, key_params, p = self._column_ext_target(target)
+        table_sql, key_cols, _, key_params = self._column_ext_target(target)
         placeholders = ", ".join(["?"] * (len(key_params) + 5))
+        flags = (
+            _META_ANY
+            | (_META_SCALE if any(m.scale is not None for _, m in to_upsert) else 0)
+            | (_META_TZ if any(m.data_type is not None for _, m in to_upsert) else 0)
+            | (_META_LENGTH if any(m.length is not None for _, m in to_upsert) else 0)
+        )
+        if not isinstance(target, TempTable):
+            self._meta_index.record(_norm_enc_key(*_enc_key(target.database, target.schema, target.table)), flags)
         self._duck_conn.executemany(
-            f"INSERT INTO {table_sql} ({key_cols}, {p}column_name, {p}length, {p}datetime_precision, "
-            f"{p}is_fixed, {p}data_type) VALUES ({placeholders}) "
-            f"ON CONFLICT ({key_cols}, {p}column_name) DO UPDATE SET "
-            f"{p}length = excluded.{p}length, "
-            f"{p}datetime_precision = excluded.{p}datetime_precision, "
-            f"{p}is_fixed = excluded.{p}is_fixed, "
-            f"{p}data_type = excluded.{p}data_type",
+            f"INSERT INTO {table_sql} ({key_cols}, column_name, data_type, length, scale, is_fixed) "
+            f"VALUES ({placeholders}) "
+            f"ON CONFLICT ({key_cols}, column_name) DO UPDATE SET "
+            "data_type = excluded.data_type, "
+            "length = excluded.length, "
+            "scale = excluded.scale, "
+            "is_fixed = excluded.is_fixed",
             [
                 (
                     *key_params,
-                    encode_ident(m.column),
-                    m.length,
-                    m.datetime_precision,
-                    m.is_fixed,
+                    encode_ident(col),
                     m.data_type.value.upper() if m.data_type is not None else None,
+                    m.length,
+                    m.scale,
+                    m.is_fixed,
                 )
-                for m in to_upsert
+                for col, m in to_upsert
             ],
         )
+        if isinstance(target, TempTable):
+            self._temp_flags[target.temp_id] = self._temp_flags.get(target.temp_id, 0) | flags
 
-    def read_column_meta(self, src: ResolvedTable) -> list[ColumnMeta]:
-        """Read all stored ColumnMeta rows for a resolved relation."""
-        if isinstance(src, TempTable) and not self._initialized:
-            return []
-        table_sql, _, where_sql, key_params, p = self._column_ext_target(src)
-        rows = self._duck_conn.execute(
-            f"SELECT {p}column_name, {p}length, {p}datetime_precision, {p}is_fixed, {p}data_type "
-            f"FROM {table_sql} WHERE {where_sql}",
-            key_params,
-        ).fetchall()
-        return [
-            ColumnMeta(
-                column=decode_ident(str(col)),
-                length=int(length) if length is not None else None,
-                datetime_precision=int(prec) if prec is not None else None,
-                is_fixed=bool(fixed) if fixed is not None else None,
-                data_type=TypeKind(str(dt).lower()) if dt is not None else None,
-            )
-            for col, length, prec, fixed, dt in rows
-        ]
+    def read_column_meta(self, src: ResolvedTable) -> dict[str, ColumnMeta]:
+        """Read all stored ColumnMeta entries for a resolved relation, keyed by logical column name."""
+        if isinstance(src, TempTable):
+            return self.relation_column_meta(TEMP_CATALOG, TEMP_SCHEMA, src.physical_name)
+        return self.relation_column_meta(*_enc_key(src.database, src.schema, src.table))
 
-    def relation_type_overrides(self, duck_catalog: str, duck_schema: str, duck_table: str) -> dict[str, TypeKind]:
-        """Return logical {column_name: TypeKind} overrides for a DuckDB physical table/view reference."""
+    def relation_column_meta(self, duck_catalog: str, duck_schema: str, duck_table: str) -> dict[str, ColumnMeta]:
+        """Return logical {column_name: ColumnMeta} overrides for a DuckDB physical table/view reference."""
         if duck_catalog == TEMP_CATALOG and duck_schema == TEMP_SCHEMA and duck_table.startswith(TEMP_TABLE_PREFIX):
-            if not self._initialized:
+            if not self._temp_flags.get(duck_table.removeprefix(TEMP_TABLE_PREFIX)):
                 return {}
             rows = self._duck_conn.execute(
                 f"""
-                SELECT ext.column_name, ext.data_type
+                SELECT ext.column_name, ext.data_type, ext.length, ext.scale, ext.is_fixed
                 FROM {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE} ext
                 JOIN {TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CATALOG_TABLE} r
                   ON r.temp_id = ext.temp_id
-                WHERE r.physical_name = ? AND ext.data_type IS NOT NULL
+                WHERE r.physical_name = ?
                 """,
                 [duck_table],
             ).fetchall()
         else:
+            if not self._meta_index.flags_for(_norm_enc_key(duck_catalog, duck_schema, duck_table)):
+                return {}
+            ident_db = duck_catalog.replace('"', '""')
             rows = self._duck_conn.execute(
-                """
-                SELECT ext_column_name, ext_data_type
-                FROM _fs_global._fs_information_schema._fs_columns_ext
-                WHERE upper(ext_table_catalog) = upper(?)
-                  AND upper(ext_table_schema) = upper(?)
-                  AND ext_table_name = ?
-                  AND ext_data_type IS NOT NULL
+                f"""
+                SELECT column_name, data_type, length, scale, is_fixed
+                FROM "{ident_db}"._fs_information_schema._fs_columns_ext
+                WHERE upper(table_schema) = upper(?)
+                  AND table_name = ?
                 """,
-                [duck_catalog, duck_schema, duck_table],
+                [duck_schema, duck_table],
             ).fetchall()
-        return {decode_ident(str(col)): TypeKind(str(dt).lower()) for col, dt in rows}
+        return {
+            decode_ident(str(col)): ColumnMeta(
+                data_type=TypeKind(str(dt).lower()) if dt is not None else None,
+                length=int(length) if length is not None else None,
+                scale=int(scale) if scale is not None else None,
+                is_fixed=bool(is_fixed) if is_fixed is not None else None,
+            )
+            for col, dt, length, scale, is_fixed in rows
+        }
 
-    def view_tz_columns(
+    def view_column_meta(
         self,
         table: exp.Table,
         current_database: str | None,
         current_schema: str | None,
-    ) -> dict[str, bool]:
-        """If a bound Table is a user view with TIMESTAMPTZ columns, return {logical_col: is_tz}."""
+    ) -> dict[str, ColumnMeta]:
+        """If a bound Table is a user view with erasable Snowflake column types, return {logical_col: ColumnMeta}."""
         if table.catalog == TEMP_CATALOG and table.db == TEMP_SCHEMA and table.name.startswith(TEMP_TABLE_PREFIX):
             key = (TEMP_CATALOG, TEMP_SCHEMA, table.name)
         else:
@@ -719,24 +829,24 @@ class TableMetadataStore:
             key = _enc_key(logical_db, logical_schema, logical_name)
 
         rows = self._duck_conn.execute(
-            "SELECT c.column_name, v.database_name, v.schema_name, v.view_name FROM duckdb_views() v "
+            "SELECT c.column_name, c.data_type, v.database_name, v.schema_name, v.view_name FROM duckdb_views() v "
             "JOIN duckdb_columns() c ON c.database_name = v.database_name "
             " AND c.schema_name = v.schema_name AND c.table_name = v.view_name "
-            "WHERE upper(v.database_name) = upper(?) AND upper(v.schema_name) = upper(?) "
-            " AND v.view_name = ? AND c.data_type = 'TIMESTAMP WITH TIME ZONE'",
+            "WHERE upper(v.database_name) = upper(?) AND upper(v.schema_name) = upper(?) AND v.view_name = ?",
             [*key],
         ).fetchall()
-        if not rows:
+        erasable = [row for row in rows if str(row[1]) in ERASABLE_DUCKDB_TYPES]
+        if not erasable:
             return {}
-        overrides = self.relation_type_overrides(str(rows[0][1]), str(rows[0][2]), str(rows[0][3]))
-        return {(col := decode_ident(str(row[0]))): overrides.get(col) == TypeKind.TIMESTAMP_TZ for row in rows}
+        overrides = self.relation_column_meta(str(erasable[0][2]), str(erasable[0][3]), str(erasable[0][4]))
+        return {(col := decode_ident(str(row[0]))): overrides.get(col, EMPTY_COLUMN_META) for row in erasable}
 
     def rename_column_meta(self, target: ResolvedTable, old_column: str, new_column: str) -> None:
         if old_column == new_column or (isinstance(target, TempTable) and not self._initialized):
             return
-        table_sql, _, where_sql, key_params, p = self._column_ext_target(target)
+        table_sql, _, where_sql, key_params = self._column_ext_target(target)
         self._duck_conn.execute(
-            f"UPDATE {table_sql} SET {p}column_name = ? WHERE {where_sql} AND {p}column_name = ?",
+            f"UPDATE {table_sql} SET column_name = ? WHERE {where_sql} AND column_name = ?",
             [encode_ident(new_column), *key_params, encode_ident(old_column)],
         )
 
@@ -745,9 +855,9 @@ class TableMetadataStore:
             return
         enc_cols = [encode_ident(c) for c in columns]
         placeholders = ", ".join(["?"] * len(enc_cols))
-        table_sql, _, where_sql, key_params, p = self._column_ext_target(target)
+        table_sql, _, where_sql, key_params = self._column_ext_target(target)
         self._duck_conn.execute(
-            f"DELETE FROM {table_sql} WHERE {where_sql} AND {p}column_name IN ({placeholders})",
+            f"DELETE FROM {table_sql} WHERE {where_sql} AND column_name IN ({placeholders})",
             [*key_params, *enc_cols],
         )
 

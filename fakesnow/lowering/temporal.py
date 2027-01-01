@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from sqlglot import Expr, exp
 
+from fakesnow.dialect import cast_projection_name
+from fakesnow.temporal import is_text_cast
+
 
 def _trunc_as_written(expression: Expr) -> Expr:
     """Spell a DateTrunc as written (TRUNC vs DATE_TRUNC) for Snowflake projection naming."""
@@ -19,32 +22,19 @@ def _trunc_as_written(expression: Expr) -> Expr:
 
 
 def alias_date_trunc_projections(expression: Expr) -> Expr:
-    """Name unaliased SELECT projections containing DATE_TRUNC/TRUNC before lowering them."""
+    """Name unaliased SELECT projections containing DATE_TRUNC/TRUNC or text CASTs before lowering."""
     if isinstance(expression, exp.Select):
         for projection in expression.expressions:
-            if (
-                not isinstance(projection, exp.Alias)
-                and not projection.is_star
-                and projection.find(exp.DateTrunc, exp.TimestampTrunc)
-            ):
-                name = projection.transform(_trunc_as_written).sql(dialect="snowflake")
-                projection.replace(exp.alias_(projection, name.upper(), quoted=True))
+            if isinstance(projection, exp.Alias) or projection.is_star:
+                continue
+            if projection.find(exp.DateTrunc, exp.TimestampTrunc):
+                name = cast_projection_name(projection.transform(_trunc_as_written))
+            elif any(is_text_cast(c) for c in projection.find_all(exp.Cast)):
+                name = cast_projection_name(projection)
+            else:
+                continue
+            projection.replace(exp.alias_(projection, name, quoted=True))
     return expression
-
-
-def date_trunc_date(expression: Expr) -> Expr:
-    """Lower DATE_TRUNC / TRUNC to _fs_date_trunc so DATE inputs return DATE."""
-    if not isinstance(expression, (exp.DateTrunc, exp.TimestampTrunc)):
-        return expression
-
-    input_ = expression.this
-    if isinstance(input_, exp.Null):
-        return input_
-
-    return exp.Anonymous(
-        this="_fs_global.main._fs_date_trunc",
-        expressions=[exp.Literal.string(expression.text("unit")), input_.transform(date_trunc_date, copy=False)],
-    )
 
 
 def to_date(expression: Expr) -> Expr:
@@ -104,24 +94,12 @@ def to_timestamp(expression: Expr) -> Expr:
                 ),
                 to=exp.DataType(this=dtype),
             )
-    if (
-        isinstance(expression, exp.TryCast)
-        and expression.to.this in (exp.DataType.Type.TIMESTAMPLTZ, exp.DataType.Type.TIMESTAMPTZ)
-        and not (
-            isinstance(expression.this, exp.Anonymous)
-            and expression.this.name.lower() == "_fs_global.main._fs_try_to_timestamptz"
-        )
-    ):
-        return exp.TryCast(
-            this=exp.Anonymous(
-                this="_fs_global.main._fs_try_to_timestamptz",
-                expressions=[expression.this, default_scale],
-            ),
-            to=exp.DataType(this=expression.to.this),
-        )
     if isinstance(expression, exp.Cast) and expression.to.this in (
         exp.DataType.Type.TIMESTAMP,
         exp.DataType.Type.TIMESTAMPNTZ,
     ):
-        return exp.Anonymous(this="_fs_global.main._fs_to_timestamp", expressions=[expression.this, default_scale])
+        call = exp.Anonymous(this="_fs_global.main._fs_to_timestamp", expressions=[expression.this, default_scale])
+        if expression.to.expressions:
+            return exp.Cast(this=call, to=expression.to)
+        return call
     return expression

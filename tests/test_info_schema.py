@@ -4,11 +4,13 @@ from datetime import datetime
 
 import pytest
 import pytz
+import snowflake.connector
 import snowflake.connector.cursor
 import snowflake.connector.errors
 from dirty_equals import IsDatetime
 from snowflake.connector.cursor import ResultMetadata
 
+import fakesnow
 from tests.matchers import IsResultMetadata
 
 
@@ -303,6 +305,26 @@ def test_info_schema_columns_binary_length(cur: snowflake.connector.cursor.Snowf
     ]
 
 
+@pytest.mark.parametrize("kind", ["", "TEMPORARY"], ids=["permanent", "temporary"])
+def test_info_schema_columns_datetime_precision(cur: snowflake.connector.cursor.SnowflakeCursor, kind: str) -> None:
+    cur.execute(
+        f"create {kind} table t_dt_prec "
+        "(id int, t0 time(0), ts3 timestamp_ntz(3), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6), ts_def timestamp)"
+    )
+    cur.execute(
+        "select column_name, data_type, datetime_precision "
+        "from information_schema.columns where table_name = 'T_DT_PREC' order by ordinal_position"
+    )
+    assert cur.fetchall() == [
+        ("ID", "NUMBER", None),
+        ("T0", "TIME", 0),
+        ("TS3", "TIMESTAMP_NTZ", 3),
+        ("LTZ3", "TIMESTAMP_LTZ", 3),
+        ("TZ6", "TIMESTAMP_TZ", 6),
+        ("TS_DEF", "TIMESTAMP_NTZ", 9),
+    ]
+
+
 def test_info_schema_columns_text(cur: snowflake.connector.cursor.SnowflakeCursor):
     # see https://docs.snowflake.com/en/sql-reference/data-types-text
     cur.execute(
@@ -562,3 +584,26 @@ def test_type_column_is_not_null(
         data_types = [dt for (_, dt, *_) in result]
         nulls = [dt for dt in data_types if "NULL" in dt]
         assert not nulls
+
+
+def test_create_database_refreshes_columns_ext_view() -> None:
+    with (
+        fakesnow.patch(create_database_on_connect=False),
+        snowflake.connector.connect() as conn,
+        conn.cursor() as cur,
+    ):
+        cur.execute("""create database "my'db" """)
+        cur.execute("""use database "my'db" """)
+        cur.execute("use schema public")
+        cur.execute("create table t_ext (t time(3), ts timestamp_tz(0))")
+        assert [r[1] for r in cur.execute("describe table t_ext").fetchall()] == ["TIME(3)", "TIMESTAMP_TZ(0)"]
+        assert [
+            r[0]
+            for r in cur.execute(
+                "select datetime_precision from information_schema.columns "
+                "where table_name = 'T_EXT' order by ordinal_position"
+            ).fetchall()
+        ] == [3, 0]
+        cur.execute("select t, ts from t_ext")
+        assert cur.description is not None
+        assert [(d.type_code, d.scale) for d in cur.description] == [(12, 3), (7, 0)]
