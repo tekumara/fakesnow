@@ -4,27 +4,29 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
+import duckdb
 import snowflake.connector.errors
 import sqlglot
 from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
+from fakesnow.backend import ident_logical
 from fakesnow.catalog.show import ShowQuery, build_show_query, describe_info_schema_sql, describe_table_sql
 from fakesnow.catalog.store import (
     TEMP_CATALOG,
-    TEMP_COLUMNS_EXT_TABLE,
+    TEMP_COLUMN_CATALOG_VIEW,
     TEMP_CONSTRAINTS_TABLE,
     TEMP_INFO_COLUMNS_VIEW,
     TEMP_INFO_LOAD_HISTORY_VIEW,
     TEMP_INFO_TABLES_VIEW,
     TEMP_SCHEMA,
     TEMP_TABLE_PREFIX,
-    ColumnMeta,
+    ColumnMetaIndex,
     DeclaredConstraint,
     LogicalName,
     PermanentTable,
@@ -36,10 +38,12 @@ from fakesnow.catalog.store import (
     stage_not_found_error,
 )
 from fakesnow.catalog.views import per_db_init_sql
-from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, ident_logical
-from fakesnow.plan_types import infer_column_types
+from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, FakesnowDuckDB
+from fakesnow.lateral_temporal import dispatch_temporal_calls
+from fakesnow.plan_types import column_meta_from_dtype, infer_column_types
 from fakesnow.storage import StageStorage, is_table_stage
-from fakesnow.types import DEFAULT_BINARY_LENGTH, DEFAULT_TIME_SCALE, DEFAULT_VARCHAR_LENGTH, SnowflakeType, TypeKind
+from fakesnow.temporal import enforce_dml_scale, reject_alter_non_literal_defaults, wrap_scaled_defaults
+from fakesnow.types import ColumnMeta
 
 if TYPE_CHECKING:
     from fakesnow.backend import DuckDBSession
@@ -53,6 +57,7 @@ class BoundStatement:
     target: ResolvedTable | None
     _commit: Callable[[bool], None]
     no_op: bool = False
+    status_message: str | None = None
 
     def commit(self, *, in_transaction: bool) -> None:
         self._commit(in_transaction)
@@ -65,15 +70,19 @@ class Catalog(TableMetadataStore):
     the DuckDB storage boundary (TableMetadataStore, views, show, backend, FakesnowDuckDB).
     """
 
-    def __init__(self, duck_conn: DuckDBPyConnection) -> None:
-        super().__init__(duck_conn)
+    def __init__(self, duck_conn: DuckDBPyConnection, meta_index: ColumnMetaIndex) -> None:
+        super().__init__(duck_conn, meta_index)
         self._session_id = uuid.uuid4().hex
 
     def init_database(self, duck: DuckDBSession, logical_db: str) -> None:
         """Initialize a newly attached database with PUBLIC and Snowflake INFORMATION_SCHEMA views."""
-        if not duck.has_exact_schema(logical_db, "_fs_information_schema"):
+        existed = duck.has_exact_schema(logical_db, "_fs_information_schema")
+        if not existed:
             duck.create_schema(logical_db, "PUBLIC")
         duck.raw.execute(per_db_init_sql(logical_db))
+        self.refresh_columns_ext_view()
+        if existed:
+            self.seed_database_column_meta(logical_db)
 
     def resolve_stage_storage(self, database: str, schema: str, stage_name: str) -> str:
         """Resolve a named or table stage to its storage key (for PUT / LIST)."""
@@ -97,8 +106,8 @@ class Catalog(TableMetadataStore):
         current_schema: str | None,
         target: ResolvedTable,
         storage: StageStorage,
-    ) -> str:
-        """Resolve a stage reference (without leading '@') to a concrete URL/directory for COPY INTO."""
+    ) -> tuple[str, str]:
+        """Resolve a stage reference (without leading '@') to (stage_root_or_url, subpath) for COPY INTO."""
         stage_var, _, path = var.partition("/")
         database, schema, stage_name = parts_from_var(stage_var, current_database, current_schema)
         fqname = f"{database}.{schema}.{stage_name}"
@@ -122,7 +131,7 @@ class Catalog(TableMetadataStore):
                 raise stage_not_found_error(fqname)
             url = named_url or storage.internal_dir(fqname)
 
-        return f"{url.rstrip('/')}/{path}" if path else url
+        return url, path
 
     # --- SHOW and DESCRIBE ---
 
@@ -155,12 +164,9 @@ class Catalog(TableMetadataStore):
                 t.database,
                 t.schema,
                 t.table,
-                source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_INFO_COLUMNS_VIEW}",
+                source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMN_CATALOG_VIEW}",
                 constraint_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_CONSTRAINTS_TABLE}",
                 constraint_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
-                ext_source=f"{TEMP_CATALOG}.{TEMP_SCHEMA}.{TEMP_COLUMNS_EXT_TABLE}",
-                ext_prefix="",
-                ext_where=f"temp_id = {exp.Literal.string(t.temp_id).sql(dialect='duckdb')}",
             )
 
         table = bound.expression.find(exp.Table)
@@ -220,11 +226,13 @@ class Catalog(TableMetadataStore):
         expression: Expr,
         current_database: str | None,
         current_schema: str | None,
+        params: Sequence[object] | dict[object, object] | None = None,
     ) -> BoundStatement:
         """Bind a normalized Snowflake AST and capture pending metadata effects."""
         effects: list[Callable[[], None]] = []
         resolved_target: ResolvedTable | None = None
         infer_source: Expr | None = None
+        status_message: str | None = None
 
         def _commit(in_transaction: bool) -> None:
             for op in effects:
@@ -233,7 +241,9 @@ class Catalog(TableMetadataStore):
                 self.prune_orphaned_temps()
 
         def make_bound(target: ResolvedTable | None, *, no_op: bool = False) -> BoundStatement:
-            return BoundStatement(expression=expression, target=target, _commit=_commit, no_op=no_op)
+            return BoundStatement(
+                expression=expression, target=target, _commit=_commit, no_op=no_op, status_message=status_message
+            )
 
         live = self.live_temp_tables()
         skip_ids: set[int] = set()
@@ -243,7 +253,7 @@ class Catalog(TableMetadataStore):
             "TABLE",
             "VIEW",
         ):
-            resolved_target, infer_source = self._prepare_create_relation(
+            resolved_target, infer_source, table_already_exists = self._prepare_create_relation(
                 expression,
                 current_database,
                 current_schema,
@@ -253,6 +263,8 @@ class Catalog(TableMetadataStore):
                 is_temporary=bool(expression.find(exp.TemporaryProperty)),
                 kind="VIEW" if create_kind == "VIEW" else "TABLE",
             )
+            if table_already_exists and resolved_target is not None:
+                status_message = f"{resolved_target.table} already exists, statement succeeded."
         elif (
             isinstance(expression, exp.Comment)
             and str(expression.args.get("kind") or "").upper() == "TABLE"
@@ -283,6 +295,29 @@ class Catalog(TableMetadataStore):
                 effects,
                 skip_ids,
             )
+            if (
+                drop_kind == "TABLE"
+                and expression.args.get("exists")
+                and isinstance(resolved_target, PermanentTable)
+                and not self.permanent_relation_exists(
+                    resolved_target.database, resolved_target.schema, resolved_target.table
+                )
+            ):
+                status_message = f"Drop statement executed successfully ({resolved_target.table} already dropped)."
+        elif (
+            isinstance(expression, exp.Drop)
+            and str(expression.args.get("kind") or "").upper() == "SCHEMA"
+            and (drop_table := expression.find(exp.Table)) is not None
+            and (drop_schema := ident_logical(drop_table.args.get("db")))
+            and (drop_db := (drop_catalog := ident_logical(drop_table.args.get("catalog"))) or current_database)
+        ):
+            if drop_catalog and not self.show_database_exists(drop_catalog):
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=f"SQL compilation error:\nDatabase '{drop_catalog}' does not exist or not authorized.",
+                    errno=2003,
+                    sqlstate="02000",
+                )
+            effects.append(partial(self.delete_schema_meta, drop_db, drop_schema))
         elif isinstance(expression, exp.Alter) and (
             (alter_kind := str(expression.args.get("kind") or "").upper()) == "TABLE"
             or (alter_kind == "VIEW" and _alter_rename_target(expression) is not None)
@@ -304,11 +339,22 @@ class Catalog(TableMetadataStore):
                 expression, current_database, current_schema, live, skip_ids, allow_alias=False
             )
         elif isinstance(expression, (exp.Update, exp.Delete, exp.Merge)):
-            self._prepare_dml_target(expression, current_database, current_schema, live, skip_ids, allow_alias=True)
+            resolved_target = self._prepare_dml_target(
+                expression, current_database, current_schema, live, skip_ids, allow_alias=True
+            )
 
         # 2. Query sources, subqueries, JOINs, LIKE/USING sources, and INFORMATION_SCHEMA overlays.
         if self.initialized or (current_database and current_schema and current_schema != "PUBLIC"):
             self._rewrite_references(expression, current_database, current_schema, live, skip_ids)
+
+        # Dispatch lateral-alias temporal calls before DESCRIBE / enforce_dml_scale / infer_column_types / CTAS.
+        expression = dispatch_temporal_calls(self._duck_conn, expression, params)
+        if infer_source is not None and isinstance(expression, exp.Create):
+            infer_source = expression.expression
+
+        # Enforce scaled temporal casts after source binding so DESCRIBE sees rewritten temp/public tables.
+        if isinstance(expression, (exp.Insert, exp.Update, exp.Merge)) and resolved_target is not None:
+            self.enforce_dml_scale(expression, resolved_target)
 
         # 3. Pre-execution type inference for CTAS/CREATE VIEW so self-referential CREATE OR REPLACE
         #    still sees the prior relation's schema and metadata before DuckDB replaces it.
@@ -320,22 +366,21 @@ class Catalog(TableMetadataStore):
                 current_database=current_database,
                 current_schema=current_schema,
             )
-            if inferred and any(kind is not None for kind in inferred):
+            if inferred and any(inferred):
                 effects.append(partial(self._write_inferred_column_meta, resolved_target, inferred))
 
         return make_bound(resolved_target)
 
-    def _write_inferred_column_meta(self, target: ResolvedTable, inferred: Sequence[TypeKind | None]) -> None:
-        """Persist inferred erased Snowflake types for a newly created CTAS table or view."""
+    def _write_inferred_column_meta(self, target: ResolvedTable, inferred: Sequence[ColumnMeta]) -> None:
+        """Persist inferred erased Snowflake column metadata for a newly created CTAS table or view."""
         described = self.table_columns(target)
         if len(described) != len(inferred):
             return
-        existing = {m.column: m for m in self.read_column_meta(target)}
-        metas = [
-            replace(existing.get(col_name, ColumnMeta(col_name)), data_type=kind)
-            for (col_name, duck_type), kind in zip(described, inferred, strict=True)
-            if kind is not None and SnowflakeType.from_duckdb(duck_type).kind == TypeKind.TIMESTAMP_LTZ
-        ]
+        metas = {
+            col_name: constrained
+            for (col_name, duck_type), meta in zip(described, inferred, strict=True)
+            if (constrained := meta.for_duckdb_type(duck_type))
+        }
         if metas:
             self.write_column_meta(target, metas)
 
@@ -350,15 +395,17 @@ class Catalog(TableMetadataStore):
         *,
         is_temporary: bool,
         kind: RelationKind = "TABLE",
-    ) -> tuple[ResolvedTable | None, Expr | None]:
+    ) -> tuple[ResolvedTable | None, Expr | None, bool]:
         target = _extract_target_table(expression.this)
         if target is None:
-            return None, None
+            return None, None, False
         skip_ids.add(id(target))
 
         # Always strip Snowflake's COMMENT = ... property before DuckDB sees the statement.
         comment = _pop_create_comment(expression)
-        column_meta = _extract_column_meta(expression) if kind == "TABLE" else []
+        column_meta = _extract_column_meta(expression) if kind == "TABLE" else {}
+        if kind == "TABLE" and isinstance(expression.this, exp.Schema):
+            wrap_scaled_defaults(expression.this.expressions)
         # Snowflake enforces constraints on hybrid tables but only records them on standard tables, so
         # both kinds are recorded and only the standard ones are taken away from duckdb.
         constraints = (
@@ -369,7 +416,7 @@ class Catalog(TableMetadataStore):
         db = ident_logical(target.args.get("catalog")) or current_database
         schema = ident_logical(target.args.get("db")) or current_schema
         if not (db and schema and table_name):
-            return None, None
+            return None, None, False
         if expression.find(exp.HybridProperty):
             constraints = _name_hybrid_indexes(constraints, table_name)
 
@@ -397,7 +444,7 @@ class Catalog(TableMetadataStore):
                 if if_not_exists:
                     # Let DuckDB treat CREATE TEMPORARY TABLE IF NOT EXISTS <existing> as a no-op.
                     _set_temp_target(target, existing.physical_name)
-                    return existing, None
+                    return existing, None, kind == "TABLE"
                 if not replace:
                     raise snowflake.connector.errors.ProgrammingError(
                         msg=f"SQL compilation error:\nObject '{table_name}' already exists.",
@@ -424,9 +471,17 @@ class Catalog(TableMetadataStore):
             replaced_temp = existing
         else:
             resolved = PermanentTable(database=db, schema=schema, table=table_name)
-            if if_not_exists and self.permanent_relation_exists(db, schema, table_name):
-                # DuckDB treats CREATE TABLE/VIEW IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
-                return resolved, None
+            existing_kind = self.permanent_relation_kind(db, schema, table_name)
+            if existing_kind is not None:
+                if existing_kind != kind:
+                    raise snowflake.connector.errors.ProgrammingError(
+                        msg=f"SQL compilation error:\nObject '{table_name}' already exists as {existing_kind}",
+                        errno=1998,
+                        sqlstate="42710",
+                    )
+                if if_not_exists:
+                    # DuckDB treats CREATE TABLE/VIEW IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
+                    return resolved, None, kind == "TABLE"
 
         # Capture LIKE source before rewriting references so we can propagate VARCHAR(N) lengths and TZ types.
         like_source = (
@@ -438,7 +493,7 @@ class Catalog(TableMetadataStore):
         )
 
         def _commit_create() -> None:
-            like_meta = self.read_column_meta(like_source) if like_source is not None else []
+            like_meta = self.read_column_meta(like_source) if like_source is not None else {}
             if isinstance(resolved, TempTable):
                 self.register_temp_table(resolved, replaced=replaced_temp)
             elif kind == "VIEW":
@@ -456,10 +511,10 @@ class Catalog(TableMetadataStore):
         if constraints:
             effects.append(partial(self.write_constraints, resolved, constraints))
         has_col_defs = isinstance(expression.this, exp.Schema) and any(
-            isinstance(e, exp.ColumnDef) for e in expression.this.expressions
+            isinstance(e, exp.ColumnDef) and e.kind is not None for e in expression.this.expressions
         )
         infer_source = expression.expression if isinstance(expression.expression, Expr) and not has_col_defs else None
-        return resolved, infer_source
+        return resolved, infer_source, False
 
     def _prepare_table_comment(
         self,
@@ -516,6 +571,14 @@ class Catalog(TableMetadataStore):
         first_target: ResolvedTable | None = None
         for table in tables:
             skip_ids.add(id(table))
+            if (drop_catalog := ident_logical(table.args.get("catalog"))) and not self.show_database_exists(
+                drop_catalog
+            ):
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=f"SQL compilation error:\nDatabase '{drop_catalog}' does not exist or not authorized.",
+                    errno=2003,
+                    sqlstate="02000",
+                )
             resolved = self._resolve_table(table, current_database, current_schema, live, allow_public_fallback=False)
             if resolved is None:
                 continue
@@ -644,8 +707,10 @@ class Catalog(TableMetadataStore):
             if any(isinstance(a, exp.ColumnDef) and a.args.get("exists") for a in actions)
             else None
         )
-        if column_meta := _extract_column_meta(expression, existing_cols):
+        column_meta = _extract_column_meta(expression, existing_cols)
+        if column_meta:
             effects.append(partial(self.write_column_meta, resolved, column_meta))
+        reject_alter_non_literal_defaults(actions)
         return False, resolved
 
     def _prepare_alter_actions(
@@ -746,6 +811,37 @@ class Catalog(TableMetadataStore):
         if resolved is not None:
             _rewrite_table_ref(target, resolved, expression, allow_alias=allow_alias)
         return resolved
+
+    def _describe_query_columns(self, query: Expr) -> list[str] | None:
+        desc_query = query.copy()
+        for ph in list(desc_query.find_all(exp.Placeholder)):
+            ph.replace(exp.Null())
+        sql = desc_query.sql(dialect=FakesnowDuckDB)
+        if not sql:
+            return None
+        try:
+            rows = self._duck_conn.execute(f"DESCRIBE {sql}").fetchall()
+        except duckdb.Error:
+            return None
+        return [str(r[0]) for r in rows]
+
+    def enforce_dml_scale(
+        self,
+        statements: exp.Insert | exp.Update | exp.Merge | Sequence[exp.Insert],
+        target: ResolvedTable,
+    ) -> None:
+        """Cast values written into scaled temporal columns so SQL sees Snowflake-floored precision."""
+        if not self.may_have_scaled_columns(target):
+            return
+        metas = self.read_column_meta(target)
+        if not any(m.scale is not None for m in metas.values()):
+            return
+        enforce_dml_scale(
+            statements,
+            self.table_columns(target),
+            metas,
+            self._describe_query_columns,
+        )
 
     def _rewrite_references(
         self,
@@ -892,83 +988,35 @@ def _pop_create_comment(expression: exp.Create) -> str | None:
     return comment
 
 
-_TEXT_DATA_TYPES = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT)
-_BINARY_DATA_TYPES = (exp.DataType.Type.BINARY, exp.DataType.Type.VARBINARY)
-_DATETIME_DATA_TYPES = (
-    exp.DataType.Type.TIME,
-    exp.DataType.Type.TIMESTAMP,
-    exp.DataType.Type.TIMESTAMPNTZ,
-    exp.DataType.Type.TIMESTAMPTZ,
-    exp.DataType.Type.TIMESTAMPLTZ,
-)
-
-
-def _param_int_from_dtype(dtype: exp.DataType, default: int) -> int:
-    if (
-        (dt_param := dtype.find(exp.DataTypeParam))
-        and isinstance(dt_param.this, exp.Literal)
-        and isinstance(dt_param.this.this, str)
-    ):
-        return int(dt_param.this.this)
-    return default
-
-
-def _column_meta_from_dtype(col_name: str, dtype: exp.DataType) -> ColumnMeta | None:
-    if dtype.this in _TEXT_DATA_TYPES:
-        return ColumnMeta(col_name, length=_param_int_from_dtype(dtype, DEFAULT_VARCHAR_LENGTH))
-    if dtype.this in _BINARY_DATA_TYPES:
-        return ColumnMeta(
-            col_name,
-            length=_param_int_from_dtype(dtype, DEFAULT_BINARY_LENGTH),
-            is_fixed=dtype.this != exp.DataType.Type.VARBINARY,
-        )
-    if dtype.this in _DATETIME_DATA_TYPES:
-        precision = _param_int_from_dtype(dtype, DEFAULT_TIME_SCALE)
-        data_type = TypeKind.TIMESTAMP_TZ if dtype.this == exp.DataType.Type.TIMESTAMPTZ else None
-        return ColumnMeta(col_name, datetime_precision=precision, data_type=data_type)
-    return None
-
-
 def _extract_column_meta(
     expression: exp.Create | exp.Alter,
     existing_columns: set[str] | None = None,
-) -> list[ColumnMeta]:
-    """Extract DuckDB-erased column metadata (VARCHAR/BINARY lengths, temporal precisions, TIMESTAMP_TZ overrides).
+) -> dict[str, ColumnMeta]:
+    """Extract DuckDB-erased column metadata from DDL column definitions and ALTER COLUMN actions.
 
-    DuckDB TIMESTAMPTZ defaults to TIMESTAMP_LTZ, so only TIMESTAMP_TZ needs a data_type override.
-    For ALTER COLUMN SET DATA TYPE, emitting ColumnMeta(col) with None fields clears prior overrides.
+    Only non-default overrides are emitted for CREATE / ADD COLUMN; ALTER COLUMN SET DATA TYPE
+    emits an empty ColumnMeta() so write_column_meta clears prior overrides.
     For ADD COLUMN IF NOT EXISTS on an existing column, skip emitting metadata.
     """
     if isinstance(expression, exp.Create):
-        if isinstance(expression.this, exp.Schema):
-            expressions = expression.this.expressions
-        elif isinstance(expression.expression, Expr) and (select := expression.expression.find(exp.Select)):
-            expressions = select.expressions
-        else:
-            expressions = []
+        expressions = expression.this.expressions if isinstance(expression.this, exp.Schema) else []
     else:
         expressions = expression.args.get("actions") or []
 
-    metas: list[ColumnMeta] = []
+    metas: dict[str, ColumnMeta] = {}
     for e in expressions:
         if isinstance(e, exp.ColumnDef) and isinstance(e.kind, exp.DataType) and (col_name := ident_logical(e.this)):
             if e.args.get("exists") and existing_columns and col_name in existing_columns:
                 continue
-            if meta := _column_meta_from_dtype(col_name, e.kind):
-                metas.append(meta)
+            meta = column_meta_from_dtype(e.kind)
+            if meta:
+                metas[col_name] = meta
         elif (
             isinstance(e, exp.AlterColumn)
             and isinstance(dtype := e.args.get("dtype"), exp.DataType)
             and (col_name := _column_name(e.this))
         ):
-            metas.append(_column_meta_from_dtype(col_name, dtype) or ColumnMeta(col_name))
-        elif (
-            isinstance(expr := e.unalias(), exp.Cast)
-            and isinstance(expr.to, exp.DataType)
-            and (col_name := e.alias)
-            and (meta := _column_meta_from_dtype(col_name, expr.to))
-        ):
-            metas.append(meta)
+            metas[col_name] = column_meta_from_dtype(dtype)
 
     return metas
 

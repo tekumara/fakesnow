@@ -27,6 +27,7 @@ from fakesnow.lowering.expand import (
 )
 from fakesnow.lowering.names import (
     alias_in_join,
+    information_schema_column,
     information_schema_fs,
     upper_case_unquoted_identifiers,
 )
@@ -42,7 +43,6 @@ from fakesnow.lowering.semi_structured import (
 )
 from fakesnow.lowering.temporal import (
     alias_date_trunc_projections,
-    date_trunc_date,
     to_date,
     to_timestamp,
 )
@@ -99,21 +99,28 @@ _PASS2_CORE: DispatchTable = {
     exp.ArrayDistinct: array_list_operation,
     exp.ArraySort: array_list_operation,
     exp.ArrayToString: array_list_operation,
-    exp.DateTrunc: date_trunc_date,
-    exp.TimestampTrunc: date_trunc_date,
     exp.Select: alias_in_join,
 }
 
 
-def lower_ast(expression: Expr, *, current_schema: str | None = None) -> Expr:
+def lower_ast(
+    expression: Expr,
+    *,
+    current_database: str | None = None,
+    current_schema: str | None = None,
+) -> Expr:
     """Lower a parsed Snowflake AST into a DuckDB-executable AST across 3 type-dispatched passes."""
     pass1: DispatchTable = {
         **_PASS1_BASE,
         exp.Table: lambda node: information_schema_fs(node, current_schema=current_schema),
     }
+    pass2: DispatchTable = {
+        **_PASS2_CORE,
+        exp.Column: lambda node: information_schema_column(node, current_database=current_database),
+    }
     expr = _walk_bottom_up(expression, _PASS0_IDENTIFIERS)
     expr = _walk_bottom_up(expr, pass1)
-    return _walk_bottom_up(expr, _PASS2_CORE)
+    return _walk_bottom_up(expr, pass2)
 
 
 __all__ = [
@@ -121,7 +128,6 @@ __all__ = [
     "alter_table_add_multiple_columns",
     "create_clone",
     "create_table_autoincrement",
-    "date_trunc_date",
     "expand_create_table_as",
     "expand_statements",
     "indices_to_json_extract",

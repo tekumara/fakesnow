@@ -1121,6 +1121,13 @@ def test_numeric_aggs_variant_numeric_string(dcur: snowflake.connector.cursor.Di
     assert dcur.fetchone() == {"S_VARIANT": 123.0}
 
 
+def test_numeric_agg_window_with_alias(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("CREATE TABLE t_win_agg (k INT, amount VARCHAR)")
+    dcur.execute("INSERT INTO t_win_agg VALUES (1, '10'), (1, '20')")
+    dcur.execute("SELECT SUM(amount) OVER (PARTITION BY k) AS s FROM t_win_agg")
+    assert dcur.fetchall() == [{"S": 30.0}, {"S": 30.0}]
+
+
 def test_insert_overwrite(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute("CREATE TABLE example (a INT)")
     dcur.execute("INSERT INTO example VALUES (1), (2)")
@@ -1174,6 +1181,129 @@ def test_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor
 def test_cast_binary_length_parameter(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("SELECT CAST(X'68656C6C6F' AS BINARY(18)), CAST(X'00010203' AS VARBINARY(16))")
     assert cur.fetchall() == [(b"hello", b"\x00\x01\x02\x03")]
+
+
+@pytest.mark.parametrize(
+    "col_def",
+    [
+        "ts timestamp_ntz(0) default timestamp '2024-01-01 00:00:05.9'",
+        "ts timestamp_ntz(0) default cast('2024-01-01 00:00:05.9' as timestamp_ntz(0))",
+        "ts timestamp_ntz(0) default (cast('2024-01-01 00:00:05.9' as timestamp_ntz(0)))",
+        "d date default dateadd('day', 1, date '2024-01-01')",
+        "tm time(3) default time '01:02:03.999999'",
+        "ts timestamp_ntz default current_timestamp()",
+    ],
+)
+def test_alter_add_column_rejects_non_literal_default(
+    cur: snowflake.connector.cursor.SnowflakeCursor, col_def: str
+) -> None:
+    cur.execute("create table t_def_alt (id int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute(f"alter table t_def_alt add column {col_def}")
+    assert exc.value.errno == 2263
+    assert exc.value.sqlstate == "22000"
+
+
+def test_alter_add_column_dollar_quoted_default(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_def_raw (id int)")
+    cur.execute("alter table t_def_raw add column s varchar default $$pending$$")
+    cur.execute("insert into t_def_raw (id) values (1)")
+    assert cur.execute("select id, s from t_def_raw").fetchall() == [(1, "pending")]
+
+
+def test_alter_add_multiple_columns_rejects_invalid_default_atomically(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("create table t_alt_atom (id int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute("alter table t_alt_atom add column a int, ts timestamp_ntz default current_timestamp()")
+    assert exc.value.errno == 2263
+    assert [r[0] for r in cur.execute("describe table t_alt_atom").fetchall()] == ["ID"]
+
+
+def test_typed_ctas_qualified_star_validates_width(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_ctas_qstar_src (a int, b int)")
+    cur.execute("insert into t_ctas_qstar_src values (1, 2)")
+    cur.execute("create table t_ctas_qstar_ok (x int, y int) as select s.* from t_ctas_qstar_src s")
+    assert cur.execute("select x, y from t_ctas_qstar_ok").fetchall() == [(1, 2)]
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_info:
+        cur.execute("create table t_ctas_qstar_bad (a int) as select s.* from t_ctas_qstar_src s")
+    assert exc_info.value.errno == 2026
+
+
+def test_typed_ctas_union_qualified_star_validates_width(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_u_src (a int, b int)")
+    cur.execute("insert into t_u_src values (2, 20), (1, 10)")
+    cur.execute(
+        "create table t_u_ok (x varchar, y varchar) as "
+        "(select s.* from t_u_src s union all select s.* from t_u_src s) order by 1 limit 1"
+    )
+    assert cur.execute("select x, y from t_u_ok").fetchall() == [("1", "10")]
+
+    for query in (
+        "create table t_u_bad (x int) as select s.* from t_u_src s union all select s.* from t_u_src s",
+        "create table t_u_bad (x int) as (select s.* from t_u_src s union all select s.* from t_u_src s)",
+    ):
+        with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+            cur.execute(query)
+        assert exc.value.errno == 2026
+
+
+def test_ctas_untyped_column_list(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_untyped_u (x) as select 1 union all select 2")
+    assert cur.execute("select x from t_untyped_u order by x").fetchall() == [(1,), (2,)]
+
+
+def test_typed_ctas_union_by_name_validates_width(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_ubn_ok (x int, y int) as select 1 as a union all by name select 2 as b")
+    assert cur.execute("select x, y from t_ubn_ok order by x nulls last").fetchall() == [(1, None), (None, 2)]
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        cur.execute("create table t_ubn_bad (x int) as select 1 as a union all by name select 2 as b")
+    assert exc.value.errno == 2026
+
+
+def test_join_on_rhs_prefers_source_column(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute("select 0 as k from (select 1 as k) l join (select 1 as key) r on r.key = k").fetchall() == [
+        (0,)
+    ]
+
+
+def test_join_on_unary_not_alias_parenthesized(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    assert cur.execute(
+        "select not l.a as f from (select true as a union all select null) l join (select 1 as x) r on f is null"
+    ).fetchall() == [(None,)]
+
+
+def test_left_right_substring_number_column_args(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t (s varchar, n number(38, 0))")
+    cur.execute("insert into t values ('abcdef', 2)")
+    cur.execute("select left(s, n), right(s, n), substring(s, n, n), substr(s, n) from t")
+    assert cur.fetchall() == [("ab", "ef", "bc", "bcdef")]
+
+
+def test_left_right_substring_round_fractional_args(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute(
+        "select left('abcdef', 2.5), left('abcdef', 2.5::float), right('abcdef', 2.4), substring('abcdef', 2.5, 2.5)"
+    )
+    assert cur.fetchall() == [("abc", "abc", "ef", "cde")]
+
+
+def test_bitwise_functions_number_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t (a number(38, 0), b number(38, 0))")
+    cur.execute("insert into t values (5, 3)")
+    cur.execute("select bitand(a, b), bitor(a, b), bitxor(a, b), bitnot(a) from t")
+    assert cur.fetchall() == [(1, 7, 6, -6)]
+
+
+def test_bitand_rounds_fractional_arg(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select bitand(5.5, 3)")
+    assert cur.fetchall() == [(2,)]
+
+
+def test_bitnot_binary(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select bitnot(x'F0'::binary)")
+    assert cur.fetchall() == [(b"\x0f",)]
 
 
 def test_like_non_text_columns(cur: snowflake.connector.cursor.SnowflakeCursor):

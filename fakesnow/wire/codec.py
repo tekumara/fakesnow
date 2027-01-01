@@ -8,7 +8,7 @@ import json
 import math
 from collections.abc import Iterable, Sequence
 from datetime import date, time, timezone
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 from typing import Any, TypedDict, cast
 
 import pyarrow as pa
@@ -16,10 +16,9 @@ import pyarrow.compute as pc
 from snowflake.connector.constants import FIELD_ID_TO_NAME
 from snowflake.connector.cursor import ResultMetadata
 
-from fakesnow.types import Column, TypeKind
+from fakesnow.types import DEFAULT_TIME_SCALE, TEMPORAL_KINDS, UNITS_PER_SECOND, Column, TypeKind
 
 _TYPE_CODE_BY_NAME = {name.lower(): code for code, name in FIELD_ID_TO_NAME.items()}
-_UNITS_PER_SECOND = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
 
 
 class ColumnInfo(TypedDict):
@@ -104,7 +103,7 @@ def to_sf_schema(schema: pa.Schema, columns: Sequence[Column]) -> pa.Schema:
         return field.with_metadata(
             {
                 "logicalType": col.type.kind.value.upper(),
-                "precision": str(col.type.precision or 38),
+                "precision": str(38 if col.type.precision is None else col.type.precision),
                 "scale": str(col.type.scale or 0),
                 "charLength": str(col.type.length or 0),
             }
@@ -126,12 +125,19 @@ def to_sf_arrow(table: pa.Table, columns: Sequence[Column]) -> pa.Table:
 
     def to_sf_col(arrow_col: pa.ChunkedArray, col: Column) -> pa.Array | pa.ChunkedArray:
         if pa.types.is_timestamp(arrow_col.type):
-            return timestamp_to_sf_struct(arrow_col, include_tz=col.type.kind == TypeKind.TIMESTAMP_TZ)
+            return timestamp_to_sf_struct(
+                arrow_col,
+                include_tz=col.type.kind == TypeKind.TIMESTAMP_TZ,
+                scale=col.type.scale,
+            )
         if pa.types.is_time(arrow_col.type):
             assert isinstance(arrow_col.type, (pa.Time32Type, pa.Time64Type))
-            factor = 1_000_000_000 // _UNITS_PER_SECOND[arrow_col.type.unit]
+            src = UNITS_PER_SECOND[arrow_col.type.unit]
+            dst = 10 ** (DEFAULT_TIME_SCALE if col.type.scale is None else col.type.scale)
             as_int64 = arrow_col.cast(pa.int64())
-            return as_int64 if factor == 1 else cast(pa.ChunkedArray, pc.multiply(as_int64, factor))
+            if dst > src:
+                return cast(pa.ChunkedArray, pc.multiply(as_int64, dst // src))
+            return cast(pa.ChunkedArray, pc.divide(as_int64, src // dst)) if dst < src else as_int64
         if pa.types.is_null(arrow_col.type):
             return arrow_col.cast(pa.string())
         return arrow_col
@@ -141,7 +147,12 @@ def to_sf_arrow(table: pa.Table, columns: Sequence[Column]) -> pa.Table:
     return pa.Table.from_arrays(arrays, schema=to_sf_schema(schema, columns))
 
 
-def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray, *, include_tz: bool) -> pa.Array:
+def timestamp_to_sf_struct(
+    ts: pa.Array | pa.ChunkedArray,
+    *,
+    include_tz: bool,
+    scale: int | None = None,
+) -> pa.Array:
     """Convert a PyArrow timestamp array to Snowflake's {epoch, fraction[, timezone]} struct."""
     if isinstance(ts, pa.ChunkedArray):
         ts = ts.combine_chunks()
@@ -149,16 +160,19 @@ def timestamp_to_sf_struct(ts: pa.Array | pa.ChunkedArray, *, include_tz: bool) 
     if not isinstance(ts.type, pa.TimestampType):
         raise ValueError(f"Expected TimestampArray, got {type(ts)}")
 
-    units_per_second = _UNITS_PER_SECOND[ts.type.unit]
+    units_per_second = UNITS_PER_SECOND[ts.type.unit]
 
     # Round down to seconds (towards -infinity so pre-1970 fractions remain non-negative).
     tsa_floored = cast(pa.Array, pc.floor_temporal(ts, unit="second"))
     floored_int = tsa_floored.cast(pa.int64())
     epoch = pc.divide(floored_int, units_per_second)
 
-    # Calculate fractional part as exact nanoseconds.
+    # Calculate fractional part as exact nanoseconds, floored to declared column scale.
     rem = cast(pa.Array, pc.subtract(ts.cast(pa.int64()), floored_int))
     fraction = cast(pa.Array, pc.multiply(rem, 1_000_000_000 // units_per_second)).cast(pa.int32())
+    if scale is not None and 0 <= scale < DEFAULT_TIME_SCALE:
+        step = 10 ** (DEFAULT_TIME_SCALE - scale)
+        fraction = cast(pa.Array, pc.multiply(pc.divide(fraction, step), step)).cast(pa.int32())
     mask = ts.is_null()
 
     arrays: list[Any] = [epoch, fraction]
@@ -197,10 +211,11 @@ def to_json_rows(
                 row.append(value.hex().upper())
             elif kind == TypeKind.DATE:
                 row.append(str((value - date(1970, 1, 1)).days))
-            elif kind in {TypeKind.TIME, TypeKind.TIMESTAMP_NTZ, TypeKind.TIMESTAMP_LTZ, TypeKind.TIMESTAMP_TZ}:
+            elif kind in TEMPORAL_KINDS:
                 scalar: Any = arrow_col[index]
-                seconds = Decimal(scalar.value) / _UNITS_PER_SECOND[scalar.type.unit]
-                formatted = f"{seconds:.9f}"
+                scale = DEFAULT_TIME_SCALE if col.type.scale is None else col.type.scale
+                seconds = Decimal(scalar.value) / UNITS_PER_SECOND[scalar.type.unit]
+                formatted = format(seconds.quantize(Decimal(10) ** -scale, rounding=ROUND_FLOOR), "f")
                 row.append(f"{formatted} 1440" if kind == TypeKind.TIMESTAMP_TZ else formatted)
             elif kind in {TypeKind.VARIANT, TypeKind.OBJECT, TypeKind.ARRAY}:
                 row.append(json.dumps(json.loads(value), indent=2, ensure_ascii=False))
