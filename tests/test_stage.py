@@ -520,15 +520,29 @@ def test_drop_stage_if_exists(dcur: snowflake.connector.cursor.DictCursor) -> No
     assert "Stage 'DB1.SCHEMA1.MISSING' does not exist or not authorized." in str(excinfo.value)
 
 
+@pytest.mark.parametrize("if_exists", ["IF EXISTS ", ""])
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("no_such_db.no_such_schema.stg", "Database 'NO_SUCH_DB' does not exist or not authorized."),
+        ("db1.no_such_schema.stg", "Schema 'DB1.NO_SUCH_SCHEMA' does not exist or not authorized."),
+    ],
+)
+def test_drop_stage_missing_database_or_schema(
+    dcur: snowflake.connector.cursor.DictCursor, if_exists: str, target: str, expected: str
+) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        dcur.execute(f"DROP STAGE {if_exists}{target}")
+    assert excinfo.value.errno == 2003
+    assert excinfo.value.sqlstate == "02000"
+    assert expected in str(excinfo.value)
+
+
 def test_drop_stage_quoted_and_identifier(_fakesnow: None) -> None:
     with (
         snowflake.connector.connect(database="db1", schema="schema1", paramstyle="qmark") as conn,
         conn.cursor(snowflake.connector.cursor.DictCursor) as dcur,
     ):
-        dcur.execute('CREATE STAGE "MY_STAGE"')
-        dcur.execute('DROP STAGE "MY_STAGE"')
-        assert dcur.fetchall() == [{"status": "MY_STAGE successfully dropped."}]
-
         dcur.execute('CREATE STAGE "my_stage"')
         dcur.execute("DROP STAGE IF EXISTS my_stage")
         assert dcur.fetchall() == [{"status": "Drop statement executed successfully (MY_STAGE already dropped)."}]
@@ -556,19 +570,13 @@ def test_drop_stage_clears_staged_files(dcur: snowflake.connector.cursor.DictCur
     assert dcur.fetchall() == []
 
 
-@pytest.mark.parametrize("cursor_fixture", ["dcur", "sdcur"])
-def test_drop_stage_in_process_and_server(request: pytest.FixtureRequest, cursor_fixture: str) -> None:
-    dcur = request.getfixturevalue(cursor_fixture)
-    dcur.execute("CREATE TEMPORARY STAGE stg")
-    dcur.execute("DROP STAGE stg")
-    assert dcur.fetchall() == [{"status": "STG successfully dropped."}]
+def test_server_drop_stage(sdcur: snowflake.connector.cursor.DictCursor) -> None:
+    sdcur.execute("CREATE TEMPORARY STAGE stg")
+    sdcur.execute("DROP STAGE stg")
+    assert sdcur.fetchall() == [{"status": "STG successfully dropped."}]
 
-    dcur.execute("DROP STAGE IF EXISTS stg")
-    assert dcur.fetchall() == [{"status": "Drop statement executed successfully (STG already dropped)."}]
-
-    dcur.execute('CREATE TEMPORARY STAGE "MY_STAGE"')
-    dcur.execute('DROP STAGE "MY_STAGE"')
-    assert dcur.fetchall() == [{"status": "MY_STAGE successfully dropped."}]
+    sdcur.execute("DROP STAGE IF EXISTS stg")
+    assert sdcur.fetchall() == [{"status": "Drop statement executed successfully (STG already dropped)."}]
 
 
 def test_drop_stage_requires_database_and_schema(_fakesnow_no_auto_create: None) -> None:

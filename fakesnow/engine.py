@@ -583,13 +583,13 @@ class Session:
                 return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 
             case DropStagePlan():
-                self._commit_if_active()
                 msg = self.catalog.drop_stage(
                     database=plan.database,
                     schema=plan.schema,
                     name=plan.name,
                     if_exists=plan.if_exists,
                     storage=self.storage,
+                    commit_tx=self._commit_if_active,
                 )
                 return self._cache(QueryResult.status(msg, statement_type=StatementType.DDL))
 

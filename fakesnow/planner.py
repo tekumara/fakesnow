@@ -554,16 +554,6 @@ def _plan_create_stage(
     )
 
 
-def _plan_drop_stage(expression: exp.Drop, current_database: str | None, current_schema: str | None) -> DropStagePlan:
-    catalog, schema, stage_name = _resolve_object_target(expression, current_database, current_schema, "stage")
-    return DropStagePlan(
-        database=catalog,
-        schema=schema,
-        name=stage_name,
-        if_exists=bool(expression.args.get("exists")),
-    )
-
-
 def _plan_create_file_format(
     expression: exp.Create, current_database: str | None, current_schema: str | None
 ) -> CreateFileFormatPlan:
@@ -903,7 +893,13 @@ def plan_statement(
             return _plan_create_file_format(expression, current_database, current_schema)
 
     if isinstance(expression, exp.Drop) and str(expression.args.get("kind") or "").upper() == "STAGE":
-        return _plan_drop_stage(expression, current_database, current_schema)
+        catalog, schema, stage_name = _resolve_object_target(expression, current_database, current_schema, "stage")
+        return DropStagePlan(
+            database=catalog,
+            schema=schema,
+            name=stage_name,
+            if_exists=bool(expression.args.get("exists")),
+        )
 
     if (
         isinstance(expression, exp.Command)
