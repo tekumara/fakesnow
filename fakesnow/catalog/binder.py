@@ -518,14 +518,7 @@ class Catalog(TableMetadataStore):
         ):
             if if_exists:
                 return True, None
-            raise snowflake.connector.errors.ProgrammingError(
-                msg=(
-                    "SQL compilation error:\n"
-                    f"Table '{resolved.database}.{resolved.schema}.{resolved.table}' does not exist or not authorized."
-                ),
-                errno=2003,
-                sqlstate="42S02",
-            )
+            raise _table_not_found_error(resolved)
 
         effects.append(
             partial(self.write_table_comment, resolved, comment, touch_last_altered=isinstance(resolved, TempTable))
@@ -778,6 +771,12 @@ class Catalog(TableMetadataStore):
                 and (m := re.fullmatch(r"\s*UNIQUE\s*\((.+)\)\s*", str(action.expression), re.IGNORECASE))
             ):
                 columns = tuple(_column_name(exp.parse_identifier(c.strip(), "snowflake")) for c in m[1].split(","))
+                if isinstance(target, PermanentTable) and not self.permanent_relation_exists(
+                    target.database, target.schema, target.table
+                ):
+                    if expression.args.get("exists"):
+                        continue
+                    raise _table_not_found_error(target)
                 constraint = next((c for c in self.unique_constraints(target) if c.columns == columns), None)
                 if constraint is None:
                     # Snowflake's message, verbatim
@@ -1205,6 +1204,17 @@ def _make_column_not_null(column: exp.ColumnDef) -> None:
     if not any(isinstance(c.args.get("kind"), exp.NotNullColumnConstraint) for c in kept):
         kept.append(exp.ColumnConstraint(kind=exp.NotNullColumnConstraint()))
     column.set("constraints", kept)
+
+
+def _table_not_found_error(target: PermanentTable) -> snowflake.connector.errors.ProgrammingError:
+    return snowflake.connector.errors.ProgrammingError(
+        msg=(
+            "SQL compilation error:\n"
+            f"Table '{target.database}.{target.schema}.{target.table}' does not exist or not authorized."
+        ),
+        errno=2003,
+        sqlstate="42S02",
+    )
 
 
 def _column_name(node: Expr | None) -> str | None:

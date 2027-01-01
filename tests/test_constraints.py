@@ -283,3 +283,14 @@ def test_hybrid_add_unique_with_duplicates_raises_programming_error(dcur: snowfl
 
     dcur.execute("show indexes in table example")
     assert [row["name"] for row in dcur.fetchall()] == ["SYS_INDEX_EXAMPLE_PRIMARY"]
+
+
+def test_drop_unique_if_exists_on_missing_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("alter table if exists missing drop unique (code)")
+    assert cur.fetchall() == [("Statement executed successfully.",)]
+
+
+def test_drop_unique_on_missing_table(cur: snowflake.connector.cursor.SnowflakeCursor):
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("alter table missing drop unique (code)")
+    assert excinfo.value.errno == 2003
