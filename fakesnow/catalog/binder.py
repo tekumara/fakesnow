@@ -471,14 +471,17 @@ class Catalog(TableMetadataStore):
             replaced_temp = existing
         else:
             resolved = PermanentTable(database=db, schema=schema, table=table_name)
-            if if_not_exists and self.permanent_relation_exists(db, schema, table_name):
-                # DuckDB treats CREATE TABLE/VIEW IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
-                table_already_exists = (
-                    kind == "TABLE"
-                    and not expression.args.get("replace")
-                    and self.permanent_table_exists_exact(db, schema, table_name)
-                )
-                return resolved, None, table_already_exists
+            existing_kind = self.permanent_relation_kind(db, schema, table_name)
+            if existing_kind is not None:
+                if existing_kind != kind:
+                    raise snowflake.connector.errors.ProgrammingError(
+                        msg=f"SQL compilation error:\nObject '{table_name}' already exists as {existing_kind}",
+                        errno=1998,
+                        sqlstate="42710",
+                    )
+                if if_not_exists:
+                    # DuckDB treats CREATE TABLE/VIEW IF NOT EXISTS <existing> as a no-op; preserve existing metadata.
+                    return resolved, None, kind == "TABLE"
 
         # Capture LIKE source before rewriting references so we can propagate VARCHAR(N) lengths and TZ types.
         like_source = (
