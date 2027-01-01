@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -765,12 +764,8 @@ class Catalog(TableMetadataStore):
                     effects.append(partial(self.write_constraints, target, constraints))
                 if not hybrid or (len(uniques) == len(constraints) and not foreign_key):
                     continue
-            elif (
-                isinstance(action, exp.Command)
-                and str(action.this).upper() == "DROP"
-                and (m := re.fullmatch(r"\s*UNIQUE\s*\((.+)\)\s*", str(action.expression), re.IGNORECASE))
-            ):
-                columns = tuple(_column_name(exp.parse_identifier(c.strip(), "snowflake")) for c in m[1].split(","))
+            elif isinstance(action, exp.Drop) and str(action.args.get("kind") or "").upper() == "UNIQUE":
+                columns = tuple(ident_logical(c) for c in action.expressions)
                 if isinstance(target, PermanentTable) and not self.permanent_relation_exists(
                     target.database, target.schema, target.table
                 ):

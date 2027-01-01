@@ -274,12 +274,44 @@ def test_hybrid_unique_index_names_do_not_collide_across_tables(cur: snowflake.c
     assert excinfo.value.errno == 200006
 
 
-def test_hybrid_add_unique_with_duplicates_raises_programming_error(dcur: snowflake.connector.cursor.DictCursor):
-    dcur.execute("create hybrid table example (id int primary key, code varchar)")
-    dcur.execute("insert into example values (1, 'a'), (2, 'a')")
+def test_drop_unique_with_comma_quoted_column_and_multiline(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute(
+        'create hybrid table example (id int primary key, "last,first" varchar, b varchar, unique ("last,first", b))'
+    )
 
-    with pytest.raises(snowflake.connector.errors.ProgrammingError):
-        dcur.execute("alter table example add constraint u_code unique (code)")
+    dcur.execute('alter table example drop unique (\n  "last,first",\n  b\n)')
+
+    dcur.execute("show indexes in table example")
+    assert [row["name"] for row in dcur.fetchall()] == ["SYS_INDEX_EXAMPLE_PRIMARY"]
+
+
+def test_drop_unique_on_keyword_column(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create hybrid table example (id int primary key, top varchar unique)")
+
+    dcur.execute("alter table example drop unique (top)")
+
+    dcur.execute("show indexes in table example")
+    assert [row["name"] for row in dcur.fetchall()] == ["SYS_INDEX_EXAMPLE_PRIMARY"]
+
+
+@pytest.mark.parametrize("columns", ["code from other_table", "code,,region"])
+def test_drop_unique_rejects_malformed_column_list(cur: snowflake.connector.cursor.SnowflakeCursor, columns: str):
+    cur.execute("create hybrid table example (id int primary key, code varchar, region varchar, unique (code, region))")
+    cur.execute("insert into example values (1, 'a', 'nz')")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute(f"alter table example drop unique ({columns})")
+    assert excinfo.value.errno == 1003
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("insert into example values (2, 'a', 'nz')")
+    assert excinfo.value.errno == 200006
+
+
+def test_drop_unique_on_column_named_with_clustering(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create hybrid table example (id int primary key, clustering_code varchar unique)")
+
+    dcur.execute("alter table example drop unique (clustering_code)")
 
     dcur.execute("show indexes in table example")
     assert [row["name"] for row in dcur.fetchall()] == ["SYS_INDEX_EXAMPLE_PRIMARY"]
@@ -294,3 +326,14 @@ def test_drop_unique_on_missing_table(cur: snowflake.connector.cursor.SnowflakeC
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("alter table missing drop unique (code)")
     assert excinfo.value.errno == 2003
+
+
+def test_hybrid_add_unique_with_duplicates_raises_programming_error(dcur: snowflake.connector.cursor.DictCursor):
+    dcur.execute("create hybrid table example (id int primary key, code varchar)")
+    dcur.execute("insert into example values (1, 'a'), (2, 'a')")
+
+    with pytest.raises(snowflake.connector.errors.ProgrammingError):
+        dcur.execute("alter table example add constraint u_code unique (code)")
+
+    dcur.execute("show indexes in table example")
+    assert [row["name"] for row in dcur.fetchall()] == ["SYS_INDEX_EXAMPLE_PRIMARY"]
