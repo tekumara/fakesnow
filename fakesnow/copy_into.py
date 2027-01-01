@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import datetime
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from glob import escape as glob_escape
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -13,7 +13,7 @@ from duckdb import DuckDBPyConnection
 from sqlglot import Expr, exp
 
 import fakesnow.backend as backend
-from fakesnow.backend import raw_identifier
+from fakesnow.backend import ident_logical, raw_identifier
 from fakesnow.catalog import CSV_DEFAULT_OPTIONS, LoadHistoryRecord
 from fakesnow.dialect import FakesnowDuckDB, parse_options
 from fakesnow.params import ParamBinder, Params
@@ -86,8 +86,12 @@ def copy_into(
     ]
     urls_to_load = [url for url, _, skip in entries if not skip]
 
+    is_subquery = isinstance(expr.args["files"][0], exp.Subquery)
+    if is_subquery and isinstance(cparams.file_format, ReadCSV):
+        cparams = replace(cparams, file_format=replace(cparams.file_format, all_varchar=True))
+
     parquet_info = None
-    if isinstance(cparams.file_format, ReadParquet) and not isinstance(expr.args["files"][0], exp.Subquery):
+    if isinstance(cparams.file_format, ReadParquet) and not is_subquery:
         columns = catalog.table_columns(target)
         if cparams.match_by_column_name != MatchByColumnName.NONE:
             target_cols: list[str] | None = [col[0] for col in columns]
@@ -370,11 +374,17 @@ def _inserts(
     target = expr.this
     from_ = expr.args["files"][0]
 
+    subquery_exprs: list[Expr] | None = None
+    if isinstance(from_, exp.Subquery):
+        select = from_.this
+        assert isinstance(select, exp.Select), f"{select.__class__} is not a Select"
+        alias_node = select.args["from_"].this.args.get("alias")
+        stage_alias = ident_logical(alias_node.this) if isinstance(alias_node, exp.TableAlias) else None
+        subquery_exprs = _strip_json_extract(select, params.file_format, stage_alias).expressions
+
     def _select_exprs(url: str) -> list[Expr]:
-        if isinstance(from_, exp.Subquery):
-            select = from_.this
-            assert isinstance(select, exp.Select), f"{select.__class__} is not a Select"
-            return _strip_json_extract(select).expressions
+        if subquery_exprs is not None:
+            return subquery_exprs
 
         if parquet_info is not None:
             parquet_cols = parquet_info.parquet_columns[url]
@@ -401,9 +411,7 @@ def _inserts(
             ]
             return [exp.Anonymous(this="json_object", expressions=json_args)]
 
-        return [exp.Column(this=exp.Identifier(this=f"column{i}")) for i in range(len(target.expressions))] or [
-            exp.Column(this=exp.Star())
-        ]
+        return [exp.Var(this=f"#{i + 1}") for i in range(len(target.expressions))] or [exp.Column(this=exp.Star())]
 
     return [
         exp.Insert(
@@ -437,15 +445,29 @@ class ParquetLoadInfo:
     target_columns: list[str] | None = None  # set when MATCH_BY_COLUMN_NAME is active
 
 
-def _strip_json_extract(expr: exp.Select) -> exp.Select:
-    """
-    Strip $1 prefix from SELECT statement columns.
-    """
-    dollar1 = exp.Parameter(this=exp.Literal(this="1", is_string=False))
-
-    for p in expr.find_all(exp.Parameter):
-        if p == dollar1 and p.parent and (key := p.parent.expression.find(exp.JSONPathKey)):
-            p.parent.replace(raw_identifier(key.this))
+def _strip_json_extract(expr: exp.Select, file_format: FileTypeHandler, stage_alias: str | None = None) -> exp.Select:
+    """Rewrite stage column references ($1, $2, ...) for DuckDB file readers."""
+    for p in list(expr.find_all(exp.Parameter)):
+        if not (isinstance(p.this, exp.Literal) and p.this.is_int):
+            continue
+        pos = int(p.this.this)
+        if pos < 1:
+            continue
+        owner = p
+        if isinstance(p.parent, exp.Column) and p.parent.table:
+            if stage_alias is None or ident_logical(p.parent.args.get("table")) != stage_alias:
+                continue
+            owner = p.parent
+        if (
+            pos == 1
+            and isinstance(owner.parent, (exp.JSONExtract, exp.JSONExtractScalar))
+            and owner.arg_key == "this"
+            and owner.parent.expression is not None
+            and (key := owner.parent.expression.find(exp.JSONPathKey))
+        ):
+            owner.parent.replace(raw_identifier(key.this))
+        elif isinstance(file_format, ReadCSV):
+            owner.replace(exp.Var(this=f"#{pos}"))
 
     return expr
 
@@ -539,6 +561,7 @@ class ReadCSV(FileTypeHandler):
         default_factory=lambda: ["", "\\N"]  # combines Snowflake's defaults of EMPTY_FIELD_AS_NULL=TRUE + NULL_IF='\N'
     )
     compression: str | None = None  # when unspecified, DuckDB auto-detects based on file extension
+    all_varchar: bool = False
 
     def read_expression(self, url: str, *, is_internal: bool = False) -> Expr:
         # don't parse header and use as column names, keep them as column0, column1, etc
@@ -558,6 +581,9 @@ class ReadCSV(FileTypeHandler):
 
         if self.compression:
             args.append(self.make_eq("compression", self.compression))
+
+        if self.all_varchar:
+            args.append(self.make_eq("all_varchar", True))
 
         return exp.func("read_csv", self.file_literal(url, is_internal=is_internal), *args)
 
