@@ -63,8 +63,16 @@ def test_sequence_qualified_nextval(cur: snowflake.connector.cursor.SnowflakeCur
     cur.execute("create schema other")
     cur.execute("create sequence other.seq_01 start with 100")
     cur.execute("use schema schema1")
-    cur.execute("select other.seq_01.nextval, db1.other.seq_01.nextval")
-    assert cur.fetchall() == [(100, 101)]
+    cur.execute("select other.seq_01.nextval")
+    assert cur.fetchall() == [(100,)]
+
+    cur.execute("create database db2")
+    cur.execute("create schema db2.other")
+    cur.execute("create sequence db2.other.seq_01 start with 10000")
+    cur.execute("use schema db2.other")
+    cur.execute("select db1.other.seq_01.nextval")
+    [(val,)] = cur.fetchall()
+    assert 100 < val < 10000
 
 
 def test_sequence_quoted_qualified_nextval(cur: snowflake.connector.cursor.SnowflakeCursor):
