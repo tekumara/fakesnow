@@ -1304,3 +1304,20 @@ def test_bitand_rounds_fractional_arg(cur: snowflake.connector.cursor.SnowflakeC
 def test_bitnot_binary(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select bitnot(x'F0'::binary)")
     assert cur.fetchall() == [(b"\x0f",)]
+
+
+def test_like_non_text_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t (n number(38, 0), b boolean, d date)")
+    cur.execute("insert into t values (12, true, '2020-01-01')")
+    cur.execute("select n like '1%', n ilike '%2', b like 'tr%', d like '2020%', '12' like n from t")
+    assert cur.fetchall() == [(True, True, True, True, True)]
+
+
+def test_like_escape_non_text(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select 12 like '^1%' escape '^', 12 ilike '^1%' escape '^'")
+    assert cur.fetchall() == [(True, True)]
+
+
+def test_like_any_all_non_text(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select 12 like any ('3%', '1%'), 12 like all ('1%', '%2')")
+    assert cur.fetchall() == [(True, True)]

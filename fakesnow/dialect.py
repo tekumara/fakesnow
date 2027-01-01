@@ -448,6 +448,15 @@ class FakesnowDuckDB(DuckDB):
                 expression.set("quantile", exp.cast(expression.args["quantile"], real))
             return super().approxquantile_sql(expression)
 
+        def _like_sql(self, expression: exp.Like | exp.ILike, escape: exp.Escape | None = None) -> str:
+            if not isinstance(expression.expression, (exp.Any, exp.All)):
+                expression = expression.copy()
+                for key in ("this", "expression"):
+                    operand = expression.args[key]
+                    if not operand.is_string:
+                        expression.set(key, exp.cast(operand, exp.DataType.Type.VARCHAR))
+            return super()._like_sql(expression, escape=escape)
+
         def split_sql(self, expression: exp.Split) -> str:
             return f"TO_JSON({super().split_sql(expression)})"
 
