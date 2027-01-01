@@ -15,7 +15,7 @@ import snowflake.connector.errors
 from duckdb import DuckDBPyConnection
 from sqlglot import exp
 
-from fakesnow.backend import decode_ident, encode_ident, ident_logical, sql_decode
+from fakesnow.backend import decode_ident, encode_ident, ident_logical, sql_decode, translate_errors
 from fakesnow.catalog.views import column_catalog_projection_sql, global_columns_ext_view_sql, tables_projection_sql
 from fakesnow.dialect import FakesnowDuckDB
 from fakesnow.storage import StageStorage, is_table_stage
@@ -226,6 +226,11 @@ class PermanentTable:
             db=exp.Identifier(this=self.schema, quoted=True),
             this=exp.Identifier(this=self.table, quoted=True),
         ).sql(dialect=FakesnowDuckDB)
+
+
+def _unique_index_ident(target: PermanentTable, constraint: DeclaredConstraint) -> exp.Identifier:
+    # DuckDB index names are unique per schema, so length-prefix the table name to avoid A_B+C / A+B_C collisions
+    return exp.Identifier(this=f"_fs_{len(target.table)}_{target.table}_{constraint.name}", quoted=True)
 
 
 def _enc_key(database: str, schema: str, table: str) -> tuple[str, str, str]:
@@ -658,6 +663,37 @@ class TableMetadataStore:
             f"VALUES ({placeholders})",
             [(*key_params, c.constraint_type, [encode_ident(col) for col in c.columns], c.name) for c in constraints],
         )
+
+    def unique_constraints(self, target: ResolvedTable) -> list[DeclaredConstraint]:
+        table_sql, where_sql, key_params = self._constraint_target(target)
+        rows = self._duck_conn.execute(
+            f"SELECT constraint_column_names, constraint_name FROM {table_sql} "
+            f"WHERE {where_sql} AND constraint_type = 'UNIQUE' ORDER BY rowid",
+            key_params,
+        ).fetchall()
+        return [DeclaredConstraint("UNIQUE", tuple(decode_ident(c) for c in cols), name) for cols, name in rows]
+
+    def delete_constraint(self, target: ResolvedTable, constraint: DeclaredConstraint) -> None:
+        table_sql, where_sql, key_params = self._constraint_target(target)
+        self._duck_conn.execute(
+            f"DELETE FROM {table_sql} WHERE {where_sql} AND constraint_type = ? AND constraint_column_names = ?",
+            [*key_params, constraint.constraint_type, [encode_ident(c) for c in constraint.columns]],
+        )
+
+    def create_unique_index(self, target: PermanentTable, constraint: DeclaredConstraint) -> None:
+        """Enforce a hybrid table's unique key with a DuckDB unique index, which unlike a constraint can be dropped."""
+        index = _unique_index_ident(target, constraint).sql(dialect=FakesnowDuckDB)
+        columns = ", ".join(exp.Identifier(this=c, quoted=True).sql(dialect=FakesnowDuckDB) for c in constraint.columns)
+        with translate_errors():
+            self._duck_conn.execute(f"CREATE UNIQUE INDEX {index} ON {target.duckdb_table_sql()} ({columns})")
+
+    def drop_unique_index(self, target: PermanentTable, constraint: DeclaredConstraint) -> None:
+        index = exp.Table(
+            catalog=exp.Identifier(this=target.database, quoted=True),
+            db=exp.Identifier(this=target.schema, quoted=True),
+            this=_unique_index_ident(target, constraint),
+        )
+        self._duck_conn.execute(f"DROP INDEX {index.sql(dialect=FakesnowDuckDB)}")
 
     def has_enforced_constraints(self, target: ResolvedTable) -> bool:
         """Whether duckdb holds constraints for this table, which only hybrid tables have.

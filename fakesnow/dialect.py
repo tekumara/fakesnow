@@ -98,6 +98,32 @@ class _Snowflake(Snowflake):
             TokenType.DCOLON: _dcolon_cast,
         }
 
+        _DROP_UNIQUE_ID_TOKENS: ClassVar[frozenset[TokenType]] = frozenset(
+            ID_VAR_TOKENS - {TokenType.TRUE, TokenType.FALSE, TokenType.NULL}
+        )
+
+        def _parse_alter_drop_action(self) -> Expr | None:
+            # SQLGlot falls back to exp.Command for Snowflake's DROP UNIQUE (<col>, ...).
+            # Emit exp.Drop(kind="UNIQUE", expressions=[exp.Identifier, ...]) directly.
+            if self._match_pair(TokenType.DROP, TokenType.UNIQUE):
+                if not self._match(TokenType.L_PAREN):
+                    self.raise_error("Expecting (")
+                cols: list[Expr] = []
+                while True:
+                    col = self._parse_identifier()
+                    if col is None and self._curr and self._match_set(self._DROP_UNIQUE_ID_TOKENS):
+                        col = self._identifier_expression(quoted=False)
+                    if isinstance(col, exp.Identifier) and col.name:
+                        cols.append(col)
+                    else:
+                        self.raise_error("Expecting column name")
+                    if not self._match(TokenType.COMMA):
+                        break
+                if not self._match(TokenType.R_PAREN):
+                    self.raise_error("Expecting )")
+                return self.expression(exp.Drop(kind="UNIQUE", expressions=cols))
+            return super()._parse_alter_drop_action()
+
         def _parse_alter_table_rename(self) -> exp.AlterRename | exp.RenameColumn | None:
             # SQLGlot makes TO optional, which Snowflake requires, so record whether it was there.
             to = self._match_text_seq("TO", advance=False)
