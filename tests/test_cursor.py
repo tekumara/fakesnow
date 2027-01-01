@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from decimal import Decimal
 
@@ -9,6 +10,7 @@ import snowflake.connector
 import snowflake.connector.cursor
 from dirty_equals import IsUUID
 from pandas.testing import assert_frame_equal
+from snowflake.connector.constants import QueryStatus
 
 
 @pytest.fixture
@@ -441,3 +443,103 @@ def test_get_results_from_sfqid_not_found(cur: snowflake.connector.cursor.Snowfl
     ) as exc:
         cur.fetchall()
     assert exc.value.errno == -1
+
+
+def test_fetch_binary_returns_bytearray(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("select to_binary('ab', 'hex'), null::binary, x''")
+    row = cur.fetchone()
+    assert row == (bytearray(b"\xab"), None, bytearray())
+    assert isinstance(row[0], bytearray)
+    assert isinstance(row[2], bytearray)
+
+
+def test_fetch_binary_dict(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("select to_binary('ab', 'hex') as b, null::binary as n")
+    row = dcur.fetchone()
+    assert row == {"B": bytearray(b"\xab"), "N": None}
+    assert isinstance(row["B"], bytearray)
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("select to_binary('ab', 'hex') as a, 1 as a", {"A": 1}),
+        ("select 1 as a, to_binary('ab', 'hex') as a", {"A": bytearray(b"\xab")}),
+    ],
+)
+def test_fetch_binary_dict_duplicate_column_names(
+    dcur: snowflake.connector.cursor.DictCursor, sql: str, expected: dict
+) -> None:
+    dcur.execute(sql)
+    row = dcur.fetchone()
+    assert row == expected
+    assert type(row["A"]) is type(expected["A"])
+
+
+def test_get_result_batches_binary(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("select to_binary('ab', 'hex')")
+    batches = cur.get_result_batches()
+    assert batches
+    rows = [row for batch in batches for row in batch]
+    assert rows == [(bytearray(b"\xab"),)]
+    assert isinstance(rows[0], tuple)
+    assert isinstance(rows[0][0], bytearray)
+
+
+def test_cursor_iter_interleaved_with_fetchone(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("select * from values (1), (2), (3) order by 1")
+    assert cur.fetchone() == (1,)
+    assert next(cur) == (2,)
+    assert list(cur) == [(3,)]
+    assert cur.fetchone() is None
+
+
+def test_cursor_iter_dict(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("select 1 as a")
+    assert list(dcur) == [{"A": 1}]
+
+
+def test_cursor_iter_before_execute(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc:
+        next(cur)
+    assert exc.value.errno == 252009
+
+
+def test_cursor_iter_after_get_results_from_sfqid(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute_async("select 1")
+    sfqid = cur.sfqid
+    assert sfqid
+    cur.execute("select 2")
+    cur.get_results_from_sfqid(sfqid)
+    assert list(cur) == [(1,)]
+
+
+def test_get_query_status_after_execute_async(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with conn.cursor() as cur:
+        cur.execute_async("select 1")
+        sfqid = cur.sfqid
+        assert sfqid
+
+    deadline = time.monotonic() + 10
+    status = conn.get_query_status(sfqid)
+    while conn.is_still_running(status) and time.monotonic() < deadline:
+        time.sleep(0.1)
+        status = conn.get_query_status(sfqid)
+    assert status == QueryStatus.SUCCESS
+    assert not conn.is_still_running(status)
+
+
+def test_get_query_status_unknown_id(conn: snowflake.connector.SnowflakeConnection) -> None:
+    status = conn.get_query_status("00000000-0000-0000-0000-000000000000")
+    assert status == QueryStatus.NO_DATA
+    assert conn.is_still_running(status)
+
+
+def test_get_query_status_invalid_uuid(conn: snowflake.connector.SnowflakeConnection) -> None:
+    with pytest.raises(ValueError, match="Invalid UUID"):
+        conn.get_query_status("not-a-uuid")
+
+
+def test_get_query_status_closed_connection(conn: snowflake.connector.SnowflakeConnection) -> None:
+    conn.close()
+    assert conn.get_query_status("00000000-0000-0000-0000-000000000000") == QueryStatus.DISCONNECTED

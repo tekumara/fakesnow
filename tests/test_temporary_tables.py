@@ -328,6 +328,18 @@ def test_alter_temporary_table_add_column(cur: snowflake.connector.cursor.Snowfl
     ]
 
 
+def test_alter_temporary_table_add_multiple_columns_if_not_exists(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    cur.execute("CREATE TEMP TABLE alter_t (x VARCHAR(10))")
+    cur.execute("ALTER TABLE alter_t ADD COLUMN IF NOT EXISTS x VARCHAR(20), z VARCHAR(30)")
+    cur.execute("DESCRIBE TABLE alter_t")
+    assert [(r[0], r[1]) for r in cur.fetchall()] == [
+        ("X", "VARCHAR(10)"),
+        ("Z", "VARCHAR(30)"),
+    ]
+
+
 def test_create_temporary_table_like_and_clone(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
     cur.execute("CREATE TEMP TABLE base_t (id INT, code VARCHAR(17))")
     cur.execute("INSERT INTO base_t VALUES (1, 'x')")

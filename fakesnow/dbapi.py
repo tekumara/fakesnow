@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import struct
+import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from io import StringIO
 from types import TracebackType
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self
 import pyarrow as pa
 import snowflake.connector
 import snowflake.connector.errors
+from snowflake.connector.constants import QueryStatus
 from snowflake.connector.cursor import DictCursor, ResultMetadata, SnowflakeCursor
 from snowflake.connector.result_batch import ResultBatch
 from snowflake.connector.util_text import split_statements
@@ -112,6 +114,19 @@ class FakeSnowflakeConnection:
         ]
         return cursors if return_cursors else []
 
+    def get_query_status(self, sf_qid: str) -> QueryStatus:
+        try:
+            uuid.UUID(sf_qid)
+        except ValueError as err:
+            raise ValueError(f"Invalid UUID: '{sf_qid}'") from err
+        if self.is_closed():
+            return QueryStatus.DISCONNECTED
+        return QueryStatus.SUCCESS if self.session.get_result(sf_qid) is not None else QueryStatus.NO_DATA
+
+    @staticmethod
+    def is_still_running(status: QueryStatus) -> bool:
+        return snowflake.connector.SnowflakeConnection.is_still_running(status)
+
     def is_closed(self) -> bool:
         return self.session.is_closed()
 
@@ -156,6 +171,16 @@ class FakeSnowflakeCursor:
         traceback: TracebackType | None,
     ) -> None:
         pass
+
+    def __iter__(self) -> Self:
+        return self
+
+    def __next__(self) -> dict | tuple:
+        self._open_result(for_iteration=True)
+        row = self.fetchone()
+        if row is None:
+            raise StopIteration
+        return row
 
     def close(self) -> bool:
         self._result = None
@@ -269,11 +294,11 @@ class FakeSnowflakeCursor:
 
         self._prefetch_hook = prefetch
 
-    def _open_result(self) -> QueryResult:
+    def _open_result(self, *, for_iteration: bool = False) -> QueryResult:
         if self._prefetch_hook is not None:
             self._prefetch_hook()
         if self._result is None:
-            if self._described is not None:
+            if for_iteration or self._described is not None:
                 raise snowflake.connector.errors.ProgrammingError(
                     msg="No results available (not produced by this query)", errno=252009
                 )
@@ -298,7 +323,7 @@ class FakeSnowflakeCursor:
         size = size or self.arraysize
         tslice = self._open_result().table.slice(offset=self._fetch_index, length=size)
         self._fetch_index += size
-        return tslice.to_pylist() if self._use_dict_result else list(_iter_arrow_tuples(tslice))
+        return _arrow_dicts(tslice) if self._use_dict_result else list(_iter_arrow_tuples(tslice))
 
     def get_result_batches(self) -> list[ResultBatch] | None:
         if self._result is None:
@@ -350,7 +375,7 @@ class FakeResultBatch(ResultBatch):
         self, *args: Any, **kwargs: Any
     ) -> Iterator[dict | Exception] | Iterator[tuple | Exception] | Iterator[pa.Table] | Iterator[pd.DataFrame]:
         if self._use_dict_result:
-            return iter(self._batch.to_pylist())
+            return iter(_arrow_dicts(self._batch))
         return _iter_arrow_tuples(self._batch)
 
     @property
@@ -367,8 +392,33 @@ class FakeResultBatch(ResultBatch):
         raise NotImplementedError()
 
 
+def _column_converter(data_type: pa.DataType) -> Callable[[Any], Any] | None:
+    if pa.types.is_binary(data_type):
+        return bytearray
+    if pa.types.is_decimal(data_type) and data_type.scale == 0:
+        return int
+    return None
+
+
+def _column_values(column: pa.ChunkedArray | pa.Array) -> Iterable[Any]:
+    values = column.to_pylist()
+    if convert := _column_converter(column.type):
+        return (convert(value) if value is not None else None for value in values)
+    return values
+
+
 def _iter_arrow_tuples(table: pa.Table | pa.RecordBatch) -> Iterator[tuple]:
-    return zip(*(column.to_pylist() for column in table.columns), strict=True)
+    return zip(*(_column_values(column) for column in table.columns), strict=True)
+
+
+def _arrow_dicts(table: pa.Table | pa.RecordBatch) -> list[dict]:
+    rows = table.to_pylist()
+    for name, field_type in {f.name: f.type for f in table.schema}.items():
+        if convert := _column_converter(field_type):
+            for row in rows:
+                if (value := row[name]) is not None:
+                    row[name] = convert(value)
+    return rows
 
 
 def connect_dbapi(

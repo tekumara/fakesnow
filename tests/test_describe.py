@@ -6,8 +6,6 @@ import snowflake.connector.cursor
 import snowflake.connector.pandas_tools
 from snowflake.connector.cursor import ResultMetadata
 
-from tests.matchers import IsResultMetadata
-
 
 def test_describe(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute(
@@ -40,8 +38,7 @@ def test_describe(cur: snowflake.connector.cursor.SnowflakeCursor):
         ResultMetadata(name='XSMALLINT', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True),
         ResultMetadata(name='XTINYINT', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True),
         ResultMetadata(name='XBYTEINT', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True),
-        # TODO: store actual size, ie: internal_size=20
-        IsResultMetadata(name='XVARCHAR20', type_code=2, precision=None, scale=None, is_nullable=True),
+        ResultMetadata(name='XVARCHAR20', type_code=2, display_size=20, internal_size=20, precision=None, scale=None, is_nullable=True),
         ResultMetadata(name='XVARCHAR', type_code=2, display_size=16777216, internal_size=16777216, precision=None, scale=None, is_nullable=True),
         ResultMetadata(name='XTEXT', type_code=2, display_size=16777216, internal_size=16777216, precision=None, scale=None, is_nullable=True),
         ResultMetadata(name='XTIMESTAMP', type_code=8, display_size=None, internal_size=None, precision=0, scale=9, is_nullable=True),
@@ -174,8 +171,7 @@ def test_describe_table(dcur: snowflake.connector.cursor.DictCursor):
     ]
 
     assert dcur.execute("describe table db1.schema1.derived").fetchall() == [
-        # TODO: preserve varchar size when derived - this should be VARCHAR(20)
-        {"name": "XVARCHAR20", "type": "VARCHAR(16777216)", **common},
+        {"name": "XVARCHAR20", "type": "VARCHAR(20)", **common},
     ]
 
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
@@ -238,9 +234,11 @@ def test_describe_table_temporary_table_keys(dcur: snowflake.connector.cursor.Di
     ]
 
 
-def test_describe_table_temporal_precision(dcur: snowflake.connector.cursor.DictCursor) -> None:
+@pytest.mark.parametrize("kind", ["", "TEMPORARY"], ids=["permanent", "temporary"])
+def test_describe_table_temporal_precision(dcur: snowflake.connector.cursor.DictCursor, kind: str) -> None:
     dcur.execute(
-        "create table t_temporal (t0 time(0), t9 time(9), ts3 timestamp_ntz(3), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6))"
+        f"create {kind} table t_temporal "
+        "(t0 time(0), t9 time(9), ts3 timestamp_ntz(3), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6))"
     )
     dcur.execute("describe table t_temporal")
 
@@ -253,14 +251,125 @@ def test_describe_table_temporal_precision(dcur: snowflake.connector.cursor.Dict
     ]
 
 
-def test_describe_temporary_table_temporal_precision(dcur: snowflake.connector.cursor.DictCursor) -> None:
-    dcur.execute("create temporary table t_temporal_tmp (t0 time(0), ts3 timestamp(3), tz6 timestamp_tz(6))")
-    dcur.execute("describe table t_temporal_tmp")
+def test_describe_ctas_preserves_temporal_scale(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table t_src (t0 time(0), ts3 timestamp_ntz(3), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6))")
+    dcur.execute("create table t_ctas as select * from t_src")
+    dcur.execute("describe table t_ctas")
 
     assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
         ("T0", "TIME(0)"),
         ("TS3", "TIMESTAMP_NTZ(3)"),
+        ("LTZ3", "TIMESTAMP_LTZ(3)"),
         ("TZ6", "TIMESTAMP_TZ(6)"),
+    ]
+
+
+def test_describe_view_preserves_temporal_scale(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table t_vsrc (t0 time(0), ts3 timestamp_ntz(3), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6))")
+    dcur.execute("create view v_outer as select * from t_vsrc")
+    dcur.execute("create view v_chained as select * from v_outer")
+    dcur.execute("describe view v_chained")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("T0", "TIME(0)"),
+        ("TS3", "TIMESTAMP_NTZ(3)"),
+        ("LTZ3", "TIMESTAMP_LTZ(3)"),
+        ("TZ6", "TIMESTAMP_TZ(6)"),
+    ]
+
+
+def test_describe_ctas_expression_temporal_scale(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute(
+        "create table t_expr (ts0 timestamp_ntz(0), ts3 timestamp_ntz(3), "
+        "ts9 timestamp_ntz(9), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6))"
+    )
+    dcur.execute(
+        """
+        create table t_expr_ctas as
+        select
+            coalesce(null, ts3) as c_null_ts3,
+            coalesce(ts0, ts3) as c_ts0_ts3,
+            coalesce(ts9, ts3) as c_ts9_ts3,
+            coalesce(ltz3, tz6) as c_ltz3_tz6,
+            cast('2020-01-01 00:00:01' as timestamp_ntz(3)) as cast_ts3,
+            cast('12:34:56' as time(0)) as cast_t0,
+            date_trunc('day', ts3) as dt_ts3,
+            lag(ts3, 1) over (order by ts3) as lag_ts3
+        from t_expr
+        """
+    )
+    dcur.execute("describe table t_expr_ctas")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("C_NULL_TS3", "TIMESTAMP_NTZ(3)"),
+        ("C_TS0_TS3", "TIMESTAMP_NTZ(3)"),
+        ("C_TS9_TS3", "TIMESTAMP_NTZ(9)"),
+        ("C_LTZ3_TZ6", "TIMESTAMP_TZ(6)"),
+        ("CAST_TS3", "TIMESTAMP_NTZ(3)"),
+        ("CAST_T0", "TIME(0)"),
+        ("DT_TS3", "TIMESTAMP_NTZ(9)"),
+        ("LAG_TS3", "TIMESTAMP_NTZ(3)"),
+    ]
+
+
+def test_describe_query_temporal_scale(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_qscale (t0 time(0), ts3 timestamp_ntz(3), ltz3 timestamp_ltz(3), tz6 timestamp_tz(6))")
+    sql = "select t0, ts3, ltz3, tz6 from t_qscale"
+    expected = [("T0", 12, 0), ("TS3", 8, 3), ("LTZ3", 6, 3), ("TZ6", 7, 6)]
+
+    described = cur.describe(sql)
+    assert described is not None
+    assert [(d.name, d.type_code, d.scale) for d in described] == expected
+
+    cur.execute(sql)
+    assert cur.description is not None
+    assert [(d.name, d.type_code, d.scale) for d in cur.description] == expected
+
+
+def test_describe_table_temporal_precision_ctas(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute(
+        "create table t_temporal_ctas as "
+        "select cast('01:02:03' as time(0)) as t0, "
+        "cast('2024-01-02 03:04:05+00:00' as timestamp_tz(6)) as tz6"
+    )
+    dcur.execute("describe table t_temporal_ctas")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("T0", "TIME(0)"),
+        ("TZ6", "TIMESTAMP_TZ(6)"),
+    ]
+
+
+def test_describe_temporary_table_alter_add_multiple_columns(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create temp table example (x varchar(10))")
+    dcur.execute("alter table example add column y varchar(20), z varchar(30)")
+    dcur.execute("describe table example")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("X", "VARCHAR(10)"),
+        ("Y", "VARCHAR(20)"),
+        ("Z", "VARCHAR(30)"),
+    ]
+
+
+def test_describe_table_binary_length(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table t_bin (b18 binary(18), vb16 varbinary(16), b binary)")
+    dcur.execute("describe table t_bin")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("B18", "BINARY(18)"),
+        ("VB16", "BINARY(16)"),
+        ("B", "BINARY(8388608)"),
+    ]
+
+
+def test_describe_temporary_table_binary_length(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create temporary table t_bin_tmp (b18 binary(18), b binary)")
+    dcur.execute("describe table t_bin_tmp")
+
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [
+        ("B18", "BINARY(18)"),
+        ("B", "BINARY(8388608)"),
     ]
 
 
@@ -268,8 +377,8 @@ def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     dcur.execute(
         """
         create or replace table example (
-            XVARCHAR VARCHAR
-            -- ,XVARCHAR20 VARCHAR(20) -- TODO: preserve varchar size
+            XVARCHAR VARCHAR,
+            XVARCHAR20 VARCHAR(20)
         )
         """
     )
@@ -288,8 +397,7 @@ def test_describe_view(dcur: snowflake.connector.cursor.DictCursor):
     }
     expected = [
         {"name": "XVARCHAR", "type": "VARCHAR(16777216)", **common},
-        # TODO: preserve varchar size
-        # {"name": "XVARCHAR20", "type": "VARCHAR(20)", **common},
+        {"name": "XVARCHAR20", "type": "VARCHAR(20)", **common},
     ]
 
     dcur.execute("create view v1 as select * from example")
@@ -411,3 +519,31 @@ def test_description_update(dcur: snowflake.connector.cursor.DictCursor):
         ResultMetadata(name='number of multi-joined rows updated', type_code=0, display_size=None, internal_size=None, precision=38, scale=0, is_nullable=True)
     ]
     # fmt: on
+
+
+def test_view_group_by_cast_preserves_varchar_length(cur: snowflake.connector.cursor.SnowflakeCursor) -> None:
+    cur.execute("create table t_gb_v (a varchar)")
+    cur.execute(
+        "create view v_gb_v as "
+        "select cast(a as varchar(10)) as k, count(*) as n from t_gb_v group by cast(a as varchar(10))"
+    )
+    assert cur.execute("describe view v_gb_v").fetchall()[0][1] == "VARCHAR(10)"
+
+
+def test_describe_ctas_unbounded_varchar_cast(dcur: snowflake.connector.cursor.DictCursor) -> None:
+    dcur.execute("create table t_v10 (v10 varchar(10))")
+    dcur.execute("create table t_v_unbounded as select cast(v10 as varchar) as v_unbounded from t_v10")
+    dcur.execute("describe table t_v_unbounded")
+    assert [(row["name"], row["type"]) for row in dcur.fetchall()] == [("V_UNBOUNDED", "VARCHAR(16777216)")]
+
+
+def test_union_varchar_exceeding_default_length_preserves_width(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+) -> None:
+    # Live Snowflake clamps DESCRIBE to VARCHAR(16777216) for views (even single-column) and CTAS,
+    # while SELECT * from the union view still reports display_size=internal_size=33554432.
+    cur.execute("create table t_big_v (a varchar(33554432), b varchar)")
+    cur.execute("create view v_big_v as select a from t_big_v union all select b from t_big_v")
+    cur.execute("select * from v_big_v")
+    assert cur.description is not None
+    assert (cur.description[0].display_size, cur.description[0].internal_size) == (33554432, 33554432)

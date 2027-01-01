@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -10,9 +10,10 @@ import snowflake.connector.errors
 import sqlglot
 from sqlglot import Expr, TokenType, exp
 
-from fakesnow.backend import encode_ident, sql_decode
-from fakesnow.catalog.store import TableMetadataStore
-from fakesnow.dialect import ident_logical
+from fakesnow.backend import encode_ident, ident_logical, sql_decode
+from fakesnow.catalog.store import PermanentTable, ResolvedTable, TableMetadataStore
+from fakesnow.params import ParamBinder
+from fakesnow.types import DEFAULT_BINARY_LENGTH
 
 
 @dataclass(frozen=True)
@@ -196,52 +197,45 @@ _SHOW_INDEXES_IN_TABLE_SQL = """
     WHERE FALSE
 """
 
-
-def _take_show_param(
-    client_params: Sequence[Any] | dict[Any, Any] | None,
-    pos_index: int,
-    name: str | None = None,
-) -> Any:  # noqa: ANN401
-    if isinstance(client_params, dict):
-        if name is not None and name in client_params:
-            return client_params[name]
-        missing: str | int = name if name is not None else pos_index + 1
-    elif isinstance(client_params, Sequence) and not isinstance(client_params, (str, bytes)):
-        is_numeric = name is not None and name.isascii() and name.isdigit()
-        index = int(name) - 1 if is_numeric else pos_index
-        if 0 <= index < len(client_params):
-            return client_params[index]
-        missing = name if is_numeric else pos_index + 1
-    else:
-        missing = pos_index + 1
-    raise snowflake.connector.errors.ProgrammingError(
-        msg=f"Invalid Input Error: Values were not provided for the following parameters: {missing}",
-        errno=2049,
-        sqlstate="42601",
-    )
+# a hybrid table lists the indexes for its primary and unique keys, with different columns to a standard table
+_SHOW_HYBRID_INDEXES_SQL = f"""
+    SELECT
+        to_timestamp(0)::timestamptz AS created_on,
+        constraint_name AS name,
+        'Y' AS is_unique,
+        {sql_decode("table_name")} AS "table",
+        '[' || {sql_decode("array_to_string(constraint_column_names, ', ')")} || ']' AS columns,
+        '[]' AS included_columns,
+        {sql_decode("database_name")} AS database_name,
+        {sql_decode("schema_name")} AS schema_name,
+        'SYSADMIN' AS owner,
+        'ACTIVE' AS status,
+        '' AS status_info,
+        'ROLE' AS owner_role_type
+    FROM _fs_global._fs_information_schema._fs_constraints
+    WHERE database_name = ? AND schema_name = ? AND table_name = ?
+"""
 
 
 def _extract_like_and_limit(
     expression: exp.Show,
     client_params: Sequence[Any] | dict[Any, Any] | None,
 ) -> tuple[tuple[str, Any] | None, str, list[Any]]:
-    next_param = 0
+    binder = ParamBinder(expression, client_params)
     like_node = expression.args.get("like")
     like: tuple[str, Any] | None = None
     if isinstance(like_node, (exp.Literal, exp.RawString)):
         like = ("name", str(like_node.this))
     elif isinstance(like_node, exp.Placeholder):
-        like = ("name", _take_show_param(client_params, next_param, like_node.name or None))
-        next_param += 1
+        like = ("name", binder.consume(like_node))
 
     limit_node = expression.args.get("limit")
     limit_sql = ""
     limit_params: list[Any] = []
     if isinstance(limit_node, Expr):
-        limit_copy = limit_node.copy() if limit_node.find(exp.Placeholder) else limit_node
+        limit_params = [binder.consume(ph) for ph in limit_node.find_all(exp.Placeholder, bfs=False)]
+        limit_copy = limit_node.copy() if limit_params else limit_node
         for ph in limit_copy.find_all(exp.Placeholder, bfs=False):
-            limit_params.append(_take_show_param(client_params, next_param, ph.name or None))
-            next_param += 1
             ph.replace(exp.Placeholder())
         limit_sql = f" {limit_copy.sql(dialect='duckdb')}"
     return like, limit_sql, limit_params
@@ -258,9 +252,15 @@ def _show_parameters(
         if tokens[1].token_type in (TokenType.STRING, TokenType.RAW_STRING):
             like_params, tokens = (tokens[1].text,), tokens[2:]
         elif tokens[1].token_type == TokenType.PLACEHOLDER:
-            like_params, tokens = (_take_show_param(client_params, 0),), tokens[2:]
-        elif len(tokens) >= 3 and tokens[1].token_type == TokenType.COLON and tokens[2].token_type == TokenType.VAR:
-            like_params, tokens = (_take_show_param(client_params, 0, tokens[2].text),), tokens[3:]
+            ph = exp.Placeholder()
+            like_params, tokens = (ParamBinder(ph, client_params).consume(ph),), tokens[2:]
+        elif (
+            len(tokens) >= 3
+            and tokens[1].token_type == TokenType.COLON
+            and tokens[2].token_type in (TokenType.VAR, TokenType.NUMBER)
+        ):
+            ph = exp.Placeholder(this=tokens[2].text)
+            like_params, tokens = (ParamBinder(ph, client_params).consume(ph),), tokens[3:]
     if tokens and [t.token_type for t in tokens] not in (
         [TokenType.IN, TokenType.SESSION],
         [TokenType.FOR, TokenType.SESSION],
@@ -347,6 +347,7 @@ def _show_indexes(
     expression: exp.Show,
     current_database: str | None,
     store: TableMetadataStore,
+    resolve_table: Callable[[exp.Table], ResolvedTable | None],
 ) -> ShowQuery:
     scope_kind = expression.args.get("scope_kind")
     table_expr = expression.find(exp.Table)
@@ -378,6 +379,12 @@ def _show_indexes(
             )
 
     table = table_expr if scope_kind == "TABLE" else None
+    if table is not None and not expression.args.get("terse"):
+        resolved = resolve_table(table)
+        # hybrid tables can't be temporary, so temp shadowing skips the hybrid query
+        if isinstance(resolved, PermanentTable) and store.has_enforced_constraints(resolved):
+            params = (encode_ident(resolved.database), encode_ident(resolved.schema), encode_ident(resolved.table))
+            return ShowQuery(sql=_SHOW_HYBRID_INDEXES_SQL, params=params)
     sql = (
         _SHOW_INDEXES_TERSE_SQL
         if expression.args.get("terse")
@@ -423,6 +430,7 @@ def build_show_query(
     current_database: str | None,
     current_schema: str | None,
     store: TableMetadataStore,
+    resolve_table: Callable[[exp.Table], ResolvedTable | None],
     client_params: Sequence[Any] | dict[Any, Any] | None = None,
 ) -> ShowQuery:
     """Compile any Snowflake SHOW statement into a DuckDB ShowQuery."""
@@ -441,7 +449,7 @@ def build_show_query(
             return ShowQuery(sql=f"{sql}{where_sql}{limit_sql}", params=(*params, *limit_params))
         return ShowQuery(sql=sql)
     if show == "INDEXES":
-        return _show_indexes(expression, current_database, store)
+        return _show_indexes(expression, current_database, store, resolve_table)
     if key_kind := _KEY_SHOW_KINDS.get(show):
         return _show_keys(expression, current_database, current_schema, kind=key_kind)
 
@@ -485,13 +493,9 @@ def describe_table_sql(
     schema: str | None,
     table: str,
     *,
-    source: str = "_fs_information_schema._fs_columns",
+    source: str = "_fs_global._fs_information_schema._fs_column_catalog",
     constraint_source: str = "_fs_global._fs_information_schema._fs_constraints",
     constraint_where: str | None = None,
-    ext_source: str = "_fs_global._fs_information_schema._fs_columns_ext",
-    ext_col: str = "ext_column_name",
-    ext_datetime_col: str = "ext_datetime_precision",
-    ext_where: str | None = None,
 ) -> str:
     """Build Snowflake-compatible DESCRIBE TABLE/VIEW SQL."""
     c_cat = exp.Literal.string(encode_ident(catalog or "")).sql(dialect="duckdb")
@@ -499,19 +503,17 @@ def describe_table_sql(
     c_tbl = exp.Literal.string(encode_ident(table)).sql(dialect="duckdb")
     if constraint_where is None:
         constraint_where = f"database_name = {c_cat} AND schema_name = {c_sch} AND table_name = {c_tbl}"
-    if ext_where is None:
-        ext_where = f"ext_table_catalog = {c_cat} AND ext_table_schema = {c_sch} AND ext_table_name = {c_tbl}"
     cat_lit = exp.Literal.string(catalog or "").sql(dialect="duckdb")
     sch_lit = exp.Literal.string(schema or "").sql(dialect="duckdb")
     tbl_lit = exp.Literal.string(table).sql(dialect="duckdb")
     return f"""
-SELECT
+    SELECT
     column_name AS "name",
     CASE WHEN data_type = 'NUMBER' THEN 'NUMBER(' || numeric_precision || ',' || numeric_scale || ')'
-         WHEN data_type = 'TEXT' THEN 'VARCHAR(' || coalesce(character_maximum_length,16777216)  || ')'
+         WHEN data_type = 'TEXT' THEN 'VARCHAR(' || character_maximum_length || ')'
          WHEN data_type IN ('TIMESTAMP_NTZ', 'TIMESTAMP_LTZ', 'TIMESTAMP_TZ', 'TIME') THEN
-             data_type || '(' || coalesce(e.datetime_precision, 9) || ')'
-         WHEN data_type = 'BINARY' THEN 'BINARY(8388608)'
+             data_type || '(' || datetime_precision || ')'
+         WHEN data_type = 'BINARY' THEN 'BINARY(' || coalesce(_fs_length, {DEFAULT_BINARY_LENGTH}) || ')'
         ELSE data_type END AS "type",
     'COLUMN' AS "kind",
     CASE WHEN is_nullable = 'YES' THEN 'Y' ELSE 'N' END AS "null?",
@@ -523,8 +525,8 @@ SELECT
     NULL::VARCHAR AS "comment",
     NULL::VARCHAR AS "policy name",
     NULL::JSON AS "privacy domain",
-FROM {source}
-LEFT JOIN (
+    FROM {source}
+    LEFT JOIN (
     SELECT
         {sql_decode("col")} AS col,
         bool_or(constraint_type = 'PRIMARY KEY') AS pk,
@@ -532,17 +534,10 @@ LEFT JOIN (
     FROM {constraint_source}, UNNEST(constraint_column_names) AS u(col)
     WHERE {constraint_where}
     GROUP BY col
-) c ON c.col = column_name
-LEFT JOIN (
-    SELECT
-        {sql_decode(ext_col)} AS col,
-        {ext_datetime_col} AS datetime_precision
-    FROM {ext_source}
-    WHERE {ext_where}
-) e ON e.col = column_name
-WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} AND table_name = {tbl_lit}
-ORDER BY ordinal_position
-"""
+    ) c ON c.col = column_name
+    WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} AND table_name = {tbl_lit}
+    ORDER BY ordinal_position
+    """
 
 
 def describe_info_schema_sql(schema: str, view_name: str) -> str:
