@@ -229,8 +229,8 @@ class PermanentTable:
 
 
 def _unique_index_ident(target: PermanentTable, constraint: DeclaredConstraint) -> exp.Identifier:
-    # DuckDB index names are unique per schema, so qualify the key's name with the table's current name
-    return exp.Identifier(this=f"_fs_{target.table}_{constraint.name}", quoted=True)
+    # DuckDB index names are unique per schema, so length-prefix the table name to avoid A_B+C / A+B_C collisions
+    return exp.Identifier(this=f"_fs_{len(target.table)}_{target.table}_{constraint.name}", quoted=True)
 
 
 def _enc_key(database: str, schema: str, table: str) -> tuple[str, str, str]:

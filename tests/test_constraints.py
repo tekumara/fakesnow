@@ -262,3 +262,13 @@ def test_hybrid_failed_alter_keeps_unique_key(cur: snowflake.connector.cursor.Sn
     with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
         cur.execute("insert into example values (2, 'a', 'y')")
     assert excinfo.value.errno == 200006
+
+
+def test_hybrid_unique_index_names_do_not_collide_across_tables(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create hybrid table a_b (id int primary key, x varchar, constraint c unique (x))")
+    cur.execute("create hybrid table a (id int primary key, x varchar, constraint b_c unique (x))")
+
+    cur.execute("insert into a values (1, 'dup')")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as excinfo:
+        cur.execute("insert into a values (2, 'dup')")
+    assert excinfo.value.errno == 200006
