@@ -1273,3 +1273,34 @@ def test_join_on_unary_not_alias_parenthesized(cur: snowflake.connector.cursor.S
     assert cur.execute(
         "select not l.a as f from (select true as a union all select null) l join (select 1 as x) r on f is null"
     ).fetchall() == [(None,)]
+
+
+def test_left_right_substring_number_column_args(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t (s varchar, n number(38, 0))")
+    cur.execute("insert into t values ('abcdef', 2)")
+    cur.execute("select left(s, n), right(s, n), substring(s, n, n), substr(s, n) from t")
+    assert cur.fetchall() == [("ab", "ef", "bc", "bcdef")]
+
+
+def test_left_right_substring_round_fractional_args(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute(
+        "select left('abcdef', 2.5), left('abcdef', 2.5::float), right('abcdef', 2.4), substring('abcdef', 2.5, 2.5)"
+    )
+    assert cur.fetchall() == [("abc", "abc", "ef", "cde")]
+
+
+def test_bitwise_functions_number_columns(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("create table t (a number(38, 0), b number(38, 0))")
+    cur.execute("insert into t values (5, 3)")
+    cur.execute("select bitand(a, b), bitor(a, b), bitxor(a, b), bitnot(a) from t")
+    assert cur.fetchall() == [(1, 7, 6, -6)]
+
+
+def test_bitand_rounds_fractional_arg(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select bitand(5.5, 3)")
+    assert cur.fetchall() == [(2,)]
+
+
+def test_bitnot_binary(cur: snowflake.connector.cursor.SnowflakeCursor):
+    cur.execute("select bitnot(x'F0'::binary)")
+    assert cur.fetchall() == [(b"\x0f",)]
