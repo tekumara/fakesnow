@@ -960,6 +960,33 @@ class TableMetadataStore:
         )
         return f"Stage area {name} successfully created."
 
+    def drop_stage(
+        self,
+        *,
+        database: str,
+        schema: str,
+        name: str,
+        if_exists: bool,
+        storage: StageStorage,
+    ) -> str:
+        """Remove a named stage and its local internal files, returning the Snowflake status message."""
+        existing_url = self.lookup_named_stage_url(database, schema, name)
+        if existing_url is None:
+            if if_exists:
+                return f"Drop statement executed successfully ({name} already dropped)."
+            raise stage_not_found_error(f"{database}.{schema}.{name}")
+
+        self._duck_conn.execute(
+            """
+            DELETE FROM _fs_global._fs_information_schema._fs_stages
+            WHERE database_name = ? AND schema_name = ? AND name = ?
+            """,
+            [database, schema, name],
+        )
+        if not existing_url:
+            storage.delete_stage(f"{database}.{schema}.{name}")
+        return f"{name} successfully dropped."
+
     def lookup_named_stage_url(self, database: str, schema: str, name: str) -> str | None:
         """Return the URL ('' for internal) of a named stage, or None if not found."""
         rows = self._duck_conn.execute(

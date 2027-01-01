@@ -174,6 +174,18 @@ def test_autocommit_create_stage(conn: snowflake.connector.SnowflakeConnection):
         cur.execute("INSERT INTO table1 VALUES (1)")
 
 
+def test_autocommit_drop_stage(conn: snowflake.connector.SnowflakeConnection):
+    conn.autocommit(False)
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE drop_stage_tx (id int)")
+        cur.execute("CREATE STAGE drop_stage_tx_stage")
+        cur.execute("INSERT INTO drop_stage_tx VALUES (1)")
+        # drop stage should implicitly commit the active transaction
+        cur.execute("DROP STAGE drop_stage_tx_stage")
+        conn.rollback()
+        assert cur.execute("SELECT count(*) FROM drop_stage_tx").fetchone() == (1,)
+
+
 def test_autocommit_create_file_format_does_not_commit_active_transaction(
     conn: snowflake.connector.SnowflakeConnection,
 ):

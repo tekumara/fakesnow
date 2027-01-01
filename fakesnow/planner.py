@@ -85,6 +85,14 @@ class CreateStagePlan:
 
 
 @dataclass(frozen=True)
+class DropStagePlan:
+    database: str
+    schema: str
+    name: str
+    if_exists: bool
+
+
+@dataclass(frozen=True)
 class CreateFileFormatPlan:
     database: str
     schema: str
@@ -169,6 +177,7 @@ Plan = (
     | UnsetVariablePlan
     | CreateDatabasePlan
     | CreateStagePlan
+    | DropStagePlan
     | CreateFileFormatPlan
     | CreateUserPlan
     | ListStagePlan
@@ -495,8 +504,8 @@ def _plan_use(expression: exp.Use) -> Plan:
     return UseSchemaPlan(database=explicit_db, schema=logical_schema)
 
 
-def _resolve_create_target(
-    expression: exp.Create, current_database: str | None, current_schema: str | None, label: str
+def _resolve_object_target(
+    expression: exp.Create | exp.Drop, current_database: str | None, current_schema: str | None, label: str
 ) -> tuple[str, str, str]:
     table = expression.find(exp.Table)
     assert table is not None
@@ -517,7 +526,7 @@ def _resolve_create_target(
 def _plan_create_stage(
     expression: exp.Create, current_database: str | None, current_schema: str | None
 ) -> CreateStagePlan:
-    catalog, schema, stage_name = _resolve_create_target(expression, current_database, current_schema, "stage")
+    catalog, schema, stage_name = _resolve_object_target(expression, current_database, current_schema, "stage")
 
     is_temp = False
     url = ""
@@ -545,10 +554,20 @@ def _plan_create_stage(
     )
 
 
+def _plan_drop_stage(expression: exp.Drop, current_database: str | None, current_schema: str | None) -> DropStagePlan:
+    catalog, schema, stage_name = _resolve_object_target(expression, current_database, current_schema, "stage")
+    return DropStagePlan(
+        database=catalog,
+        schema=schema,
+        name=stage_name,
+        if_exists=bool(expression.args.get("exists")),
+    )
+
+
 def _plan_create_file_format(
     expression: exp.Create, current_database: str | None, current_schema: str | None
 ) -> CreateFileFormatPlan:
-    catalog, schema, format_name = _resolve_create_target(expression, current_database, current_schema, "file format")
+    catalog, schema, format_name = _resolve_object_target(expression, current_database, current_schema, "file format")
 
     options = parse_options(expression.args.get("properties") or [])
     format_type = str(options.get("TYPE", "CSV")).upper()
@@ -882,6 +901,9 @@ def plan_statement(
             return _plan_create_stage(expression, current_database, current_schema)
         if create_kind == "FILE FORMAT":
             return _plan_create_file_format(expression, current_database, current_schema)
+
+    if isinstance(expression, exp.Drop) and str(expression.args.get("kind") or "").upper() == "STAGE":
+        return _plan_drop_stage(expression, current_database, current_schema)
 
     if (
         isinstance(expression, exp.Command)

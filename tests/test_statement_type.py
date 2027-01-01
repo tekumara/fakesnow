@@ -35,6 +35,7 @@ def test_statement_type_id_ddl() -> None:
     assert type_id("create or replace view v as select 1") == StatementType.DDL
     assert type_id("create schema foobar") == StatementType.DDL
     assert type_id("drop table customers") == StatementType.DDL
+    assert type_id("drop stage stg") == StatementType.DDL
     assert type_id("alter table customers add column name varchar") == StatementType.DDL
     assert type_id("truncate table customers") == StatementType.DDL
 
