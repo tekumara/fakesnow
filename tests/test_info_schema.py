@@ -610,17 +610,17 @@ def test_create_database_refreshes_columns_ext_view() -> None:
 
 
 @pytest.mark.parametrize(
-    "column",
+    ("table", "column"),
     [
-        "table_name",
-        "columns.table_name",
-        "information_schema.columns.table_name",
-        "db1.information_schema.columns.table_name",
+        ("db1.information_schema.columns", "columns.table_name"),
+        ("db1.information_schema.columns", "information_schema.columns.table_name"),
+        ("db1.information_schema.columns", "db1.information_schema.columns.table_name"),
+        ("information_schema.columns", "db1.information_schema.columns.table_name"),
     ],
 )
-def test_info_schema_qualified_column(cur: snowflake.connector.cursor.SnowflakeCursor, column: str):
+def test_info_schema_qualified_column(cur: snowflake.connector.cursor.SnowflakeCursor, table: str, column: str):
     cur.execute("create table example (id int)")
-    cur.execute(f"select {column} from db1.information_schema.columns where {column} = 'EXAMPLE'")
+    cur.execute(f"select {column} from {table} where {column} = 'EXAMPLE'")
     assert cur.fetchall() == [("EXAMPLE",)]
 
 
@@ -636,3 +636,25 @@ def test_info_schema_qualified_columns_in_join(cur: snowflake.connector.cursor.S
         """
     )
     assert cur.fetchall() == [("BASE TABLE", "ID")]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "select other_db.information_schema.columns.table_name "
+        "from db1.information_schema.columns where table_name = 'EXAMPLE'",
+        "select information_schema.columns.table_name "
+        "from (select table_name from db1.information_schema.columns where table_name = 'EXAMPLE') as columns",
+        "with columns as (select 'EXAMPLE' as table_name) select information_schema.columns.table_name from columns",
+        "select information_schema.columns.table_name "
+        "from db1.information_schema.columns c where c.table_name = 'EXAMPLE'",
+    ],
+)
+def test_info_schema_qualified_column_out_of_scope_fails(
+    cur: snowflake.connector.cursor.SnowflakeCursor,
+    sql: str,
+):
+    cur.execute("create table example (id int)")
+    with pytest.raises(snowflake.connector.errors.ProgrammingError) as exc_info:
+        cur.execute(sql)
+    assert exc_info.value.errno == 904

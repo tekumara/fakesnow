@@ -277,7 +277,11 @@ class Session:
             if not (isinstance(plan, SqlPlan) and plan.steps):
                 raise NotImplementedError(expression.sql(dialect="snowflake"))
 
-            transformed = lower_ast(plan.steps[-1].expression, current_schema=self._schema)
+            transformed = lower_ast(
+                plan.steps[-1].expression,
+                current_database=self._database,
+                current_schema=self._schema,
+            )
             bound = self.catalog.prepare(transformed, self._database, self._schema, plan.params)
             sql = bound.expression.sql(dialect=FakesnowDuckDB)
             if not sql:
@@ -665,7 +669,7 @@ class Session:
         return self._cache_table(mat, StatementType.SHOW)
 
     def _execute_copy_into(self, expression: exp.Copy, params: list[Any] | dict[Any, Any] | None) -> QueryResult:
-        transformed = lower_ast(expression, current_schema=self._schema)
+        transformed = lower_ast(expression, current_database=self._database, current_schema=self._schema)
         assert isinstance(transformed, exp.Copy)
         bound = self.catalog.prepare(transformed, self._database, self._schema)
         assert isinstance(bound.expression, exp.Copy) and bound.target is not None
@@ -695,7 +699,7 @@ class Session:
         if step.is_ddl:
             self._commit_if_active()
 
-        transformed = lower_ast(step.expression, current_schema=self._schema)
+        transformed = lower_ast(step.expression, current_database=self._database, current_schema=self._schema)
         bound = self.catalog.prepare(transformed, self._database, self._schema, params)
         status_message = bound.status_message or step.status_message
 

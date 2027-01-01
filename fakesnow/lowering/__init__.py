@@ -82,7 +82,6 @@ _PASS1_BASE: DispatchTable = {
     exp.Create: create_clone,
     exp.Trim: trim_cast_varchar,
     exp.Anonymous: to_date,
-    exp.Column: information_schema_column,
     exp.Select: alias_date_trunc_projections,
 }
 
@@ -104,15 +103,24 @@ _PASS2_CORE: DispatchTable = {
 }
 
 
-def lower_ast(expression: Expr, *, current_schema: str | None = None) -> Expr:
+def lower_ast(
+    expression: Expr,
+    *,
+    current_database: str | None = None,
+    current_schema: str | None = None,
+) -> Expr:
     """Lower a parsed Snowflake AST into a DuckDB-executable AST across 3 type-dispatched passes."""
     pass1: DispatchTable = {
         **_PASS1_BASE,
         exp.Table: lambda node: information_schema_fs(node, current_schema=current_schema),
     }
+    pass2: DispatchTable = {
+        **_PASS2_CORE,
+        exp.Column: lambda node: information_schema_column(node, current_database=current_database),
+    }
     expr = _walk_bottom_up(expression, _PASS0_IDENTIFIERS)
     expr = _walk_bottom_up(expr, pass1)
-    return _walk_bottom_up(expr, _PASS2_CORE)
+    return _walk_bottom_up(expr, pass2)
 
 
 __all__ = [
@@ -123,7 +131,6 @@ __all__ = [
     "expand_create_table_as",
     "expand_statements",
     "indices_to_json_extract",
-    "information_schema_column",
     "information_schema_fs",
     "json_extract_cased_as_varchar",
     "json_extract_cast_as_varchar",
