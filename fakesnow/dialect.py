@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from typing import Any, ClassVar, TypeVar
+from typing import Any, ClassVar
 
 import snowflake.connector.errors
 import sqlglot
@@ -157,12 +157,21 @@ _STRFTIME_OFFSET = re.compile(r"(%:z|%z)")
 # A numeric UTC offset at the end of a timestamp literal, e.g. " +09:00", " -0700", " Z".
 _TIMESTAMP_OFFSET = re.compile(r"(\d)\s+([+-]\d{2}:?(?:\d{2})?|Z)$")
 
-_E = TypeVar("_E", bound=Expr)
-
-_DUCKDB_BITWISE_AND = DuckDB.Generator.TRANSFORMS[exp.BitwiseAnd]
-_DUCKDB_BITWISE_OR = DuckDB.Generator.TRANSFORMS[exp.BitwiseOr]
 _DUCKDB_LATERAL = DuckDB.Generator.TRANSFORMS[exp.Lateral]
 _DUCKDB_JSON_EXTRACT = DuckDB.Generator.TRANSFORMS[exp.JSONExtract]
+
+_ROUND_ARG_KEYS: dict[type[Expr], tuple[str, ...]] = {
+    exp.Left: ("expression",),
+    exp.Right: ("expression",),
+    exp.Substring: ("start", "length"),
+    exp.BitwiseAnd: ("this", "expression"),
+    exp.BitwiseOr: ("this", "expression"),
+    exp.BitwiseXor: ("this", "expression"),
+    exp.BitwiseNot: ("this",),
+}
+_DUCKDB_ROUND_ARG_FNS: dict[type[Expr], Callable[..., str]] = {
+    cls: DuckDB.Generator.TRANSFORMS.get(cls) or getattr(DuckDB.Generator, f"{cls.key}_sql") for cls in _ROUND_ARG_KEYS
+}
 
 # Numeric-only aggregate functions that fail on VARCHAR in DuckDB -> Snowflake SQL name.
 _NUMERIC_ONLY_AGGS: dict[type[Expr], str] = {
@@ -307,18 +316,14 @@ def _json_extract_sql(gen: DuckDB.Generator, expression: exp.JSONExtract) -> str
     return sql
 
 
-def _is_binary(expression: Expr) -> bool:
-    return isinstance(expression, (exp.HexString, exp.ToBinary)) or expression.is_type("BINARY", "VARBINARY")
-
-
-def _round_args(expression: _E, *arg_keys: str) -> _E:
-    """Round arguments to integers, as Snowflake does. DuckDB has no DECIMAL or DOUBLE overloads of these functions."""
+def _round_args_sql(gen: DuckDB.Generator, expression: Expr) -> str:
+    """Round arguments to integers, as Snowflake does. DuckDB has no DECIMAL or DOUBLE overloads."""
     expression = expression.copy()
-    for key in arg_keys:
-        if (arg := expression.args.get(key)) and not arg.is_int and not _is_binary(arg):
+    for key in _ROUND_ARG_KEYS[type(expression)]:
+        if (arg := expression.args.get(key)) and not arg.is_int and not arg.is_type("BINARY", "VARBINARY", "BLOB"):
             # DuckDB rounds a DOUBLE half to even, but a DECIMAL half away from zero like Snowflake.
             expression.set(key, exp.cast(exp.cast(arg, "DECIMAL(38, 18)"), _DUCKDB_BIGINT.copy()))
-    return expression
+    return _DUCKDB_ROUND_ARG_FNS[type(expression)](gen, expression)
 
 
 def _wrap_to_numeric(arg: Expr) -> Expr:
@@ -367,8 +372,6 @@ class FakesnowDuckDB(DuckDB):
             exp.Localtime: lambda self, _: "CAST(LOCALTIME AS TIME_NS)",
             exp.ToVariant: lambda self, e: self.func("TO_JSON", e.this),
             exp.SHA2: _sha2_sql,
-            exp.BitwiseAnd: lambda self, e: _DUCKDB_BITWISE_AND(self, _round_args(e, "this", "expression")),
-            exp.BitwiseOr: lambda self, e: _DUCKDB_BITWISE_OR(self, _round_args(e, "this", "expression")),
             exp.SHA2Digest: _sha2_sql,
             exp.ConvertTimezone: _convert_timezone_sql,
             exp.TimeToStr: _time_to_str_sql,
@@ -380,6 +383,7 @@ class FakesnowDuckDB(DuckDB):
             exp.Lateral: lambda self, e: _flatten_sql(self, e) or _DUCKDB_LATERAL(self, e),
             exp.JSONExtract: _json_extract_sql,
             **dict.fromkeys(_NUMERIC_ONLY_AGGS, _numeric_agg_sql),
+            **dict.fromkeys(_ROUND_ARG_KEYS, _round_args_sql),
         }
 
         def identifier_sql(self, expression: exp.Identifier) -> str:
@@ -443,21 +447,6 @@ class FakesnowDuckDB(DuckDB):
                 real = exp.DataType(this=exp.DataType.Type.USERDEFINED, kind="REAL")
                 expression.set("quantile", exp.cast(expression.args["quantile"], real))
             return super().approxquantile_sql(expression)
-
-        def left_sql(self, expression: exp.Left) -> str:
-            return super().left_sql(_round_args(expression, "expression"))
-
-        def right_sql(self, expression: exp.Right) -> str:
-            return super().right_sql(_round_args(expression, "expression"))
-
-        def substring_sql(self, expression: exp.Substring) -> str:
-            return super().substring_sql(_round_args(expression, "start", "length"))
-
-        def bitwisexor_sql(self, expression: exp.BitwiseXor) -> str:
-            return super().bitwisexor_sql(_round_args(expression, "this", "expression"))
-
-        def bitwisenot_sql(self, expression: exp.BitwiseNot) -> str:
-            return super().bitwisenot_sql(_round_args(expression, "this"))
 
         def split_sql(self, expression: exp.Split) -> str:
             return f"TO_JSON({super().split_sql(expression)})"

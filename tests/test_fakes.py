@@ -1296,7 +1296,7 @@ def test_bitwise_functions_number_columns(cur: snowflake.connector.cursor.Snowfl
     assert cur.fetchall() == [(1, 7, 6, -6)]
 
 
-def test_bitwise_functions_round_fractional_args(cur: snowflake.connector.cursor.SnowflakeCursor):
+def test_bitand_rounds_fractional_arg(cur: snowflake.connector.cursor.SnowflakeCursor):
     cur.execute("select bitand(5.5, 3)")
     assert cur.fetchall() == [(2,)]
 
