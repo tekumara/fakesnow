@@ -254,7 +254,7 @@ def test_unload_failed_query_preserves_file_and_cleans_up(
 @pytest.mark.parametrize("overwrite", [False, True])
 def test_unload_existing_directory(cur: SnowflakeCursor, stage: None, overwrite: bool) -> None:
     cur.execute(f"COPY INTO @stg/folder/data FROM (SELECT 1) {PARQUET} SINGLE = TRUE")
-    with pytest.raises(ProgrammingError, match=r"Cannot unload.*[Dd]irectory"):
+    with pytest.raises(ProgrammingError, match=r"(?i)Cannot unload.*directory"):
         cur.execute(f"COPY INTO @stg/folder FROM (SELECT 2) {PARQUET} SINGLE = TRUE OVERWRITE = {overwrite}")
     cur.execute("LIST @stg")
     assert [row[0] for row in cur.fetchall()] == ["stg/folder/data"]
