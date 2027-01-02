@@ -19,6 +19,7 @@ from fakesnow.dialect import SNOWFLAKE_RESERVED_NAMES, parse_options, scope_tabl
 from fakesnow.lowering import expand_statements
 from fakesnow.params import ParamBinder, Params
 from fakesnow.types import StatementType
+from fakesnow.unload import unload_destination, unload_query
 
 MAX_IDENTIFIER_LENGTH = 255
 
@@ -130,6 +131,7 @@ class PutStagePlan:
 class CopyIntoPlan:
     expression: exp.Copy
     params: list[Any] | dict[Any, Any] | None
+    unload_step: SqlStep | None = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,9 @@ class SqlStep:
     seed: str | None = None
     switch_to_schema: tuple[str, str] | None = None
     dropped_schema: tuple[str, str] | None = None
+
+    def seeded_sql(self, sql: str) -> str:
+        return f"SELECT setseed({self.seed}); {sql}" if self.seed else sql
 
 
 @dataclass(frozen=True)
@@ -216,6 +221,11 @@ def _key_command(expression: Expr) -> str:
 
 def is_unqualified_table_expression(expression: Expr) -> tuple[bool, bool]:
     """Check whether any real table reference is missing a database or schema qualifier."""
+    if isinstance(expression, exp.Copy) and (destination := unload_destination(expression)):
+        no_database, no_schema = is_unqualified_table_expression(unload_query(expression))
+        qualifiers = destination.partition("/")[0].count(".")
+        return no_database or qualifiers < 2, no_schema or qualifiers < 1
+
     no_database = False
     no_schema = False
 
@@ -903,7 +913,13 @@ def plan_statement(
         return _plan_put_stage(expression, current_database, current_schema, params)
 
     if isinstance(expression, exp.Copy):
-        return CopyIntoPlan(expression=expression, params=remaining_params)
+        unload_step = None
+        if unload_destination(expression):
+            query = unload_query(expression)
+            if any(func.name.upper() == "RESULT_SCAN" for func in query.find_all(exp.Anonymous)):
+                raise NotImplementedError("RESULT_SCAN as a COPY INTO location source")
+            unload_step = _build_sql_step(query, current_database=current_database)
+        return CopyIntoPlan(expression=expression, params=remaining_params, unload_step=unload_step)
 
     if is_show_statement(expression):
         return ShowPlan(expression=expression, params=remaining_params)

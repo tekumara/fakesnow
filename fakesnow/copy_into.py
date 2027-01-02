@@ -188,6 +188,20 @@ def _result_file_name(url: str, storage: StageStorage) -> str:
     return storage.internal_file_name(path) if storage.is_internal(path) else url
 
 
+def file_format_options(
+    param: exp.CopyParameter,
+    catalog: Catalog | None,
+    current_database: str | None,
+    current_schema: str | None,
+) -> dict[str, Any]:
+    options = parse_options(param.expressions)
+    if format_name := options.pop("FORMAT_NAME", None):
+        # Other options in the same FILE_FORMAT clause override the named format's settings.
+        assert catalog is not None, "catalog is required to resolve FORMAT_NAME"
+        options = {**catalog.lookup_file_format(str(format_name), current_database, current_schema), **options}
+    return options
+
+
 def _params(
     expr: exp.Copy,
     binder: ParamBinder,
@@ -209,14 +223,7 @@ def _params(
             if file_format:
                 raise ValueError("Duplicate FILE_FORMAT parameter")
 
-            options = parse_options(param.expressions)
-            if format_name := options.pop("FORMAT_NAME", None):
-                # other options in the same FILE_FORMAT clause override the named format's settings
-                assert catalog is not None, "catalog is required to resolve FORMAT_NAME"
-                options = {
-                    **catalog.lookup_file_format(str(format_name), current_database, current_schema),
-                    **options,
-                }
+            options = file_format_options(param, catalog, current_database, current_schema)
 
             # Snowflake defaults to CSV when FILE_FORMAT omits TYPE.
             var_type = str(options.get("TYPE", "CSV")).upper()
@@ -229,11 +236,11 @@ def _params(
             else:
                 raise NotImplementedError(f"{var_type} FILE_FORMAT")
         elif var == "FORCE":
-            force = _bool_option(param.expression, "FORCE", binder)
+            force = bool_option(param.expression, "FORCE", binder)
         elif var == "FILES":
             files = [lit.name for lit in param.find_all(exp.Literal)]
         elif var == "PURGE":
-            purge = _bool_option(param.expression, "PURGE", binder)
+            purge = bool_option(param.expression, "PURGE", binder)
         elif var == "ON_ERROR":
             if isinstance(param.expression, (exp.Var, exp.Literal)):
                 on_error = param.expression.name.upper()
@@ -270,7 +277,7 @@ def _params(
     )
 
 
-def _bool_option(expr: Expr | None, name: str, binder: ParamBinder) -> bool:
+def bool_option(expr: Expr | None, name: str, binder: ParamBinder) -> bool:
     if isinstance(expr, exp.Boolean):
         return bool(expr.this)
     if isinstance(expr, exp.Placeholder):
