@@ -7,7 +7,8 @@ import os
 import shutil
 import tempfile
 import uuid
-from contextlib import suppress
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
 from glob import escape as glob_escape
 from pathlib import PurePath
 from typing import Any
@@ -69,13 +70,10 @@ class StageStorage:
             )
         return directory
 
-    def resolve_internal_path(self, stage_root: str, subpath: str, file: str) -> str:
-        """Resolve an internal-stage file path, rejecting traversal, '.' segments, and trailing slashes."""
-        rel = f"{subpath.rstrip('/')}/{file}" if subpath else file
-        real_root = os.path.realpath(self.root)
+    def _resolve_internal_path(self, stage_root: str, subpath: str, file: str, suffix: str = "") -> str | None:
         real_stage_root = os.path.realpath(stage_root)
-        real_source = os.path.realpath(os.path.join(real_stage_root, subpath)) if subpath else real_stage_root
-        real_target = os.path.realpath(os.path.join(real_source, file))
+        real_source = os.path.realpath(os.path.join(real_stage_root, subpath))
+        real_target = os.path.realpath(os.path.join(real_source, file + suffix))
         if (
             not file
             or os.path.isabs(file)
@@ -86,6 +84,15 @@ class StageStorage:
             or not PurePath(real_source).is_relative_to(real_stage_root)
             or not PurePath(real_target).is_relative_to(real_source)
         ):
+            return None
+        # Keep the validated path rooted at self.root (e.g. macOS /var -> /private/var) without '..' segments.
+        return os.path.join(self.root, os.path.relpath(real_target, os.path.realpath(self.root)))
+
+    def resolve_internal_path(self, stage_root: str, subpath: str, file: str) -> str:
+        """Resolve an internal-stage file path, rejecting traversal, '.' segments, and trailing slashes."""
+        target = self._resolve_internal_path(stage_root, subpath, file)
+        if target is None:
+            rel = f"{subpath.rstrip('/')}/{file}" if subpath else file
             raise snowflake.connector.errors.ProgrammingError(
                 msg=(
                     f"Remote file '{rel}' was not found. If you are running a copy command, please make sure "
@@ -95,8 +102,42 @@ class StageStorage:
                 errno=91016,
                 sqlstate="22000",
             )
-        # Keep the validated path rooted at self.root (e.g. macOS /var -> /private/var) without '..' segments.
-        return os.path.join(self.root, os.path.relpath(real_target, real_root))
+        return target
+
+    def unload_path(self, stage_root: str, file: str, suffix: str, destination: str) -> str:
+        """Resolve the file an unload writes, which must stay within its stage."""
+        stage_path = PurePath(stage_root).relative_to(self.root)
+        target = self._resolve_internal_path(stage_root, "", file, suffix)
+        if target is None or os.path.realpath(stage_root) != os.path.join(os.path.realpath(self.root), stage_path):
+            raise snowflake.connector.errors.ProgrammingError(msg=f"Invalid unload destination: {destination}")
+        return target
+
+    @contextmanager
+    def unload_temp_file(self) -> Generator[str]:
+        """Keep unfinished files on the stage filesystem, outside all stage directories."""
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            yield os.path.join(directory, "data.parquet")
+
+    def publish_file(self, source: str, target: str, destination: str, *, overwrite: bool) -> None:
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            try:
+                if overwrite:
+                    os.replace(source, target)
+                else:
+                    # Atomic: fails if another session or a PUT created the target meanwhile.
+                    os.link(source, target)
+            except FileExistsError as error:
+                if os.path.isdir(target):
+                    raise IsADirectoryError(f"{target} is a directory") from error
+                raise snowflake.connector.errors.ProgrammingError(
+                    msg=(
+                        f"Files already existing at the unload destination: {destination}. "
+                        "Use overwrite option to force unloading."
+                    )
+                ) from error
+        except OSError as error:
+            raise snowflake.connector.errors.ProgrammingError(msg=f"Cannot unload to {destination}: {error}") from error
 
     def resolve_upload_path(self, rel_path: str) -> str | None:
         """Resolve an HTTP upload path within this bucket, returning None if it escapes root."""

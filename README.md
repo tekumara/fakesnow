@@ -340,6 +340,8 @@ For more detail see the [test suite](tests/).
 
 ## COPY INTO
 
+`COPY INTO <location>` supports unloading a table or query to an internal stage as Parquet. It writes one file per nonempty result and supports `HEADER`, `OVERWRITE`, `SINGLE`, and Snappy or no compression.
+
 `COPY INTO` can be used from S3 sources and stages. By default the standard AWS credential chain will be used. If you are getting an HTTP 403 or need to provide alternative S3 credentials you can use the duckdb [CREATE SECRET](https://duckdb.org/docs/stable/extensions/httpfs/s3api) statement. For an example of creating a secret to use a moto S3 endpoint see `s3_client` in [conftest.py](tests/conftest.py#L80)
 
 ## Contributing

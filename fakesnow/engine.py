@@ -61,6 +61,7 @@ from fakesnow.types import (
     UploadSpec,
     normalize_ident,
 )
+from fakesnow.unload import unload, unload_destination
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -630,8 +631,8 @@ class Session:
                     auto_compress=plan.auto_compress,
                 )
 
-            case CopyIntoPlan(expression=copy_expr, params=copy_params):
-                return self._execute_copy_into(copy_expr, copy_params)
+            case CopyIntoPlan(expression=copy_expr, params=copy_params, unload_step=unload_step):
+                return self._execute_copy_into(copy_expr, copy_params, unload_step)
 
             case ShowPlan(expression=show_expr, params=show_params):
                 return self._execute_show(show_expr, show_params)
@@ -680,7 +681,25 @@ class Session:
             mat = self._duck.execute_relation(query.sql, list(query.params) if query.params else None)
         return self._cache_table(mat, StatementType.SHOW)
 
-    def _execute_copy_into(self, expression: exp.Copy, params: list[Any] | dict[Any, Any] | None) -> QueryResult:
+    def _execute_copy_into(
+        self, expression: exp.Copy, params: list[Any] | dict[Any, Any] | None, unload_step: SqlStep | None
+    ) -> QueryResult:
+        if destination := unload_destination(expression):
+            assert unload_step is not None
+            return self._cache(
+                unload(
+                    self._duck.raw,
+                    self.catalog,
+                    self.storage,
+                    self._database,
+                    self._schema,
+                    expression,
+                    destination,
+                    params,
+                    unload_step,
+                )
+            )
+
         transformed = lower_ast(expression, current_database=self._database, current_schema=self._schema)
         assert isinstance(transformed, exp.Copy)
         bound = self.catalog.prepare(transformed, self._database, self._schema)
@@ -728,8 +747,8 @@ class Session:
         sql = transformed.sql(dialect=FakesnowDuckDB)
         if not sql:
             raise NotImplementedError(transformed.sql(dialect="snowflake"))
-        if step.seed and transformed.find(exp.Select):
-            sql = f"SELECT setseed({step.seed}); {sql}"
+        if transformed.find(exp.Select):
+            sql = step.seeded_sql(sql)
 
         if step.is_dml:
             self._begin_implicit_tx_if_needed()

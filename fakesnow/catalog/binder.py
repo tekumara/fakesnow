@@ -104,7 +104,7 @@ class Catalog(TableMetadataStore):
         var: str,
         current_database: str | None,
         current_schema: str | None,
-        target: ResolvedTable,
+        target: ResolvedTable | None,
         storage: StageStorage,
     ) -> tuple[str, str]:
         """Resolve a stage reference (without leading '@') to (stage_root_or_url, subpath) for COPY INTO."""
@@ -115,7 +115,7 @@ class Catalog(TableMetadataStore):
         if is_table_stage(stage_name):
             storage_key = self.resolve_stage_storage(database, schema, stage_name)
             owner = (database, schema, stage_name[1:])
-            if owner != (target.database, target.schema, target.table):
+            if target is not None and owner != (target.database, target.schema, target.table):
                 raise snowflake.connector.errors.ProgrammingError(
                     msg=(
                         f"SQL compilation error:\nAccess to the stage area of a table ({owner[2]}) "
@@ -129,6 +129,8 @@ class Catalog(TableMetadataStore):
             named_url = self.lookup_named_stage_url(database, schema, stage_name)
             if named_url is None:
                 raise stage_not_found_error(fqname)
+            if named_url and target is None:
+                raise NotImplementedError("COPY INTO an external stage")
             url = named_url or storage.internal_dir(fqname)
 
         return url, path
